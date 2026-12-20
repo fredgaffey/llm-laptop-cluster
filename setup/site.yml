@@ -1,0 +1,158 @@
+# Sets up every machine in inventory.ini for the load balancer.
+# Safe to re-run: each step only changes what is missing or different.
+#
+#   ansible-playbook -i inventory.ini site.yml --ask-become-pass
+#   ansible-playbook -i inventory.ini site.yml --limit newlaptop --ask-become-pass
+
+- name: Common facts
+  hosts: all
+  gather_facts: true
+  tasks:
+    - name: Read this machine's Tailscale IP
+      ansible.builtin.command: tailscale ip -4
+      register: ts
+      changed_when: false
+    - ansible.builtin.set_fact:
+        ts_ip: "{{ ts.stdout_lines[0] }}"
+
+# ---------------------------------------------------------------- Linux
+- name: Linux nodes
+  hosts: linux
+  become: true
+  vars:
+    nomad_config_dir: /etc/nomad.d
+    nomad_data_dir: /opt/nomad/data
+  tasks:
+    - name: Base packages
+      ansible.builtin.apt:
+        name: [git-annex, rsync, curl, gpg, jq]
+        update_cache: true
+        cache_valid_time: 86400
+
+    - name: HashiCorp apt key
+      ansible.builtin.get_url:
+        url: https://apt.releases.hashicorp.com/gpg
+        dest: /usr/share/keyrings/hashicorp.asc
+        mode: "0644"
+
+    - name: HashiCorp apt repo
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/hashicorp.asc] https://apt.releases.hashicorp.com {{ ansible_distribution_release }} main"
+        filename: hashicorp
+
+    - name: Install Nomad
+      ansible.builtin.apt:
+        name: nomad
+
+    - name: Nomad config
+      ansible.builtin.template:
+        src: templates/nomad.hcl.j2
+        dest: "{{ nomad_config_dir }}/nomad.hcl"
+        mode: "0640"
+      notify: restart nomad
+
+    - name: Nomad starts on boot
+      ansible.builtin.systemd:
+        name: nomad
+        enabled: true
+        state: started
+
+    - name: Dedicated compute laptops ignore the lid switch
+      when: role == 'compute'
+      ansible.builtin.copy:
+        dest: /etc/systemd/logind.conf.d/lb-lid.conf
+        content: |
+          [Login]
+          HandleLidSwitch=ignore
+          HandleLidSwitchExternalPower=ignore
+        mode: "0644"
+
+  handlers:
+    - name: restart nomad
+      ansible.builtin.systemd:
+        name: nomad
+        state: restarted
+
+# ---------------------------------------------------------------- macOS
+- name: macOS nodes
+  hosts: mac
+  vars:
+    brew_prefix: /opt/homebrew
+    nomad_config_dir: "{{ ansible_env.HOME }}/.config/lb/nomad"
+    nomad_data_dir: "{{ ansible_env.HOME }}/.local/share/lb/nomad"
+  tasks:
+    - name: Homebrew packages
+      community.general.homebrew:
+        name: [git-annex, hashicorp/tap/nomad, jq]
+
+    - name: Nomad folders
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: ["{{ nomad_config_dir }}", "{{ nomad_data_dir }}"]
+
+    - name: Nomad config
+      ansible.builtin.template:
+        src: templates/nomad.hcl.j2
+        dest: "{{ nomad_config_dir }}/nomad.hcl"
+        mode: "0600"
+      notify: reload nomad
+
+    - name: Nomad launch agent (runs as you, starts at login)
+      ansible.builtin.template:
+        src: templates/nomad.plist.j2
+        dest: "{{ ansible_env.HOME }}/Library/LaunchAgents/lb.nomad.plist"
+        mode: "0644"
+      notify: reload nomad
+
+  handlers:
+    - name: reload nomad
+      ansible.builtin.shell: |
+        launchctl bootout gui/$(id -u)/lb.nomad 2>/dev/null || true
+        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/lb.nomad.plist
+
+# ---------------------------------------------------------------- hub only
+- name: Hub (Nomad ACLs, metrics, dashboards)
+  hosts: linux
+  become: true
+  tasks:
+    - name: Wait for the Nomad server
+      when: role == 'hub'
+      ansible.builtin.uri:
+        url: "http://{{ ts_ip }}:4646/v1/status/leader"
+      register: leader
+      until: leader.status == 200 and leader.json | length > 0
+      retries: 30
+      delay: 2
+
+    - name: Bootstrap Nomad ACLs once (management token saved on the hub)
+      when: role == 'hub'
+      ansible.builtin.shell: >
+        NOMAD_ADDR=http://{{ ts_ip }}:4646 nomad acl bootstrap -json
+        > /etc/nomad.d/bootstrap.json && chmod 600 /etc/nomad.d/bootstrap.json
+      args:
+        creates: /etc/nomad.d/bootstrap.json
+
+    - name: VictoriaMetrics (usage metrics store, OTLP in, 90 days kept)
+      when: role == 'hub'
+      ansible.builtin.shell: |
+        docker inspect lb-victoriametrics >/dev/null 2>&1 && exit 0
+        docker run -d --name lb-victoriametrics --restart unless-stopped \
+          -p {{ ts_ip }}:8428:8428 -v lb-vm-data:/storage \
+          victoriametrics/victoria-metrics:latest \
+          -storageDataPath=/storage -retentionPeriod=90d
+        echo started
+      register: vm
+      changed_when: "'started' in vm.stdout"
+
+    - name: Grafana (usage dashboards)
+      when: role == 'hub'
+      ansible.builtin.shell: |
+        docker inspect lb-grafana >/dev/null 2>&1 && exit 0
+        docker run -d --name lb-grafana --restart unless-stopped \
+          -p {{ ts_ip }}:3000:3000 -v lb-grafana-data:/var/lib/grafana \
+          grafana/grafana-oss:latest
+        echo started
+      register: gf
+      changed_when: "'started' in gf.stdout"

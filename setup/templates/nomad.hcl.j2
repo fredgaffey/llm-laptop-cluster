@@ -1,0 +1,35 @@
+# Managed by load_balancer/setup (Ansible). Local edits are overwritten.
+datacenter = "home"
+name       = "{{ inventory_hostname }}"
+data_dir   = "{{ nomad_data_dir }}"
+
+# Tailscale address only: the Nomad API is never on the LAN or internet.
+bind_addr = "{{ ts_ip }}"
+
+{% if role == 'hub' %}
+server {
+  enabled          = true
+  bootstrap_expect = 1
+}
+{% endif %}
+
+client {
+  enabled = true
+  servers = ["{{ hub_ip }}:4647"]
+
+  meta {
+    role    = "{{ role }}"
+    # lb-power rewrites this live: "any" on AC, the node's own name on battery.
+    accepts = "any"
+  }
+}
+
+plugin "raw_exec" {
+  config {
+    enabled = true
+  }
+}
+
+acl {
+  enabled = true
+}
