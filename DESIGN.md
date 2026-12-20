@@ -8,7 +8,7 @@ several laptops (this Mac, deb, and 1–3 more).
 1. **Scheduler.** Jobs (shell commands, often Claude Code agents) go to
    whichever laptop is best placed to run them.
 2. **Central file catalogue.** One record of which laptop holds which files,
-   kept on an always-on machine (deb).
+   kept on the hub machine.
 3. **Data has mass.** Prefer running a job where its data already is. Copy
    only what is missing, and only from the nearest copy.
 4. **Battery rule.** A daily-use laptop on battery runs nothing, except jobs
@@ -16,6 +16,15 @@ several laptops (this Mac, deb, and 1–3 more).
    from other laptops move elsewhere.
 5. **Claude account failover.** Several Claude accounts. When one hits its
    usage limit, the next one takes over automatically.
+
+## Machines today (2026-12-21)
+
+The Mac and deb are **both daily laptops**: the battery rule applies to both.
+deb also hosts the hub (Nomad server, ledger, metrics, annex hub repo)
+because it is usually at home and plugged in. The hub's services are small and
+keep running on battery; the battery rule limits jobs, not the hub. If the
+hub sleeps, running jobs carry on but nothing new is scheduled. When the first
+dedicated compute laptop arrives, it becomes the hub (always on, lid ignored).
 
 ## Stack: off-the-shelf parts, thin glue
 

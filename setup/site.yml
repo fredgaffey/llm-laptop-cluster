@@ -118,7 +118,7 @@
   become: true
   tasks:
     - name: Wait for the Nomad server
-      when: role == 'hub'
+      when: hub | default(false) | bool
       ansible.builtin.uri:
         url: "http://{{ ts_ip }}:4646/v1/status/leader"
       register: leader
@@ -127,7 +127,7 @@
       delay: 2
 
     - name: Bootstrap Nomad ACLs once (management token saved on the hub)
-      when: role == 'hub'
+      when: hub | default(false) | bool
       ansible.builtin.shell: >
         NOMAD_ADDR=http://{{ ts_ip }}:4646 nomad acl bootstrap -json
         > /etc/nomad.d/bootstrap.json && chmod 600 /etc/nomad.d/bootstrap.json
@@ -135,7 +135,7 @@
         creates: /etc/nomad.d/bootstrap.json
 
     - name: VictoriaMetrics (usage metrics store, OTLP in, 90 days kept)
-      when: role == 'hub'
+      when: hub | default(false) | bool
       ansible.builtin.shell: |
         docker inspect lb-victoriametrics >/dev/null 2>&1 && exit 0
         docker run -d --name lb-victoriametrics --restart unless-stopped \
@@ -147,7 +147,7 @@
       changed_when: "'started' in vm.stdout"
 
     - name: Grafana (usage dashboards)
-      when: role == 'hub'
+      when: hub | default(false) | bool
       ansible.builtin.shell: |
         docker inspect lb-grafana >/dev/null 2>&1 && exit 0
         docker run -d --name lb-grafana --restart unless-stopped \

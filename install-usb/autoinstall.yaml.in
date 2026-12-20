@@ -32,9 +32,9 @@ autoinstall:
     - mkdir -p /target/etc/systemd/logind.conf.d
     - printf '[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\nHandleLidSwitchDocked=ignore\n' > /target/etc/systemd/logind.conf.d/lb-lid.conf
     # Tailscale joins on first boot (needs the network up, so not here).
-    - install -m 600 /cdrom/lb/tailscale.key /target/root/tailscale.key
+    # The key is optional: without it, run `sudo tailscale up` at the laptop.
+    - if [ -f /cdrom/lb/tailscale.key ]; then install -m 600 /cdrom/lb/tailscale.key /target/root/tailscale.key; fi
   user-data:
     runcmd:
       - curl -fsSL https://tailscale.com/install.sh | sh
-      - tailscale up --auth-key="file:/root/tailscale.key" --ssh=false --hostname="$(cat /etc/hostname)"
-      - shred -u /root/tailscale.key
+      - if [ -f /root/tailscale.key ]; then tailscale up --auth-key="file:/root/tailscale.key" --hostname="$(cat /etc/hostname)"; shred -u /root/tailscale.key; fi

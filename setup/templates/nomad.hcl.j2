@@ -6,7 +6,7 @@ data_dir   = "{{ nomad_data_dir }}"
 # Tailscale address only: the Nomad API is never on the LAN or internet.
 bind_addr = "{{ ts_ip }}"
 
-{% if role == 'hub' %}
+{% if hub | default(false) | bool %}
 server {
   enabled          = true
   bootstrap_expect = 1
