@@ -1,0 +1,40 @@
+# Ubuntu 24.04 autoinstall for a load-balancer compute laptop.
+# build-iso.sh fills in the @@...@@ values. The installer still asks
+# "Continue with autoinstall?" once, so a stray boot never wipes a laptop.
+autoinstall:
+  version: 1
+  locale: en_AU.UTF-8
+  keyboard:
+    layout: us
+  timezone: Australia/Sydney
+@@NETWORK@@
+  identity:
+    hostname: lb-node          # renamed below to lb-<serial>
+    username: fred
+    password: "@@PASSWORD_HASH@@"
+  ssh:
+    install-server: true
+    allow-pw: false
+    authorized-keys:
+      - "@@SSH_PUBKEY@@"
+  storage:
+    layout:
+      name: lvm
+      sizing-policy: all       # use the whole disk for the root volume
+      match:
+        size: largest          # WIPES the largest internal disk
+  packages: [git-annex, rsync, jq, curl, chrony]
+  late-commands:
+    # Unique name from the serial number, e.g. lb-8f3k2a.
+    - SER=$(tr -cd 'A-Za-z0-9' < /sys/class/dmi/id/product_serial | tail -c 6 | tr A-Z a-z); [ -n "$SER" ] || SER=$(tr -cd 0-9a-f < /proc/sys/kernel/random/uuid | head -c 6); echo "lb-$SER" > /target/etc/hostname; sed -i "s/lb-node/lb-$SER/g" /target/etc/hosts
+    # A compute laptop never sleeps, lid shut or not.
+    - curtin in-target -- systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+    - mkdir -p /target/etc/systemd/logind.conf.d
+    - printf '[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\nHandleLidSwitchDocked=ignore\n' > /target/etc/systemd/logind.conf.d/lb-lid.conf
+    # Tailscale joins on first boot (needs the network up, so not here).
+    - install -m 600 /cdrom/lb/tailscale.key /target/root/tailscale.key
+  user-data:
+    runcmd:
+      - curl -fsSL https://tailscale.com/install.sh | sh
+      - tailscale up --auth-key="file:/root/tailscale.key" --ssh=false --hostname="$(cat /etc/hostname)"
+      - shred -u /root/tailscale.key
