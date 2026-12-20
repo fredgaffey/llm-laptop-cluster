@@ -46,11 +46,39 @@
       ansible.builtin.apt:
         name: nomad
 
-    - name: Nomad config
+    - name: Nomad data folder belongs to fred
+      ansible.builtin.file:
+        path: "{{ nomad_data_dir }}"
+        state: directory
+        owner: fred
+        group: fred
+        mode: "0700"
+
+    - name: Nomad config (readable by fred, who runs Nomad)
       ansible.builtin.template:
         src: templates/nomad.hcl.j2
         dest: "{{ nomad_config_dir }}/nomad.hcl"
+        owner: root
+        group: fred
         mode: "0640"
+      notify: restart nomad
+
+    # The package runs Nomad as root, so raw_exec jobs would run as root.
+    # Run it as fred instead, like on the Mac: jobs then run as fred.
+    - name: Folder for Nomad's systemd override
+      ansible.builtin.file:
+        path: /etc/systemd/system/nomad.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Run Nomad as fred
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/nomad.service.d/lb-user.conf
+        content: |
+          [Service]
+          User=fred
+          Group=fred
+        mode: "0644"
       notify: restart nomad
 
     - name: Nomad starts on boot
@@ -119,6 +147,7 @@
       ansible.builtin.systemd:
         name: nomad
         state: restarted
+        daemon_reload: true
 
 # ---------------------------------------------------------------- macOS
 - name: macOS nodes
