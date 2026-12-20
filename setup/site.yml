@@ -12,6 +12,7 @@
       ansible.builtin.command: tailscale ip -4
       register: ts
       changed_when: false
+      check_mode: false   # read-only, so also run it in --check dry runs
     - ansible.builtin.set_fact:
         ts_ip: "{{ ts.stdout_lines[0] }}"
 
@@ -29,16 +30,17 @@
         update_cache: true
         cache_valid_time: 86400
 
-    - name: HashiCorp apt key
-      ansible.builtin.get_url:
-        url: https://apt.releases.hashicorp.com/gpg
-        dest: /usr/share/keyrings/hashicorp.asc
-        mode: "0644"
-
     - name: HashiCorp apt repo
-      ansible.builtin.apt_repository:
-        repo: "deb [signed-by=/usr/share/keyrings/hashicorp.asc] https://apt.releases.hashicorp.com {{ ansible_distribution_release }} main"
-        filename: hashicorp
+      ansible.builtin.deb822_repository:
+        name: hashicorp
+        uris: https://apt.releases.hashicorp.com
+        suites: "{{ ansible_distribution_release }}"
+        components: main
+        signed_by: https://apt.releases.hashicorp.com/gpg
+
+    - name: Refresh apt after adding the repo
+      ansible.builtin.apt:
+        update_cache: true
 
     - name: Install Nomad
       ansible.builtin.apt:
@@ -56,6 +58,51 @@
         name: nomad
         enabled: true
         state: started
+
+    # ---- New compute laptops only: never deb or anyone's daily laptop ----
+    - name: Name the laptop after its inventory name (e.g. wombat)
+      when: role == 'compute'
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Same name in /etc/hosts
+      when: role == 'compute'
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1\s'
+        line: "127.0.1.1 {{ inventory_hostname }}"
+
+    - name: Same name in Tailscale
+      when: role == 'compute'
+      ansible.builtin.command: tailscale set --hostname={{ inventory_hostname }}
+      changed_when: false
+
+    - name: Has the install password already been replaced?
+      when: role == 'compute'
+      ansible.builtin.stat:
+        path: /etc/lb-password-set
+      register: pwmark
+
+    - name: Replace the install password with a random 12-character one
+      when: role == 'compute' and not pwmark.stat.exists
+      vars:
+        # No 0/O, 1/l/I: easy to read off a password manager and type.
+        pw: "{{ lookup('ansible.builtin.password', 'secrets/passwords/' ~ inventory_hostname ~ ' length=12 chars=abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789') }}"
+      ansible.builtin.user:
+        name: fred
+        password: "{{ pw | password_hash('sha512') }}"
+
+    - name: Remember that it was replaced (so deleting the local copy is safe)
+      when: role == 'compute' and not pwmark.stat.exists
+      ansible.builtin.copy:
+        dest: /etc/lb-password-set
+        content: "set by load_balancer setup\n"
+        mode: "0644"
+
+    - name: Tell Fred where the new password is
+      when: role == 'compute' and not pwmark.stat.exists
+      ansible.builtin.debug:
+        msg: "New password for {{ inventory_hostname }} is in setup/secrets/passwords/{{ inventory_hostname }}. Put it in your password manager, then delete that file."
 
     - name: Dedicated compute laptops ignore the lid switch
       when: role == 'compute'
@@ -81,6 +128,10 @@
     nomad_config_dir: "{{ ansible_env.HOME }}/.config/lb/nomad"
     nomad_data_dir: "{{ ansible_env.HOME }}/.local/share/lb/nomad"
   tasks:
+    - name: HashiCorp Homebrew tap (source of Nomad)
+      community.general.homebrew_tap:
+        name: hashicorp/tap
+
     - name: Homebrew packages
       community.general.homebrew:
         name: [git-annex, hashicorp/tap/nomad, jq]
