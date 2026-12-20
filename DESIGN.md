@@ -74,6 +74,52 @@ output says the usage limit was hit, it records the reset time and retries on
 the next account. For resumed sessions it copies the session transcript into
 the next account's folder first.
 
+## Usage tracking and coordination
+
+Requirement 6: one central view of token use across every laptop, session
+and account, and one place that decides who may start an agent.
+
+Today `~/usage-coord/` does the deciding with shared files and a `mkdir`
+lock. That works only on this Mac, and a crashed session's claim stays
+forever. It moves to deb as a small network service.
+
+### Tracking (off the shelf)
+
+| Need | Part |
+|---|---|
+| Live token counts | **Claude Code's built-in OpenTelemetry export** (`CLAUDE_CODE_ENABLE_TELEMETRY=1`). Every session, on every laptop, sends token and cost metrics, tagged with machine, account and project via `OTEL_RESOURCE_ATTRIBUTES`. |
+| Store | **VictoriaMetrics** on deb: one binary, accepts OTLP directly, Prometheus-compatible queries. |
+| Dashboard | **Grafana** on deb: burn rate per account, machine and project. |
+| History before this existed | **ccusage** reads the local session logs on each laptop. |
+| The real limit % | The plan's `/usage` screen, read per account (the hub's `read-usage.sh` approach, run on deb with each account's `CLAUDE_CONFIG_DIR`). |
+
+The limit % is the truth but slow to read (about 60 s, every 30 min). Token
+counts are live but are not the limit. The ledger joins them: it learns
+"tokens per 1%" for each account from past readings, and estimates the
+current % between readings.
+
+### Coordination (small custom service: the ledger)
+
+A small HTTP service with SQLite on deb, next to the Nomad server. It
+replaces `claims.json`:
+
+- **Slots are leases.** Before starting an agent, a session asks the ledger
+  for a slot and gets back yes/no plus which account to use. The session
+  renews the lease every minute. If it crashes, the lease expires and the
+  slot frees itself.
+- **Pool size** uses the hub's protocol: enough agents to use the headroom
+  by the window's reset, no new agents above 90%, stop above 97%. Fred's
+  interactive use comes first.
+- **Fair share** between active projects, with requests logged.
+- **Account choice and failover are the same decision.** `lb-claude` asks
+  the ledger for an account, and the ledger skips accounts that are cooling
+  down or close to their limit.
+- **Times from deb.** The ledger uses its own clock only, because laptop
+  clocks drift (this Mac was 3 h slow on 2026-12-21).
+
+The `~/usage-coord` peers move over by swapping their file edits for calls to
+`lb-slot acquire|renew|release`.
+
 ## Known risks
 
 - **deb's disk is 100% full** (8.5 GB free of 937 GB, 2026-12-21). The hub
