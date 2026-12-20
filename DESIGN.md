@@ -130,3 +130,25 @@ The `~/usage-coord` peers move over by swapping their file edits for calls to
   clear-cut option, and LiteLLM can fail over between keys off the shelf.
 - Nomad's `raw_exec` runs commands with no sandbox. Keep the Nomad API on the
   tailnet only, with ACLs on.
+
+## Machines: specs and operating systems
+
+**Specs are mostly automatic.** Each Nomad client detects its CPU cores,
+RAM, disk, OS and architecture, and with the NVIDIA device plugin its GPU
+and VRAM. Jobs state what they need (`resources`, `constraint`,
+`device "nvidia/gpu"`), and Nomad only places them on machines that fit.
+`NODES.md` keeps the human-readable list: model, specs, role (always-on or
+daily), OS, and what each machine is good for.
+
+**OS choice:**
+
+- **Dedicated compute laptops: Ubuntu 24.04 LTS**, the same as deb. One
+  setup script fits them all. Linux runs headless with the lid shut, stays
+  out of sleep reliably, runs CUDA and Docker natively (Docker gives jobs a
+  sandbox), and has git-annex and Nomad as first-class packages.
+- **Daily laptops keep their own OS.** The battery rule protects them.
+- **Variety only where a job needs it:**
+  - macOS for Xcode/iOS builds (e.g. LibationMobile) and Apple-silicon
+    work. Fred's Mac covers that.
+  - Windows only if a job truly needs it. It is the weakest node: git-annex
+    and power handling are poor there, and WSL2 is usually enough.
