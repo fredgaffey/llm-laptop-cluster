@@ -181,3 +181,22 @@ daily), OS, and what each machine is good for.
 - Account logins live only on the masters (deb, Mac). Compute laptops get short-lived
   credentials per job, not a standing copy, so a lost laptop leaks no logins.
 - Orchestrators run only on the masters.
+
+## Self-healing compute laptops (Fred, 2026-12-21)
+
+Goal: anyone (e.g. Fred's dad) can fix a compute laptop by power-cycling it.
+- Each compute laptop keeps a small USB stick plugged in, first in boot order.
+- The stick's GRUB counts boots in a writable grubenv on the stick, then chainloads the
+  internal disk. The installed OS clears the counter once healthy (online, Tailscale up,
+  ~10 min uptime). Counter reaches 3 => unattended reinstall (no "yes" prompt).
+  No bootable OS on the disk => reinstall at once.
+- Identity survives reinstall: hostname from a serial-number -> name map, so wombat comes
+  back as wombat; first boot pulls its setup (ansible-pull or hub-run playbook).
+- Needs a reusable, pre-approved Tailscale auth key tagged tag:compute; the hub removes
+  the stale old node entry after a rebuild.
+- Compute laptops are stateless: durable data lives on the NAS, deb or the Mac (git-annex
+  copies there); agents push results back as they go. A rebuild loses only scratch.
+- Dad's instructions: hold power until off, turn on; if still broken after 3 tries, leave
+  it 20 minutes.
+- Also bake into the stick: clear Intel RST/IMSM RAID tags (wombat), and restart
+  netplan-wpa-* once wpa_supplicant exists (possum's 203/EXEC race).
