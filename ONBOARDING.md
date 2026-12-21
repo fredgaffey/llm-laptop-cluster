@@ -1,0 +1,31 @@
+# Adding a laptop
+
+Plays live in `setup/`. The laptop must be on Tailscale (appears as `lb-xxxxxx`).
+
+1. Pick the next name from NODES.md (e.g. `numbat`). On the laptop (or over ssh):
+   `sudo hostnamectl set-hostname numbat && sudo tailscale set --hostname=numbat`
+2. Add one line to `setup/inventory.ini` under `[linux]`:
+   `numbat ansible_host=<tailscale-ip> role=compute   # model, CPU, RAM`
+3. Put the become password in a temp vars file (never on the command line):
+   `printf 'ansible_become_password: password\n' > /tmp/b.yml` (delete after).
+4. Run, from `setup/`, in this order (`-e @/tmp/b.yml` on each):
+   - `ansible-playbook site.yml --limit numbat`   (packages, Nomad, sudo, lid, hostname)
+   - `ansible-playbook ssh-mesh.yml --limit <all compute hosts + freds-macbook-pro>`
+     (needs every compute host in `--limit` so the key lists are complete; deb is
+     left out on purpose, so it won't know the new name)
+   - `ansible-playbook nomad.yml --limit numbat`   (client of wombat's server)
+   - `ansible-playbook wired.yml --limit numbat`   (USB Ethernet netplan; one node at a time)
+5. Check: `ssh wombat` then
+   `NOMAD_ADDR=http://100.79.119.47:4646 NOMAD_TOKEN=$(sudo jq -r .SecretID /etc/nomad-acl/bootstrap.json) nomad node status`
+6. Update NODES.md, commit.
+
+`setup/onboard.sh NAME TS_IP "comment"` does steps 2-4 for you (it asks for no
+password on the command line: it reads `ANSIBLE_BECOME_PASS` from the environment,
+default `password`).
+
+## Notes
+- Nomad server: the node with `nomad_server=true` (wombat). Clients find it via
+  `nomad_server_ip` in inventory.ini. ACL token: `/etc/nomad-acl/bootstrap.json` on wombat (root).
+- Wired: r8152 USB gigabit gets metric 100 (beats Wi-Fi 600); any other wired link
+  (phone USB tether) gets metric 700, so it never becomes the default route over Wi-Fi.
+- Wi-Fi netplan (`50-cloud-init.yaml`) is never touched by these plays.

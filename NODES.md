@@ -59,3 +59,7 @@ bilby, platypus, kangaroo, galah. Skip hard spellings (quokka, echidna).
 | possum | HP Envy x360 14-fc0xxx | Core Ultra 7 155U 12c/14t | 16 GB LPDDR5-6400, soldered | 512 GB | Tailscale 100.111.23.3; ~4x wombat (sha256 multi) |
 | dingo | HP Pavilion Plus 14-ew0xxx | i7-1355U 10c/12t | 16 GB | Samsung 512 GB | Tailscale 100.66.184.53; first install from the CIDATA stick |
 | wombat | HP Pavilion x360 14-dw0xxx | i5-1035G1 4c/8t, 15 W (PL1 17 W, PL2 40 W) | 8 GB DDR4-3200, 1 slot free (max 32) | 512 GB SSD + 27 GB Optane (free) | Tailscale 100.79.119.47; 98 °C at full load |
+| koala | HP Pavilion x360 14-ek1xxx | i5-1335U 10c/12t | 16 GB | | Tailscale 100.79.54.115 |
+| emu | HP ENVY x360 15-ee0xxx | Ryzen 5 4500U 6c/6t | 8 GB | | Tailscale 100.100.38.118; Wi-Fi needed wpasupplicant installing |
+
+See ONBOARDING.md for adding a laptop. Nomad server: wombat (100.79.119.47:4646, ACL token in /etc/nomad-acl/ on wombat).
