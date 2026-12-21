@@ -4,10 +4,10 @@
 #   ansible-playbook sched.yml -e @/path/become.yml
 #
 # Copies lb/ and bench/ results to /opt/lb, runs `python3 -m lb.sched serve` as
-# the system user lb-sched, state (SQLite) in /var/lib/lb-sched. The service
-# uses the agents' Nomad token (submit/read only, from ~/.config/lb/nomad.token
-# on the machine running this play), readable only by lb-sched. Listens on the
-# Tailscale address, port 7490.
+# the system user lb-sched, state (SQLite, lease baselines) in /var/lib/lb-sched.
+# The service has its own Nomad token (policy lb-sched: jobs + node drain/
+# eligibility/meta), made on wombat, readable only by lb-sched. Listens on the
+# Tailscale address, port 7490. Clients authenticate with their own Nomad token.
 
 - name: lb-sched on the Nomad server
   hosts: linux
@@ -17,7 +17,6 @@
     state_dir: /var/lib/lb-sched
     conf_dir: /etc/lb-sched
     sched_port: 7490
-    token_src: "{{ lookup('env', 'HOME') }}/.config/lb/nomad.token"
   tasks:
     - name: Only the Nomad server
       ansible.builtin.meta: end_host
@@ -58,13 +57,35 @@
       loop: [lb, bench]
       notify: restart lb-sched
 
-    - name: Nomad token for the service (readable by lb-sched only)
+    # lb-sched needs more than the agents' token: node drains, eligibility and
+    # meta for leases. It gets its own policy and token, made here with the
+    # management token, which never leaves wombat and is never printed.
+    - name: ACL policy for lb-sched
       ansible.builtin.copy:
-        src: "{{ token_src }}"
-        dest: "{{ conf_dir }}/nomad.token"
+        dest: "{{ conf_dir }}/policy.hcl"
         owner: lb-sched
-        group: lb-sched
         mode: "0400"
+        content: |
+          namespace "default" { policy = "write" }
+          namespace "*" { policy = "read" }
+          node  { policy = "write" }
+          agent { policy = "read" }
+
+    - name: lb-sched's own Nomad token (created once; never printed)
+      ansible.builtin.shell: |
+        set -e
+        umask 077
+        export NOMAD_ADDR=http://{{ ts.stdout_lines[0] }}:4646
+        export NOMAD_TOKEN=$(jq -r .SecretID /etc/nomad-acl/bootstrap.json)
+        nomad acl policy apply -description "lb-sched: jobs, drains, leases" lb-sched {{ conf_dir }}/policy.hcl >/dev/null
+        t={{ conf_dir }}/nomad.token
+        if [ -s "$t" ] && NOMAD_TOKEN=$(cat "$t") nomad acl token self -json 2>/dev/null \
+             | jq -e '.Policies | index("lb-sched")' >/dev/null; then echo kept; exit 0; fi
+        nomad acl token create -name lb-sched -policy lb-sched -json | jq -r .SecretID > "$t.new"
+        chown lb-sched:lb-sched "$t.new"; chmod 400 "$t.new"; mv "$t.new" "$t"
+        echo created
+      register: tok
+      changed_when: "'created' in tok.stdout"
       no_log: true
       notify: restart lb-sched
 
