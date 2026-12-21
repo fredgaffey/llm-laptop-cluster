@@ -214,7 +214,7 @@ def mem_limit_mb(mem: int) -> int:
 def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, mem: int = 1024,
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
               held: dict[str, int] | None = None, job_id: str | None = None,
-              cpu_limit: float | None = 1.0, os: str = "linux") -> dict:
+              cpu_limit: float | None = 1.0, os: str = "linux", cores: float | None = None) -> dict:
     """cpu_limit: hard CPU cap in cores (systemd user scope CPUQuota); None = no cap.
     Callers pass the requested cores; the default 1.0 matches cpu=1000.
     os: linux | darwin | any, a constraint on Nomad's ${attr.kernel.name}.
@@ -235,7 +235,8 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     # What this job booked, for sizing worker pools: use $LB_CPUS, never nproc / os.cpus()
     # (those report the whole laptop; the CPU quota is invisible to them). Thread-pool
     # libraries default to it too.
-    ncpu = max(1, -(-int(cpu) // 1000))
+    # cores = what was booked (--cpu / 1000); `cpu` here may already be Nomad MHz.
+    ncpu = max(1, int(-(-(cores if cores is not None else cpu / 1000) // 1)))
     script += (f"export LB_CPUS={ncpu} LB_MEM_MB={int(mem)}\n"
                "export OMP_NUM_THREADS=${OMP_NUM_THREADS:-$LB_CPUS} OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-$LB_CPUS} "
                "MKL_NUM_THREADS=${MKL_NUM_THREADS:-$LB_CPUS}\n")

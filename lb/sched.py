@@ -588,7 +588,7 @@ def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE,
     inputs = list(json.loads(row["inputs"] or "{}"))
     job = build_job(name=row["name"], command=json.loads(row["command"]), origin=row["origin"] or "",
                     cpu=max(int(row["cpu"] * mhz_per_core / CPU_PER_CORE), 1), mem=row["mem"], gpu=bool(row["gpu"]), inputs=inputs,
-                    battery_ok=bool(row["battery_ok"]), job_id=nomad_id,
+                    battery_ok=bool(row["battery_ok"]), job_id=nomad_id, cores=row["cpu"] / CPU_PER_CORE,
                     os=(row["os"] if "os" in row.keys() else None) or "linux",
                     cpu_limit=None if (row["cpu_limit"] if "cpu_limit" in row.keys() else "cores") == "none"
                     else row["cpu"] / CPU_PER_CORE)
