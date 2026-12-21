@@ -2175,6 +2175,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, self.server.sched.load_history(time.time() - hours * 3600, step))
         if method == "GET" and parts == ["dash", "data"]:
             return self.send(200, self.server.sched.dash_data())
+        # Cluster inspection (lb/clusterview.py): read-only, for people and AIs.
+        if method == "GET" and parts[:1] == ["cluster"]:
+            from lb import clusterview as cv
+            q = urllib.parse.parse_qs(url.query)
+            node = (q.get("node") or [""])[0]
+            if parts == ["cluster"]:
+                return self.send(200, cv.overview(self.server.sched))
+            if parts == ["cluster", "procs"] and node:
+                return self.send(200, cv.procs(self.server.sched, node, (q.get("sort") or ["cpu"])[0],
+                                               int((q.get("limit") or ["25"])[0])))
+            if parts == ["cluster", "disk"] and node:
+                return self.send(200, cv.disk(self.server.sched, node))
+            return self.send(404, {"error": "try /cluster, /cluster/procs?node=X, /cluster/disk?node=X"})
+        if method == "POST" and len(parts) == 3 and parts[0] == "inspect":
+            from lb import clusterview as cv
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                return self.send(200, cv.put(self.server.sched, parts[1], parts[2], self.rfile.read(min(n, cv.MAX_REPORT + 1))))
+            except (LookupError, ValueError) as e:
+                return self.send(400, {"error": str(e)})
+        if parts == ["mcp"]:
+            from lb import clusterview as cv
+            if method != "POST":
+                return self.send(405, {"error": "MCP: POST JSON-RPC here (streamable HTTP, JSON responses)"})
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                msg = json.loads(self.rfile.read(min(n, 1 << 20)) or b"{}")
+            except ValueError:
+                return self.send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+            out = [cv.mcp(self.server.sched, m) for m in msg] if isinstance(msg, list) else cv.mcp(self.server.sched, msg)
+            if out is None or out == [None] * (len(msg) if isinstance(msg, list) else 1):
+                self.send_response(202); self.send_header("Content-Length", "0"); self.end_headers()
+                return
+            return self.send(200, [o for o in out if o] if isinstance(out, list) else out)
         if method == "POST" and len(parts) == 2 and parts[0] == "hw":
             n = int(self.headers.get("Content-Length") or 0)
             if n > 4000:
