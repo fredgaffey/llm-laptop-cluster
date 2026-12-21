@@ -1,0 +1,21 @@
+host koala
+nproc 12
+mem_gb 15
+load_before 0.87
+on_ac 1
+cpu1_gbs 1.82
+py1_mops 13.1
+all_w0 gbs=17.55 temp=81 mhz=1167 load=5.26
+all_w1 gbs=17.47 temp=84 mhz=1244 load=7.92
+all_w2 gbs=16.84 temp=86 mhz=1132 load=9.53
+all_w3 gbs=16.89 temp=86 mhz=1283 load=10.50
+all_w4 gbs=16.13 temp=83 mhz=1065 load=11.33
+all_w5 gbs=13.97 temp=78 mhz=1146 load=11.60
+all_w6 gbs=15.19 temp=79 mhz=1033 load=11.76
+all_w7 gbs=13.98 temp=77 mhz=1489 load=11.85
+all_w8 gbs=14.78 temp=78 mhz=1035 load=11.91
+all_w9 gbs=13.98 temp=77 mhz=1213 load=11.95
+disk_write_mbs 1.6
+disk_read_mbs 2.0
+disk_free_gb 434
+done 1
