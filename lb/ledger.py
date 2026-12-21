@@ -105,6 +105,7 @@ class Store:
         if path != ":memory:":
             os.makedirs(os.path.dirname(path), exist_ok=True)
         self.db = sqlite3.connect(path, check_same_thread=False)
+        self.path = path
         self.lock = threading.Lock()
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS readings(
@@ -128,6 +129,8 @@ class Store:
                 id TEXT PRIMARY KEY, holder TEXT, project TEXT, account TEXT,
                 acquired REAL, expires REAL);
         """)
+        from lb import usagedb
+        usagedb.init(self.db)
         cols = [r[1] for r in self.db.execute("PRAGMA table_info(readings)")]
         if "agents" not in cols:
             self.db.execute("ALTER TABLE readings ADD COLUMN agents INTEGER")
@@ -264,7 +267,8 @@ def _node_methods():
         rows = self.db.execute("SELECT ts, weekly, data FROM tracker ORDER BY ts").fetchall()
         # Exact API value per minute from every machine's logs (backfill), when present:
         # priced per message by the model actually used then.
-        mins = self.db.execute("SELECT minute, SUM(usd) FROM usd_minutes GROUP BY minute ORDER BY minute").fetchall()
+        mins = self.db.execute("SELECT CAST(ts / 60 AS INT) * 60 AS minute, SUM(usd_then) FROM message_cost "
+                               "GROUP BY minute ORDER BY minute").fetchall()
         mm = [m for m, _ in mins]
         cum = [0.0]
         for _, u in mins:
@@ -620,6 +624,25 @@ def make_handler(ledger: Ledger):
             now = time.time()
             if u.path in ("/", "/index.html"):
                 return self._html()
+            if u.path.startswith("/msg/"):
+                from lb import usagedb
+                q = parse_qs(u.query)
+                try:
+                    if u.path == "/msg/breakdown":
+                        by = (q.get("by", ["day"])[0]).split(",")
+                        since = float(q.get("since", [now - 30 * 86400])[0])
+                        until = float(q.get("until", [now + 60])[0])
+                        with ledger.store.lock:
+                            return self._send(200, usagedb.breakdown(ledger.store.db, by, since, until))
+                    if u.path == "/msg/sql":
+                        return self._send(200, usagedb.readonly_query(ledger.store.path, q.get("q", [""])[0]))
+                    if u.path == "/msg/prices":
+                        cur = ledger.store.db.execute("SELECT * FROM prices ORDER BY model, effective_from")
+                        return self._send(200, {"columns": [d[0] for d in cur.description],
+                                                "rows": [list(r) for r in cur.fetchall()]})
+                except (ValueError, sqlite3.Error) as e:
+                    return self._send(400, {"error": str(e)})
+                return self._send(404, {"error": "try /msg/breakdown, /msg/sql, /msg/prices"})
             if u.path == "/nodes":
                 return self._send(200, {"nodes": ledger.store.nodes(now)})
             if u.path == "/nodes/history":
@@ -680,6 +703,24 @@ def make_handler(ledger: Ledger):
                     return self._send(400, {"error": "need machine, from, to, by_model"})
                 ledger.store.add_tokens(body["machine"][:40], body)
                 return self._send(200, {"ok": True})
+            if p == "/messages":
+                from lb import usagedb
+                if not isinstance(body.get("machine"), str) or not isinstance(body.get("rows"), list):
+                    return self._send(400, {"error": "need machine, rows"})
+                with ledger.store.lock:
+                    return self._send(200, {"stored": usagedb.insert(ledger.store.db, body["machine"], body["rows"])})
+            if p == "/prices":
+                # add a dated price row: {"model", "effective_from" (epoch), "input", "cw5", "cw1h",
+                # "cache_read", "output", optional long_threshold/long_factor/fast_factor/source}
+                f = ["model", "effective_from", "input", "cw5", "cw1h", "cache_read", "output",
+                     "long_threshold", "long_factor", "fast_factor", "source"]
+                if not all(k in body for k in f[:7]):
+                    return self._send(400, {"error": "need " + ", ".join(f[:7])})
+                with ledger.store.lock:
+                    ledger.store.db.execute("INSERT OR REPLACE INTO prices VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                            [body.get(k) for k in f])
+                    ledger.store.db.commit()
+                return self._send(200, {"ok": True})
             if p == "/usd-minutes":
                 n = 0
                 with ledger.store.lock:
@@ -717,6 +758,19 @@ def poller(ledger: Ledger, every: int) -> None:
         time.sleep(every)
 
 
+def send_messages(url: str, token: str, machine: str, since: float) -> int:
+    """Send this machine's Claude message metadata (no text) since `since`, in chunks."""
+    import urllib.request
+    from lb import usagedb
+    rows = usagedb.scan_messages(since)
+    for i in range(0, len(rows), 5000):
+        req = urllib.request.Request(f"{url.rstrip('/')}/messages", method="POST",
+                                     data=json.dumps({"machine": machine, "rows": rows[i:i + 5000]}).encode(),
+                                     headers={"Content-Type": "application/json", "X-LB-Token": token})
+        urllib.request.urlopen(req, timeout=120).read()
+    return len(rows)
+
+
 def reporter(url: str, every: int, token: str) -> None:
     """Probe here (this machine has a Claude login) and send readings to the hub."""
     import urllib.request
@@ -734,17 +788,12 @@ def reporter(url: str, every: int, token: str) -> None:
                 urllib.request.urlopen(req, timeout=10).read()
         except Exception as e:
             print(f"tokens report failed: {e}", flush=True)
-        if time.time() - last_minutes > 3600:     # self-healing exact API value, last 26 h
+        if time.time() - last_minutes > 600:      # message metadata, last 26 h (re-sent: self-healing)
             try:
-                from lb import tokens as _tok
-                mins = _tok.usd_minutes(time.time() - 26 * 3600)
-                req = urllib.request.Request(f"{url}/usd-minutes", method="POST",
-                                             data=json.dumps({"machines": {machine: mins}}).encode(),
-                                             headers={"Content-Type": "application/json", "X-LB-Token": token})
-                urllib.request.urlopen(req, timeout=60).read()
+                send_messages(url, token, machine, time.time() - 26 * 3600)
                 last_minutes = time.time()
             except Exception as e:
-                print(f"usd-minutes report failed: {e}", flush=True)
+                print(f"messages report failed: {e}", flush=True)
         for a in load_accounts():
             try:
                 with urllib.request.urlopen(f"{url}/usage", timeout=10) as r:
@@ -791,7 +840,13 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=7480)
     ap.add_argument("--poll", type=int, default=60, help="seconds between probes; 0 = never probe here")
     ap.add_argument("--report-to", metavar="URL", help="don't serve: probe here and POST readings to this hub")
+    ap.add_argument("--backfill-messages", action="store_true",
+                    help="with --report-to: send ALL of this machine's message metadata once, then exit")
     args = ap.parse_args(argv)
+    if args.report_to and args.backfill_messages:
+        n = send_messages(args.report_to, load_token(), machine_name(), 0)
+        print(f"sent {n} messages")
+        return
     if args.report_to:
         print(f"lb-ledger reporter -> {args.report_to} (every {args.poll}s)", flush=True)
         reporter(args.report_to, max(args.poll, 30), load_token())

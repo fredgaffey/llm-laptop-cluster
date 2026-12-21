@@ -2028,14 +2028,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
-        if method == "GET" and parts[:1] in (["usage"], ["slots"], ["claims"], ["plan"], ["usage-log"]) or \
+        if method == "GET" and parts == ["spend"]:
+            raw = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "spend.html"), "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if method == "GET" and parts[:1] in (["usage"], ["slots"], ["claims"], ["plan"], ["usage-log"], ["msg"]) or \
                 (method == "GET" and parts == ["usage-history"]):
             # Claude plan usage, from lb-ledger on this machine (:7480): one address for agents.
             path = "/history" if parts == ["usage-history"] else url.path
             try:
                 with urllib.request.urlopen(f"http://{self.server.server_address[0]}:7480{path}"
-                                            + (f"?{url.query}" if url.query else ""), timeout=5) as r:
+                                            + (f"?{url.query}" if url.query else ""), timeout=20) as r:
                     return self.send(200, json.loads(r.read()))
+            except urllib.error.HTTPError as e:
+                try:
+                    return self.send(e.code, json.loads(e.read()))
+                except ValueError:
+                    return self.send(e.code, {"error": str(e)})
             except Exception as e:
                 return self.send(502, {"error": f"lb-ledger not answering: {e}"})
         if method == "GET" and parts == ["alerts"]:

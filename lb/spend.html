@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude spend</title>
+<link rel="manifest" href="/pwa/manifest.webmanifest">
+<link rel="icon" href="/pwa/icon-192.png">
+<meta name="theme-color" content="#151515">
+<style>
+  :root {
+    --bg: #f6f5f2; --card: #ffffff; --ink: #1d1d1b; --muted: #6b6a66; --line: #e4e2dc; --accent: #2b59c3; --bad: #c0392b;
+    --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --other: #9a9892;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151515; --card: #1f1f1f; --ink: #ecebe7; --muted: #9a9892; --line: #2e2e2c; --accent: #7ea2ff; --bad: #ef6b5b;
+            --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --other: #6b6a66; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 22px 24px 8px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; font-weight: 650; }
+  h2 { font-size: 15px; margin: 0 0 8px; font-weight: 650; }
+  .tabs { display: flex; gap: 4px; }
+  .tabs a { padding: 5px 12px; border-radius: 999px; color: var(--muted); text-decoration: none; border: 1px solid var(--line); font-size: 13px; }
+  .tabs a.on { color: var(--ink); border-color: var(--accent); font-weight: 600; }
+  .sub { color: var(--muted); font-size: 13px; }
+  main { padding: 6px 24px 40px; display: grid; gap: 14px; max-width: 1200px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .bar .lab { font-size: 12px; color: var(--muted); margin: 0 4px 0 10px; }
+  .bar .lab:first-child { margin-left: 0; }
+  button.pill { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 999px; border: 1px solid var(--line);
+                background: var(--card); color: var(--muted); cursor: pointer; }
+  button.pill.on { color: var(--ink); border-color: var(--accent); font-weight: 600; }
+  .tiles { display: flex; gap: 26px; flex-wrap: wrap; }
+  .tile b { display: block; font-size: 24px; font-variant-numeric: tabular-nums; font-weight: 650; }
+  .tile span { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; margin: 4px 0 6px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  svg { display: block; width: 100%; }
+  svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .grid line { stroke: var(--line); }
+  #tip { position: fixed; pointer-events: none; background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+         padding: 8px 10px; font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.15); display: none; z-index: 9; min-width: 160px; }
+  #tip .r { display: flex; justify-content: space-between; gap: 12px; font-variant-numeric: tabular-nums; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; white-space: normal; word-break: break-all; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; position: sticky; top: 0; background: var(--card); }
+  .scroll { max-height: 460px; overflow: auto; }
+  textarea { width: 100%; min-height: 90px; font: 13px/1.4 ui-monospace, Menlo, monospace; background: var(--bg); color: var(--ink);
+             border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+  .err { color: var(--bad); font-weight: 600; }
+  code { font: 12px ui-monospace, Menlo, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Claude spend</h1>
+  <nav class="tabs"><a href="/dash">Laptops</a><a class="on" href="/spend">Claude spend</a></nav>
+  <div class="sub" id="when"></div>
+</header>
+<main>
+  <div class="card">
+    <div class="bar" id="filters">
+      <span class="lab">Range</span>
+      <button class="pill" data-range="1">24 h</button><button class="pill on" data-range="7">7 days</button>
+      <button class="pill" data-range="30">30 days</button><button class="pill" data-range="0">All</button>
+      <span class="lab">Prices</span>
+      <button class="pill on" data-price="then">At the time</button><button class="pill" data-price="now">Today's</button>
+    </div>
+    <div class="tiles" style="margin-top:14px">
+      <div class="tile"><b id="t-usd">…</b><span>API value</span></div>
+      <div class="tile"><b id="t-msg">…</b><span>messages</span></div>
+      <div class="tile"><b id="t-out">…</b><span>output tokens</span></div>
+      <div class="tile"><b id="t-per">…</b><span>per day</span></div>
+    </div>
+    <div class="sub" style="margin-top:8px">What this use would cost on the API at list prices. Built from metadata only
+      (time, model, project, token counts) read from Claude Code's logs on the Mac and deb. No message text is stored.</div>
+  </div>
+
+  <div class="card">
+    <h2 id="ctitle">API value per day, by model</h2>
+    <div class="legend" id="legend"></div>
+    <svg id="chart" height="240" role="img" aria-label="API value over time by model family"></svg>
+  </div>
+
+  <div class="card">
+    <div class="bar" style="margin-bottom:10px">
+      <span class="lab">Break down by</span>
+      <span id="groupby"></span>
+    </div>
+    <div class="scroll" id="btable"></div>
+  </div>
+
+  <div class="card">
+    <h2>Plan size: what 100% of the weekly limit is worth</h2>
+    <div class="sub" style="margin-bottom:8px">API value spent per 1% of the weekly limit. If the limit is quietly cut,
+      this number drops. Before 21 Dec the old tracker read more than one meter, so only its long steady stretches are used.</div>
+    <div id="ptable"></div>
+  </div>
+
+  <div class="card">
+    <h2>Ask the database (SQL)</h2>
+    <div class="sub" style="margin-bottom:6px">Read-only. Tables: <code>messages</code> (one row per message: machine, ts, model,
+      project, session, sidechain, input, cw5, cw1h, cache_read, output), <code>prices</code> (dated rows, USD per million tokens),
+      and the view <code>message_cost</code> (messages plus <code>usd_then</code> and <code>usd_now</code>).
+      Also at <code>GET /msg/sql?q=…</code> from any device on the tailnet.</div>
+    <div class="bar" id="examples" style="margin-bottom:6px"></div>
+    <textarea id="sql" spellcheck="false"></textarea>
+    <div class="bar" style="margin:6px 0"><button class="pill on" id="run">Run</button><span class="sub" id="sqlmsg"></span></div>
+    <div class="scroll" id="sqlout"></div>
+  </div>
+</main>
+<div id="tip"></div>
+<script>
+const FAM = [["Opus", "--s1"], ["Sonnet", "--s2"], ["Haiku", "--s3"], ["Fable", "--s4"], ["Other", "--other"]];
+const GROUPS = [["family", "Model family"], ["model", "Exact model"], ["machine", "Machine"],
+                ["project", "Project"], ["sidechain", "Main vs subagent"], ["day", "Day"]];
+const EXAMPLES = [
+  ["Top sessions this week", "SELECT project, session, COUNT(*) msgs, ROUND(SUM(usd_then),2) usd\nFROM message_cost WHERE ts > strftime('%s','now') - 7*86400\nGROUP BY session ORDER BY usd DESC LIMIT 20"],
+  ["Cost per hour of day", "SELECT strftime('%H', ts, 'unixepoch', 'localtime') hour, ROUND(SUM(usd_then),2) usd\nFROM message_cost GROUP BY hour ORDER BY hour"],
+  ["Then vs today's price, by model", "SELECT model, ROUND(SUM(usd_then),2) at_the_time, ROUND(SUM(usd_now),2) today\nFROM message_cost GROUP BY model ORDER BY at_the_time DESC"],
+  ["Price table", "SELECT model, datetime(effective_from,'unixepoch') since, input, cw5, cw1h, cache_read, output, source\nFROM prices ORDER BY model, effective_from"],
+];
+const st = { range: 7, price: "then", group: "family" };
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const money = v => v == null ? "–" : "$" + (v >= 100 ? Math.round(v).toLocaleString() : v.toFixed(2));
+const num = v => v >= 1e9 ? (v / 1e9).toFixed(2) + " B" : v >= 1e6 ? (v / 1e6).toFixed(1) + " M" : v >= 1e3 ? (v / 1e3).toFixed(1) + " k" : String(v);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+async function j(u) { const r = await fetch(u); const b = await r.json(); if (!r.ok) throw new Error(b.error || r.status); return b; }
+function span() { const now = Date.now() / 1000; return st.range ? [now - st.range * 86400, now + 60] : [0, now + 60]; }
+const ucol = () => st.price === "then" ? "usd_then" : "usd_now";
+
+function table(cols, rows, fmt) {
+  return "<table><tr>" + cols.map(c => `<th>${esc(c)}</th>`).join("") + "</tr>" +
+    rows.map(r => "<tr>" + r.map((v, i) => `<td>${fmt ? fmt(cols[i], v) : esc(v)}</td>`).join("") + "</tr>").join("") + "</table>";
+}
+const cellFmt = (c, v) => c.startsWith("usd") ? money(v) : (typeof v === "number" && !["hour", "day"].includes(c)) ? num(v) : esc(v);
+
+async function loadAll() {
+  const [a, b] = span();
+  const bucket = st.range === 1 ? "hour" : "day";
+  document.getElementById("ctitle").textContent = `API value per ${bucket}, by model family (${st.price === "then" ? "prices at the time" : "today's prices"})`;
+  const [tot, series, brk] = await Promise.all([
+    j(`/msg/breakdown?by=all&since=${a}&until=${b}`),
+    j(`/msg/breakdown?by=${bucket},family&since=${a}&until=${b}`),
+    j(`/msg/breakdown?by=${st.group}&since=${a}&until=${b}`)]);
+  const T = Object.fromEntries(tot.columns.map((c, i) => [c, (tot.rows[0] || [])[i] || 0]));
+  const usd = T[ucol()];
+  document.getElementById("t-usd").textContent = money(usd);
+  document.getElementById("t-msg").textContent = num(T.messages);
+  document.getElementById("t-out").textContent = num(T.output);
+  const days = st.range || Math.max(1, (Date.now() / 1000 - (series.rows.length ? firstTs(series.rows[0][0], bucket) : Date.now() / 1000)) / 86400);
+  document.getElementById("t-per").textContent = money(usd / days);
+  drawChart(series, bucket);
+  const cols = brk.columns.filter(c => c !== (st.price === "then" ? "usd_now" : "usd_then"));
+  const idx = cols.map(c => brk.columns.indexOf(c));
+  const rows = brk.rows.map(r => idx.map(i => r[i]));
+  if (st.group === "day") rows.reverse();
+  document.getElementById("btable").innerHTML = table(cols.map(c => c === "usd_then" ? "API value (then)" : c === "usd_now" ? "API value (today)" : c.replace("_", " ")), rows,
+    (c, v) => c.startsWith("API") ? money(v) : cellFmt(c, v));
+  document.getElementById("when").textContent = "updated " + new Date().toLocaleTimeString();
+}
+function firstTs(k, bucket) { return bucket === "hour" ? k : new Date(k + "T00:00").getTime() / 1000; }
+
+function drawChart(series, bucket) {
+  const svg = document.getElementById("chart");
+  const ci = n => series.columns.indexOf(n);
+  const by = new Map();
+  for (const r of series.rows) {
+    const k = r[ci(bucket)];
+    if (!by.has(k)) by.set(k, {});
+    by.get(k)[r[ci("family")]] = r[ci(ucol())] || 0;
+  }
+  const keys = [...by.keys()].sort();
+  const present = FAM.filter(([f]) => keys.some(k => by.get(k)[f]));
+  document.getElementById("legend").innerHTML = present.map(([f, v]) => `<span><i style="background:var(${v})"></i>${f}</span>`).join("");
+  const W = svg.clientWidth || 800, H = 240, L = 54, R = 8, Tp = 8, B = 24;
+  const max = Math.max(0.01, ...keys.map(k => Object.values(by.get(k)).reduce((x, y) => x + y, 0)));
+  const nice = (() => { const e = Math.pow(10, Math.floor(Math.log10(max))); for (const m of [1, 2, 2.5, 5, 10]) if (m * e >= max) return m * e; })();
+  const y = v => Tp + (H - Tp - B) * (1 - v / nice);
+  const slot = (W - L - R) / Math.max(1, keys.length), bw = Math.max(2, Math.min(40, slot - 2));
+  let out = '<g class="grid">';
+  for (let i = 0; i <= 4; i++) { const v = nice * i / 4; out += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${money(v)}</text>`; }
+  out += "</g>";
+  const lblEvery = Math.ceil(keys.length / Math.max(1, Math.floor((W - L) / 64)));
+  keys.forEach((k, i) => {
+    const x = L + i * slot + (slot - bw) / 2;
+    let acc = 0;
+    const segs = present.filter(([f]) => by.get(k)[f]);
+    segs.forEach(([f, v], si) => {
+      const val = by.get(k)[f], y0 = y(acc), y1 = y(acc + val);
+      const top = si === segs.length - 1;
+      const h = Math.max(0, y0 - y1 - (top ? 0 : 2));       // 2px surface gap between stacked segments
+      if (h > 0) out += top ? `<path d="${roundTop(x, y1, bw, h, Math.min(4, bw / 2, h))}" fill="var(${v})"/>`
+                            : `<rect x="${x}" y="${y1 + 2}" width="${bw}" height="${h}" fill="var(${v})"/>`;
+      acc += val;
+    });
+    out += `<rect class="hit" data-k="${esc(k)}" x="${L + i * slot}" y="${Tp}" width="${slot}" height="${H - Tp - B}" fill="transparent"/>`;
+    if (i % lblEvery === 0) out += `<text x="${x + bw / 2}" y="${H - 6}" text-anchor="middle">${esc(label(k, bucket))}</text>`;
+  });
+  if (!keys.length) out += `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">no messages in this range</text>`;
+  svg.innerHTML = out;
+  const tip = document.getElementById("tip");
+  svg.querySelectorAll(".hit").forEach(el => {
+    el.addEventListener("mousemove", e => {
+      const k = isNaN(+el.dataset.k) ? el.dataset.k : +el.dataset.k, d = by.get(k) || {};
+      const tot = Object.values(d).reduce((a, b) => a + b, 0);
+      tip.innerHTML = `<b>${esc(label(k, bucket, true))}</b>` + present.filter(([f]) => d[f]).map(([f, v]) =>
+        `<div class="r"><span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:var(${v});margin-right:5px"></i>${f}</span><span>${money(d[f])}</span></div>`).join("") +
+        `<div class="r" style="border-top:1px solid var(--line);margin-top:3px;padding-top:3px"><span>Total</span><b>${money(tot)}</b></div>`;
+      tip.style.display = "block";
+      tip.style.left = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8) + "px";
+      tip.style.top = (e.clientY + 14) + "px";
+    });
+    el.addEventListener("mouseleave", () => tip.style.display = "none");
+  });
+}
+function roundTop(x, y, w, h, r) { return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`; }
+function label(k, bucket, long) {
+  if (bucket === "hour") { const d = new Date(k * 1000); return long ? d.toLocaleString([], {weekday: "short", hour: "numeric"}) : d.toLocaleTimeString([], {hour: "numeric"}); }
+  const d = new Date(k + "T00:00"); return d.toLocaleDateString([], long ? {weekday: "short", day: "numeric", month: "short"} : {day: "numeric", month: "short"});
+}
+
+async function loadPlan() {
+  try {
+    const p = await j("/plan");
+    const rows = (p.default || []).filter(w => w.usd_per_pct).reverse()
+      .map(w => [w.week, Math.round(w.pct) + "%", money(w.usd), money(w.usd_per_pct), money(w.weekly_budget_usd)]);
+    document.getElementById("ptable").innerHTML = table(["Period", "Weekly limit used", "API value", "Per 1%", "100% of a week ≈"], rows);
+  } catch (e) { document.getElementById("ptable").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+async function runSql() {
+  const q = document.getElementById("sql").value, msg = document.getElementById("sqlmsg");
+  msg.textContent = "running…";
+  try {
+    const t0 = performance.now(), r = await j("/msg/sql?q=" + encodeURIComponent(q));
+    msg.textContent = `${r.rows.length} rows${r.truncated ? " (cut at 5000)" : ""}, ${Math.round(performance.now() - t0)} ms`;
+    document.getElementById("sqlout").innerHTML = table(r.columns, r.rows, cellFmt);
+  } catch (e) { msg.innerHTML = `<span class="err">${esc(e.message)}</span>`; document.getElementById("sqlout").innerHTML = ""; }
+}
+
+document.getElementById("groupby").innerHTML = GROUPS.map(([k, n]) => `<button class="pill${k === st.group ? " on" : ""}" data-group="${k}">${n}</button>`).join(" ");
+document.getElementById("examples").innerHTML = EXAMPLES.map(([n], i) => `<button class="pill" data-ex="${i}">${n}</button>`).join("");
+document.getElementById("sql").value = EXAMPLES[0][1];
+document.addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  const set = (attr, key, val) => { b.parentElement.querySelectorAll(`[${attr}]`).forEach(x => x.classList.toggle("on", x === b)); st[key] = val; loadAll(); };
+  if (b.dataset.range !== undefined) set("data-range", "range", +b.dataset.range);
+  else if (b.dataset.price) set("data-price", "price", b.dataset.price);
+  else if (b.dataset.group) set("data-group", "group", b.dataset.group);
+  else if (b.dataset.ex !== undefined) { document.getElementById("sql").value = EXAMPLES[+b.dataset.ex][1]; runSql(); }
+  else if (b.id === "run") runSql();
+});
+document.getElementById("sql").addEventListener("keydown", e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) runSql(); });
+addEventListener("resize", () => loadAll());
+loadAll().catch(e => document.getElementById("when").innerHTML = `<span class="err">${esc(e.message)}</span>`);
+loadPlan();
+setInterval(() => loadAll().catch(() => {}), 120000);
+</script>
+</body>
+</html>

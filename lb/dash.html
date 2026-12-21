@@ -12,6 +12,9 @@
 <meta name="theme-color" content="#151515">
 <style>
   #alerts { padding: 6px 24px 0; }
+  .tabs { display: flex; gap: 4px; }
+  .tabs a { padding: 5px 12px; border-radius: 999px; color: var(--muted); text-decoration: none; border: 1px solid var(--line); font-size: 13px; }
+  .tabs a.on { color: var(--ink); border-color: var(--accent); font-weight: 600; }
   .zoombar { display: flex; gap: 6px; align-items: center; margin: 2px 0 6px; flex-wrap: wrap; }
   .zoombar button { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line);
                     background: var(--card); color: var(--muted); cursor: pointer; }
@@ -92,7 +95,7 @@
 </style>
 </head>
 <body>
-<header><h1>Laptop cluster</h1><div class="sub" id="when">loading…</div></header>
+<header><h1>Laptop cluster</h1><nav class="tabs"><a class="on" href="/dash">Laptops</a><a href="/spend">Claude spend</a></nav><div class="sub" id="when">loading…</div></header>
 <div id="alerts" role="alert" aria-live="assertive"></div>
 <div id="pushbox"></div>
 <section style="padding-top:0"><h2>Claude usage</h2></section>
@@ -112,22 +115,7 @@
     <div class="card"><div class="sub" style="margin-bottom:4px">Weekly % used per day</div><div id="perday"></div></div>
   </div>
 </details>
-<details id="uplan"><summary>Plan size: what 100% of the weekly limit is really worth</summary>
-  <div style="padding:10px 0 0">
-    <div class="card">
-      <div class="sub" style="margin-bottom:6px">API-equivalent value (USD at list prices) spent per 1% of the weekly limit,
-        week by week. Priced per message by model, so weeks with different Opus/Sonnet/Haiku mixes compare fairly.
-        If the limit is quietly cut, this drops.</div>
-      <svg class="chart" id="pchart" role="img" aria-label="tokens per percent by week"></svg>
-      <div id="ptable" style="margin-top:8px"></div>
-      <div class="sub" style="margin-top:8px">Before 21 Dec the old tracker read two or three meters at once (likely
-        more than one account), so only its long steady stretches are shown (dates, not weeks), each priced
-        exactly from every machine's Claude Code logs at the prices of the models used then. From 21 Dec: whole
-        weekly windows, all machines. Not counted: claude.ai and phone-app chats (no local logs).
-        Pro reference: not measured (no Pro account to compare).</div>
-    </div>
-  </div>
-</details>
+<p class="sub" style="padding:4px 24px 0;margin:0"><a href="/spend" style="color:var(--accent)">Claude spend: API value by day, model, machine and project; plan size; SQL →</a></p>
 <details id="ulog"><summary>Usage log (every reading since 12 Oct)</summary>
   <div style="padding:10px 0 0"><div class="card">
     <svg class="chart" id="lchart" role="img" aria-label="weekly % history"></svg>
@@ -392,7 +380,7 @@ async function usageTick() {
 $("umore").addEventListener("toggle", usageTick);
 const fmtTok = v => v == null ? "–" : v >= 1e9 ? (v / 1e9).toFixed(2) + "B" : v >= 1e6 ? (v / 1e6).toFixed(1) + "M" : v >= 1e3 ? (v / 1e3).toFixed(1) + "k" : String(v);
 async function planTick() {
-  if (!$("uplan").open) return;
+  if (!$("uplan")) return;
   const d = await fetch("plan", {cache: "no-store"}).then(r => r.json());
   const weeks = (d[Object.keys(d)[0]] || []).filter(w => w.usd_per_pct);
   const usd = v => v == null ? "–" : "$" + (v >= 100 ? Math.round(v).toLocaleString() : v.toFixed(2));
@@ -440,7 +428,6 @@ async function logTick() {
     recent.map(p => `<tr><td>${new Date(p[0] * 1000).toLocaleString([], {weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit"})}</td>
       <td class="num">${p[1]}%</td><td>${esc(p[2])}</td><td class="err">${esc(p[3] || "")}</td></tr>`).join("") + `</table>`;
 }
-$("uplan").addEventListener("toggle", planTick);
 $("ulog").addEventListener("toggle", logTick);
 // ---------------------------------------------------------------- phone app + alerts
 const HTTPS_URL = "https://wombat.taile532f2.ts.net/dash";
