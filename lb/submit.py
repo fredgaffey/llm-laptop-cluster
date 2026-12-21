@@ -299,6 +299,8 @@ kill "$w" 2>/dev/null
 [ -n "$S" ] && { sleep 1.2; wait "$t1" "$t2" 2>/dev/null; }
 for p in $(cat "$C/cgroup.procs" 2>/dev/null); do [ "$p" = $$ ] || kill -KILL "$p" 2>/dev/null; done
 pk=$(cat "$C/memory.peak" 2>/dev/null) && [ -n "$pk" ] && echo "lb: peak memory $((pk / 1048576)) MB (booked @MEM@ MB)" >&2
+cu=$(awk '$1=="usage_usec"{print $2}' "$C/cpu.stat" 2>/dev/null) && [ -n "$cu" ] && [ "$SECONDS" -gt 0 ] && \
+  echo "lb: cpu $((cu / 1000000)) core-seconds over $SECONDS s" >&2
 if [ -n "$S" ] && [ -f "$S/paused" ]; then
   echo "lb: paused for memory: used more than its --mem @MEM@ MB; snapshot of $(du -sh "$S/img" | cut -f1) taken at $(cat "$S/when"), resumes on this laptop with more memory" >&2
   exit @PAUSED@

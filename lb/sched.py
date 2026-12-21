@@ -26,6 +26,7 @@ import concurrent.futures
 import dataclasses
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -416,7 +417,8 @@ LOAD_EVERY_S = 60              # load history: one sample per laptop a minute ..
 LOAD_KEEP_S = 90 * 86400       # ... kept 90 days (~1M small rows)
 EXIT_PAUSED = 76                # lb.submit's guard froze the job to disk (CRIU) for memory: resume it
 PAUSE_MARK = "lb: paused for memory"
-PEAK_RE = re.compile(r"^lb: peak memory (\d+) MB", re.M)   # printed by lb.submit's guard at the end
+PEAK_RE = re.compile(r"^lb: peak memory (\d+) MB", re.M)
+CPU_RE = re.compile(r"^lb: cpu (\d+) core-seconds over (\d+) s", re.M)   # ... and its average cores   # printed by lb.submit's guard at the end
 REAL_MEM_HEADROOM_MB = 1024    # placement leaves this much of a laptop's measured free RAM untouched
 MEM_LEARN_MIN_RUNS = 3          # past successful runs of a kind before --mem is learned / checked
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
@@ -684,7 +686,8 @@ class Scheduler:
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"), ("cannot_at", "TEXT DEFAULT '{}'"),
                               ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
-                              ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0")):
+                              ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0"),
+                              ("cores_used", "REAL")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -845,6 +848,37 @@ class Scheduler:
                 return len(fam), max(fam + [floor, self.mem_killed_floor(prefix, family=True)])
         return len(rows), max(rows + [floor], default=0)
 
+    def history_of(self, kind: str, col: str, n: int = 10) -> list[float]:
+        """Recent successful runs' `col` for this kind, or else for its name family
+        (as in mem_peaks)."""
+        c = self.db()
+        vals = [r[0] for r in c.execute(
+            f"SELECT {col} FROM jobs WHERE kind=? AND state='done' AND {col} IS NOT NULL "
+            "ORDER BY finished DESC LIMIT ?", (kind, n))]
+        if len(vals) >= MEM_LEARN_MIN_RUNS:
+            return vals
+        for i in reversed([i for i, ch in enumerate(kind) if ch in "_-."]):
+            prefix = kind[:i]
+            if len(prefix) < 3:
+                break
+            fam = [v for k, v in c.execute(
+                f"SELECT kind, {col} FROM jobs WHERE substr(kind, 1, ?) = ? AND state='done' "
+                f"AND {col} IS NOT NULL ORDER BY finished DESC LIMIT 200", (len(prefix), prefix))
+                   if len(k) == len(prefix) or k[len(prefix)] in "_-."][:3 * n]
+            if len(fam) >= MEM_LEARN_MIN_RUNS:
+                return fam
+        return vals
+
+    def cpu_fit(self, kind: str, max_cores: float) -> int | None:
+        """Cores (x1000) to book for this kind from what its runs really used: their
+        highest average + 15 %, rounded up to half a core, 0.5 .. max_cores. Can be
+        more than asked: a job that uses 9 cores on a 4-core booking crowds others."""
+        used = self.history_of(kind, "cores_used")
+        if len(used) < MEM_LEARN_MIN_RUNS:
+            return None
+        want = math.ceil(max(used) * 1.15 * 2) / 2
+        return int(min(max(want, 0.5), max_cores) * 1000)
+
     def mem_killed_floor(self, kind: str, family: bool = False) -> int:
         """The highest --mem a recent run of this kind (or family) was killed for
         outgrowing: it needs at least that, so never book below it."""
@@ -972,6 +1006,7 @@ class Scheduler:
                 n.mem_free = min(n.mem_free, int(hw["mem_avail_gb"] * 1024) - REAL_MEM_HEADROOM_MB)
         fits: dict[str, int | None] = {}
         self._book: dict[str, int] = {}
+        self._book_cpu: dict[str, int] = {}
         queue = []
         for r in rows.values():
             j = job_from_row(r)
@@ -983,6 +1018,15 @@ class Scheduler:
             if fits[r["kind"]] and fits[r["kind"]] < j.mem and not j.exclusive:
                 j.mem = fits[r["kind"]]
             self._book[r["id"]] = j.mem
+            if not j.exclusive and not j.gpu:
+                ck = ("cpu", r["kind"])
+                if ck not in fits:
+                    fits[ck] = self.cpu_fit(r["kind"], max((n.cores or n.cpu_total / 1000) for n in nodes) if nodes else 8)
+                capped = ("cpu_limit" not in r.keys()) or r["cpu_limit"] != "none"
+                want = min(fits[ck], j.cpu) if (fits[ck] and capped) else fits[ck]   # capped: can't use more
+                if want and want != j.cpu:
+                    j.cpu = want
+                    self._book_cpu[r["id"]] = j.cpu
             tried = set(json.loads(r["tried"] or "[]"))
             # Avoid laptops it failed on, unless that leaves nowhere at all.
             if not j.only and any(eligible(j, n) for n in nodes if n.name not in tried):
@@ -1025,9 +1069,10 @@ class Scheduler:
             ex = bool("exclusive" in r.keys() and r["exclusive"] and n)
             if ex:
                 book = n.mem_total
+            book_cpu = n.cpu_total if ex else getattr(self, "_book_cpu", {}).get(r["id"])
             res = self.nomad.submit(nomad_job(r, d.node, nomad_id, n.mhz_per_core if n else CPU_PER_CORE,
                                               daily=bool(n and n.role == "daily"), book_mb=book,
-                                              book_cpu=n.cpu_total if ex else None))
+                                              book_cpu=book_cpu))
         except Exception as e:
             log("dispatch", r["id"], "to", d.node, "failed:", e)
             return
@@ -1245,6 +1290,10 @@ class Scheduler:
         peaks = [int(x) for x in PEAK_RE.findall(err or "")]
         if peaks:
             self.db().execute("UPDATE jobs SET peak_mb=MAX(COALESCE(peak_mb, 0), ?) WHERE id=?", (max(peaks), r["id"]))
+        cpu = CPU_RE.findall(err or "")
+        if cpu and int(cpu[-1][1]) >= 30:          # too short a run says little about its CPU
+            self.db().execute("UPDATE jobs SET cores_used=? WHERE id=?",
+                              (round(int(cpu[-1][0]) / int(cpu[-1][1]), 2), r["id"]))
         est = json.loads(r["estimate"] or "null") or {}
         wall = (finished - started) if (started and finished) else None
         if wall is not None:

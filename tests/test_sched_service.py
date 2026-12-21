@@ -229,6 +229,17 @@ class ServiceTest(unittest.TestCase):
         self.s.db().commit()
         self.assertEqual(self.s.mem_peaks("flex_a"), (3, 4400))
 
+    def test_cpu_booked_from_measured_use(self):
+        for used in (0.9, 1.1, 1.3):
+            jid = self.s.enqueue({"command": ["x"], "kind": "thin", "cpu": 4000}, "t")["id"]
+            self.s.db().execute("UPDATE jobs SET state='done', cores_used=?, finished=1 WHERE id=?", (used, jid))
+        self.s.db().commit()
+        self.assertEqual(self.s.cpu_fit("thin", 8), 1500)          # 1.3 * 1.15 -> 1.5 cores
+        jid = self.s.enqueue({"command": ["x"], "kind": "thin", "cpu": 4000}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.s._book_cpu.get(jid), 1500)
+        self.assertEqual(self.row(jid)["cpu"], 4000)                # its cap stays what it asked
+
     def test_peak_recorded_from_guard_line(self):
         self.assertEqual(sched.PEAK_RE.findall("x\nlb: peak memory 812 MB (booked 4000 MB)\n"), ["812"])
 
