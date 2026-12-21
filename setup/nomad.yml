@@ -1,8 +1,15 @@
-# Nomad cluster for the compute laptops: wombat is the server (nomad_server=true
-# in inventory.ini), every compute laptop is a client. Everything binds to the
-# node's Tailscale address. deb and the Mac are NOT touched (role != compute).
+# Nomad cluster: wombat is the server (nomad_server=true in inventory.ini),
+# every compute laptop is a client. Everything binds to the node's Tailscale
+# address.
+#
+# Fred's daily laptops (role=daily: deb, the Mac) are idle-only clients:
+# Nomad meta accepts="idle-only" (no ordinary job matches it), and the idle
+# watcher lb.idle (systemd user service on deb, launchd agent on the Mac)
+# tells lb-sched when the user is away. See lb/idle.py and DESIGN.md.
 #
 #   ansible-playbook nomad.yml --limit newlaptop -e @/path/become.yml
+#   ansible-playbook nomad.yml --limit deb -e @/path/become.yml
+#   ansible-playbook nomad.yml --limit freds-macbook-pro      # no sudo: all in ~
 #
 # New laptop: just an inventory line (role=compute). Run the server first
 # if it is also changing (wombat), then the clients.
@@ -13,10 +20,11 @@
   vars:
     nomad_config_dir: /etc/nomad.d
     nomad_data_dir: /opt/nomad/data
+    lb_repo: "/home/{{ ansible_user }}/random_stuff/load_balancer"   # rsynced from the Mac
   tasks:
-    - name: Only compute laptops
+    - name: Only compute and daily Linux laptops
       ansible.builtin.meta: end_host
-      when: role | default('') != 'compute'
+      when: role | default('') not in ['compute', 'daily']
 
     - name: Tailscale address of this node
       ansible.builtin.command: tailscale ip -4
@@ -26,6 +34,53 @@
 
     - ansible.builtin.set_fact:
         ts_ip: "{{ ts.stdout_lines[0] }}"
+
+    # Compute laptops got Nomad from site.yml. A daily laptop gets only what a
+    # client needs here (site.yml also does hub/laptop things deb doesn't want).
+    - name: HashiCorp apt repo (daily)
+      when: role == 'daily'
+      ansible.builtin.deb822_repository:
+        name: hashicorp
+        uris: https://apt.releases.hashicorp.com
+        suites: "{{ ansible_distribution_release }}"
+        components: main
+        signed_by: https://apt.releases.hashicorp.com/gpg
+
+    - name: Nomad package (daily, same version as the server)
+      when: role == 'daily'
+      ansible.builtin.apt:
+        name: "nomad={{ nomad_version }}-1"
+        update_cache: true
+
+    - name: Nomad folders belong to fred (daily)
+      when: role == 'daily'
+      loop: ["{{ nomad_data_dir | dirname }}", "{{ nomad_data_dir }}", "{{ nomad_config_dir }}"]
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ 'root' if item == nomad_config_dir else 'fred' }}"
+        group: fred
+        mode: "{{ '0755' if item == nomad_config_dir else '0700' }}"
+
+    - name: Folder for Nomad's systemd override (daily)
+      when: role == 'daily'
+      ansible.builtin.file:
+        path: /etc/systemd/system/nomad.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Run Nomad as fred (daily; jobs then run as fred, never root)
+      when: role == 'daily'
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/nomad.service.d/lb-user.conf
+        content: |
+          [Service]
+          User=fred
+          Group=fred
+          # Fred's laptop comes first: Nomad itself is low priority.
+          Nice=10
+        mode: "0644"
+      notify: restart nomad
 
     - name: Nomad config (server on nomad_server=true, client everywhere)
       ansible.builtin.template:
@@ -73,9 +128,137 @@
       args:
         creates: "/etc/nomad-acl/bootstrap.json"
 
+    # ---- daily laptop: the idle watcher, as fred's systemd user service
+    - name: Daily laptop jobs run niced (lb.submit's script reads this)
+      when: role == 'daily'
+      become: false
+      ansible.builtin.copy:
+        dest: "/home/{{ ansible_user }}/.config/lb/job-nice"
+        content: "10\n"
+        mode: "0644"
+
+    - name: lb-idle user service
+      when: role == 'daily'
+      become: false
+      block:
+        - ansible.builtin.file:
+            path: "/home/{{ ansible_user }}/.config/systemd/user"
+            state: directory
+            mode: "0755"
+        - ansible.builtin.template:
+            src: templates/lb-idle.service.j2
+            dest: "/home/{{ ansible_user }}/.config/systemd/user/lb-idle.service"
+            mode: "0644"
+          register: idle_unit
+        - name: lb-idle enabled and (re)started
+          ansible.builtin.shell: |
+            export XDG_RUNTIME_DIR=/run/user/$(id -u)
+            systemctl --user daemon-reload
+            systemctl --user enable lb-idle >/dev/null 2>&1
+            {% if idle_unit.changed %}systemctl --user restart lb-idle{% else %}systemctl --user start lb-idle{% endif %}
+            systemctl --user is-active lb-idle
+          changed_when: idle_unit.changed
+
   handlers:
     - name: restart nomad
       ansible.builtin.systemd:
         name: nomad
         state: restarted
         daemon_reload: true
+
+# ---------------------------------------------------------------- the Mac
+# Idle-only Nomad client, all in your home folder (no sudo, no Homebrew):
+# the official darwin_arm64 binary in ~/.local/bin, config in ~/.config/lb/nomad,
+# data in ~/.local/share/lb/nomad, launchd agents lb.nomad and lb.idle.
+- name: Nomad client + idle watcher on the Mac
+  hosts: mac
+  vars:
+    nomad_bin: "{{ ansible_env.HOME }}/.local/bin/nomad"
+    nomad_config_dir: "{{ ansible_env.HOME }}/.config/lb/nomad"
+    nomad_data_dir: "{{ ansible_env.HOME }}/.local/share/lb/nomad"
+    lb_repo: "{{ ansible_env.HOME }}/random_stuff/load_balancer"
+  tasks:
+    - name: Tailscale address of this node
+      ansible.builtin.command: tailscale ip -4
+      register: ts
+      changed_when: false
+      check_mode: false
+
+    - ansible.builtin.set_fact:
+        ts_ip: "{{ ts.stdout_lines[0] }}"
+
+    - name: Folders
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: ["{{ ansible_env.HOME }}/.local/bin", "{{ nomad_config_dir }}", "{{ nomad_data_dir }}"]
+
+    - name: Installed Nomad version
+      ansible.builtin.shell: "{{ nomad_bin }} version 2>/dev/null | head -1 || true"
+      register: have
+      changed_when: false
+
+    - name: Nomad {{ nomad_version }} (darwin_arm64, checked against HashiCorp's SHA256SUMS)
+      when: "('v' ~ nomad_version) not in have.stdout"
+      ansible.builtin.shell: |
+        set -euo pipefail
+        v={{ nomad_version }}; d=$(mktemp -d); cd "$d"
+        base=https://releases.hashicorp.com/nomad/$v
+        curl -fsSLO --max-time 300 $base/nomad_${v}_darwin_arm64.zip
+        curl -fsSL --max-time 60 $base/nomad_${v}_SHA256SUMS | grep " nomad_${v}_darwin_arm64.zip$" | shasum -a 256 -c -
+        unzip -oq nomad_${v}_darwin_arm64.zip nomad
+        install -m 0755 nomad {{ nomad_bin }}
+        cd /; rm -rf "$d"
+      args:
+        executable: /bin/bash
+      notify: reload nomad
+
+    - name: Nomad config
+      ansible.builtin.template:
+        src: templates/nomad.hcl.j2
+        dest: "{{ nomad_config_dir }}/nomad.hcl"
+        mode: "0600"
+      notify: reload nomad
+
+    - name: Nomad launch agent (runs as you, starts at login)
+      ansible.builtin.template:
+        src: templates/nomad.plist.j2
+        dest: "{{ ansible_env.HOME }}/Library/LaunchAgents/lb.nomad.plist"
+        mode: "0644"
+      notify: reload nomad
+
+    - name: Jobs here run niced at utility QoS (lb.submit's script reads these)
+      ansible.builtin.copy:
+        dest: "{{ ansible_env.HOME }}/.config/lb/{{ item.f }}"
+        content: "{{ item.v }}\n"
+        mode: "0644"
+      loop: [{f: job-nice, v: "10"}, {f: job-qos, v: utility}]
+
+    - name: Idle watcher launch agent
+      ansible.builtin.template:
+        src: templates/lb-idle.plist.j2
+        dest: "{{ ansible_env.HOME }}/Library/LaunchAgents/lb.idle.plist"
+        mode: "0644"
+      notify: reload lb-idle
+
+    - name: Both agents loaded
+      ansible.builtin.shell: |
+        for a in lb.idle lb.nomad; do
+          launchctl print gui/$(id -u)/$a >/dev/null 2>&1 || { launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/$a.plist && echo loaded $a; }
+        done
+      register: loaded
+      changed_when: "'loaded' in loaded.stdout"
+
+  handlers:
+    - name: reload nomad
+      ansible.builtin.shell: |
+        launchctl bootout gui/$(id -u)/lb.nomad 2>/dev/null || true
+        sleep 2
+        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/lb.nomad.plist
+
+    - name: reload lb-idle
+      ansible.builtin.shell: |
+        launchctl bootout gui/$(id -u)/lb.idle 2>/dev/null || true
+        sleep 1
+        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/lb.idle.plist

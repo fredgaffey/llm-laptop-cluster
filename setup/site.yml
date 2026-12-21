@@ -245,47 +245,14 @@
         state: restarted
 
 # ---------------------------------------------------------------- macOS
+# Nomad and the idle watcher on the Mac come from nomad.yml (user-level
+# binary and launchd agents, no Homebrew Nomad, no sudo).
 - name: macOS nodes
   hosts: mac
-  vars:
-    brew_prefix: /opt/homebrew
-    nomad_config_dir: "{{ ansible_env.HOME }}/.config/lb/nomad"
-    nomad_data_dir: "{{ ansible_env.HOME }}/.local/share/lb/nomad"
   tasks:
-    - name: HashiCorp Homebrew tap (source of Nomad)
-      community.general.homebrew_tap:
-        name: hashicorp/tap
-
     - name: Homebrew packages
       community.general.homebrew:
-        name: [git-annex, hashicorp/tap/nomad, jq]
-
-    - name: Nomad folders
-      ansible.builtin.file:
-        path: "{{ item }}"
-        state: directory
-        mode: "0700"
-      loop: ["{{ nomad_config_dir }}", "{{ nomad_data_dir }}"]
-
-    - name: Nomad config
-      ansible.builtin.template:
-        src: templates/nomad.hcl.j2
-        dest: "{{ nomad_config_dir }}/nomad.hcl"
-        mode: "0600"
-      notify: reload nomad
-
-    - name: Nomad launch agent (runs as you, starts at login)
-      ansible.builtin.template:
-        src: templates/nomad.plist.j2
-        dest: "{{ ansible_env.HOME }}/Library/LaunchAgents/lb.nomad.plist"
-        mode: "0644"
-      notify: reload nomad
-
-  handlers:
-    - name: reload nomad
-      ansible.builtin.shell: |
-        launchctl bootout gui/$(id -u)/lb.nomad 2>/dev/null || true
-        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/lb.nomad.plist
+        name: [git-annex, jq]
 
 # ---------------------------------------------------------------- hub only
 - name: Hub (Nomad ACLs, metrics, dashboards)

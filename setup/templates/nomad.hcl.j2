@@ -1,6 +1,6 @@
 # Managed by load_balancer/setup (Ansible). Local edits are overwritten.
 datacenter = "home"
-name       = "{{ inventory_hostname }}"
+name       = "{{ nomad_name | default(inventory_hostname) }}"
 data_dir   = "{{ nomad_data_dir }}"
 
 # Tailscale address only: the Nomad API is never on the LAN or internet.
@@ -31,11 +31,32 @@ client {
     memory = 1024
   }
 {% endif %}
+{% if role == 'daily' %}
+
+  # Fred's daily laptop: idle-only. Keep room for his own work in Nomad's
+  # books too (lb.idle also checks real free RAM/disk before taking jobs).
+  reserved {
+    cpu    = {{ daily_reserved_cpu | default(2000) }}
+    memory = {{ daily_reserved_mem | default(8192) }}
+  }
+
+  # Plain commands only (no Docker/QEMU/Java fingerprinting on his laptop).
+  options = {
+    "driver.allowlist" = "raw_exec"
+  }
+{% endif %}
 
   meta {
     role    = "{{ role }}"
+{% if role == 'daily' %}
+    # No ordinary job's battery constraint (^(any|<origin>)$) matches this, so
+    # nothing lands here unless lb-sched sends it, and lb-sched only does that
+    # while lb.idle (the idle watcher) reports the user away.
+    accepts = "idle-only"
+{% else %}
     # lb-power rewrites this live: "any" on AC, the node's own name on battery.
     accepts = "any"
+{% endif %}
   }
 }
 

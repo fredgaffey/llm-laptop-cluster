@@ -1,0 +1,16 @@
+# Managed by load_balancer/setup/nomad.yml (systemd user service, runs as you).
+# lb.idle: idle watcher. Cluster jobs only while you're away; paused the moment
+# you're back; requeued elsewhere if you stay busy. See lb/idle.py.
+[Unit]
+Description=lb-idle: take cluster jobs only while the user is away
+
+[Service]
+WorkingDirectory={{ lb_repo }}
+Environment=PYTHONPATH={{ lb_repo }} PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m lb.idle --node {{ nomad_name | default(inventory_hostname) }}
+Restart=always
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=default.target

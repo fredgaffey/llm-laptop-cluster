@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Managed by load_balancer/setup/nomad.yml. lb.idle: idle watcher (jobs only while you're away). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>lb.idle</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-m</string>
+    <string>lb.idle</string>
+    <string>--node</string>
+    <string>{{ nomad_name | default(inventory_hostname) }}</string>
+  </array>
+  <key>WorkingDirectory</key><string>{{ lb_repo }}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONPATH</key><string>{{ lb_repo }}</string>
+    <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>{{ ansible_env.HOME }}/Library/Logs/lb-idle.log</string>
+  <key>StandardErrorPath</key><string>{{ ansible_env.HOME }}/Library/Logs/lb-idle.log</string>
+</dict>
+</plist>
