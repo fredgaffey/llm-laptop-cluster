@@ -208,6 +208,15 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(r["state"], "dispatched")
         self.assertEqual((r["mem"], r["mem_book"]), (8000, int(1100 * 1.25) + 128))
 
+    def test_new_kind_borrows_family_peak(self):
+        for k, peak in (("fea-h17_tw1.0", 4000), ("fea-h17_tw1.2", 5300), ("fea-h10_tw1.0", 3900),
+                        ("feather", 99999)):
+            jid = self.s.enqueue({"command": ["x"], "kind": k}, "t")["id"]
+            self.s.db().execute("UPDATE jobs SET state='done', peak_mb=?, finished=1 WHERE id=?", (peak, jid))
+        self.s.db().commit()
+        n, peak = self.s.mem_peaks("fea-h17_tw1.4")
+        self.assertEqual((n, peak), (3, 5300))          # family "fea" (h17 alone has 2); not "feather"
+
     def test_peak_recorded_from_guard_line(self):
         self.assertEqual(sched.PEAK_RE.findall("x\nlb: peak memory 812 MB (booked 4000 MB)\n"), ["812"])
 

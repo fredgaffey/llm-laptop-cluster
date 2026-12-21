@@ -819,10 +819,28 @@ class Scheduler:
         return {"id": job_id, "state": "queued", "estimates": [est_dict(e) for e in ests], "notes": notes}
 
     def mem_peaks(self, kind: str) -> tuple[int, int]:
-        """(runs, highest peak MB) over this kind's last 10 successful runs."""
-        rows = [r[0] for r in self.db().execute(
+        """(runs, highest peak MB) over this kind's last 10 successful runs. A kind
+        with too few runs borrows its family's: the longest name prefix, cut at
+        _ - . (fea-h17_tw1.2 -> fea-h17_tw1 -> fea-h17 -> fea), with enough runs,
+        using the family's highest peak over its last 30 (agents often name every
+        sweep point as its own kind)."""
+        c = self.db()
+        rows = [r[0] for r in c.execute(
             "SELECT peak_mb FROM jobs WHERE kind=? AND state='done' AND peak_mb IS NOT NULL "
             "ORDER BY finished DESC LIMIT 10", (kind,))]
+        if len(rows) >= MEM_LEARN_MIN_RUNS:
+            return len(rows), max(rows)
+        cuts = [i for i, ch in enumerate(kind) if ch in "_-."]
+        for i in reversed(cuts):
+            prefix = kind[:i]
+            if len(prefix) < 3:
+                break
+            fam = [pk for k, pk in c.execute(
+                "SELECT kind, peak_mb FROM jobs WHERE substr(kind, 1, ?) = ? AND state='done' "
+                "AND peak_mb IS NOT NULL ORDER BY finished DESC LIMIT 200", (len(prefix), prefix))
+                   if len(k) == len(prefix) or k[len(prefix)] in "_-."][:30]
+            if len(fam) >= MEM_LEARN_MIN_RUNS:
+                return len(fam), max(fam)
         return len(rows), max(rows, default=0)
 
     def cancel(self, job_id: str) -> dict | None:
