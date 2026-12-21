@@ -246,41 +246,49 @@ def plan(queue: list[Job], nodes: list[Node], hist: History, now: float,
 
 # ------------------------------------------------------------- speed table
 def load_speeds(bench_dir: str | None = None) -> dict[str, float]:
-    """Speed per laptop from the newest bench/results-*/ run, fleet median = 1.0.
+    """Speed per laptop from bench/results-*/, fleet median = 1.0.
 
-    Uses the sustained all-core rate per core (the last 30 s windows, after
-    any thermal throttling) blended with single-core: most agent jobs use one
-    to a few cores, so per-core speed is what decides how fast one runs.
+    Each laptop's newest finished run counts (a results folder may hold only
+    the laptop just added); a run without "done 1" is used only if that laptop
+    has nothing finished.
+
+    Uses the sustained all-core rate per core (the last half of the 30 s
+    windows, after any thermal throttling) blended with single-core: most agent
+    jobs use one to a few cores, so per-core speed is what decides how fast one
+    runs.
     """
     dirs = sorted(glob.glob(os.path.join(bench_dir or os.path.join(REPO, "bench"), "results-*")))
-    if not dirs:
-        return {}
-    raw = {}
-    for f in glob.glob(os.path.join(dirs[-1], "*.txt")):
-        kv, windows = {}, []
-        for line in open(f):
-            parts = line.split()
-            if not parts:
+    raw: dict[str, tuple[bool, float]] = {}
+    for d in dirs:                        # oldest first: newer runs override
+        for f in sorted(glob.glob(os.path.join(d, "*.txt"))):
+            kv, windows, done = {}, [], False
+            for line in open(f):
+                parts = line.split()
+                if not parts:
+                    continue
+                if parts[0].startswith("all_w"):
+                    m = re.search(r"gbs=([\d.]+)", line)
+                    if m:
+                        windows.append(float(m.group(1)))
+                elif parts[0] == "done":
+                    done = True
+                elif len(parts) >= 2:
+                    kv[parts[0]] = parts[1]
+            try:
+                one = float(kv["cpu1_gbs"])
+                n = int(kv["nproc"])
+            except (KeyError, ValueError):
                 continue
-            if parts[0].startswith("all_w"):
-                m = re.search(r"gbs=([\d.]+)", line)
-                if m:
-                    windows.append(float(m.group(1)))
-            elif len(parts) >= 2:
-                kv[parts[0]] = parts[1]
-        try:
-            one = float(kv["cpu1_gbs"])
-            n = int(kv["nproc"])
-        except (KeyError, ValueError):
-            continue
-        tail = windows[len(windows) // 2:] or windows
-        per_core = (sum(tail) / len(tail) / n) if tail else one
-        raw[kv.get("host", os.path.basename(f)[:-4])] = (one * per_core) ** 0.5
+            tail = windows[len(windows) // 2:] or windows
+            per_core = (sum(tail) / len(tail) / n) if tail else one
+            host = kv.get("host", os.path.basename(f)[:-4])
+            if done or not raw.get(host, (False, 0))[0]:
+                raw[host] = (done, (one * per_core) ** 0.5)
     if not raw:
         return {}
-    vals = sorted(raw.values())
+    vals = sorted(v for _, v in raw.values())
     median = vals[len(vals) // 2]
-    return {k: round(v / median, 3) for k, v in raw.items()}
+    return {k: round(v / median, 3) for k, (_, v) in raw.items()}
 
 
 # =================================================================== service

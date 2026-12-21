@@ -229,6 +229,21 @@ class SpeedsTest(unittest.TestCase):
             self.assertAlmostEqual(s["a"], 0.5)
             self.assertAlmostEqual(s["c"], 2.0)
 
+    def test_newest_finished_run_per_laptop(self):
+        def write(d, host, one, done=True):
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, host + ".txt"), "w") as f:
+                f.write(f"host {host}\nnproc 1\ncpu1_gbs {one}\nall_w0 gbs={one}\n" + ("done 1\n" if done else ""))
+        with tempfile.TemporaryDirectory() as d:
+            old, new, newer = (os.path.join(d, f"results-2026010{i}-0000") for i in (1, 2, 3))
+            for h in "abc":
+                write(old, h, 1.0)
+            write(new, "c", 4.0)              # c re-benchmarked: now 4x
+            write(newer, "a", 9.0, done=False)  # unfinished: a keeps its old result
+            write(newer, "d", 1.0, done=False)  # new laptop, only partial: used
+            s = load_speeds(d)
+            self.assertEqual(s, {"a": 1.0, "b": 1.0, "c": 4.0, "d": 1.0})
+
     def test_no_bench(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(load_speeds(d), {})
