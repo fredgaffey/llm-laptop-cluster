@@ -15,6 +15,12 @@ over HTTP in milliseconds:
     POST /claims                 {"holder", "agents", "project"}: agent count without
                                  leases (like claims.json); expires after CLAIM_TTL s
     GET  /claims                 current claims
+    POST /nodes/report           a machine's load snapshot (lb-agent, every 15 s)
+    GET  /nodes                  latest snapshot per machine
+    GET  /nodes/history?hours=6  cpu %, memory %, GPU % per machine
+    GET  /network                tailnet peers: online, direct or relayed, traffic
+    GET  /jobs                   Nomad jobs and allocations (when Nomad runs)
+    GET  /                       the web dashboard
 
 Reads are open to the tailnet. Writes need the header X-LB-Token (the token
 is in ~/.config/lb/ledger.token on each machine).
@@ -31,6 +37,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -44,6 +51,9 @@ NO_NEW_AT = 90.0     # % of the 5-hour window: no new agents
 STOP_AT = 97.0       # %: running agents finish their step and stop
 MAX_SLOTS = 8        # hard ceiling whatever the maths says
 CLAIM_TTL = 900      # a claim not refreshed for 15 min no longer counts
+NODE_KEEP = 2 * 86400  # keep machine samples this long
+NODE_STALE = 60        # s without a report: machine shown as offline
+DASHBOARD = os.path.join(os.path.dirname(__file__), "dashboard.html")
 PRIOR_PER_AGENT = 8.0  # %/h per agent until the data says otherwise (hub, 2026-12-21: 6-10)
 
 
@@ -94,6 +104,9 @@ class Store:
             CREATE INDEX IF NOT EXISTS readings_acct_ts ON readings(account, ts);
             CREATE TABLE IF NOT EXISTS claims(
                 holder TEXT PRIMARY KEY, agents INTEGER, project TEXT, updated REAL);
+            CREATE TABLE IF NOT EXISTS node_samples(
+                name TEXT, ts REAL, data TEXT);
+            CREATE INDEX IF NOT EXISTS node_samples_ts ON node_samples(ts);
             CREATE TABLE IF NOT EXISTS slots(
                 id TEXT PRIMARY KEY, holder TEXT, project TEXT, account TEXT,
                 acquired REAL, expires REAL);
@@ -169,6 +182,106 @@ class Store:
 
 
 # ---------------------------------------------------------------- pacing
+def _node_methods():
+    def add_node(self, snap: dict, now: float) -> None:
+        with self.lock, self.db:
+            self.db.execute("INSERT INTO node_samples VALUES(?,?,?)",
+                            (snap["name"], now, json.dumps(snap)))
+            if int(now) % 300 < 15:  # prune now and then
+                self.db.execute("DELETE FROM node_samples WHERE ts < ?", (now - NODE_KEEP,))
+
+    def nodes(self, now: float) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT name, MAX(ts), data FROM node_samples GROUP BY name ORDER BY name").fetchall()
+        out = []
+        for name, ts, data in rows:
+            d = json.loads(data)
+            d.update(received_at=ts, age_s=round(now - ts), online=now - ts < NODE_STALE)
+            out.append(d)
+        return out
+
+    def node_history(self, since: float, points: int = 360) -> dict:
+        with self.lock:
+            rows = self.db.execute("SELECT name, ts, data FROM node_samples WHERE ts >= ? ORDER BY ts",
+                                   (since,)).fetchall()
+        by: dict[str, list] = {}
+        for name, ts, data in rows:
+            d = json.loads(data)
+            mem = 100 * (1 - d["mem_avail"] / d["mem_total"]) if d.get("mem_total") else None
+            gpu = d["gpus"][0]["util_pct"] if d.get("gpus") else None
+            by.setdefault(name, []).append([round(ts), d.get("cpu_pct"), round(mem, 1) if mem is not None else None, gpu])
+        for name, rows in by.items():  # thin to about `points` rows per machine
+            step = max(1, len(rows) // points)
+            by[name] = rows[::step]
+        return {"columns": ["ts", "cpu_pct", "mem_pct", "gpu_pct"], "nodes": by}
+    return add_node, nodes, node_history
+
+
+Store.add_node, Store.nodes, Store.node_history = _node_methods()
+
+
+class Network:
+    """`tailscale status` with traffic rates worked out between calls."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.prev: dict[str, tuple[float, int, int]] = {}
+        self.cache: tuple[float, dict] | None = None
+
+    def status(self, now: float) -> dict:
+        with self.lock:
+            if self.cache and now - self.cache[0] < 10:
+                return self.cache[1]
+            try:
+                raw = json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True,
+                                                text=True, timeout=10).stdout)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                return {"error": f"tailscale status failed: {e}", "peers": []}
+            peers = []
+            for p in raw.get("Peer", {}).values():
+                key, rx, tx = p.get("PublicKey", p.get("HostName")), p.get("RxBytes", 0), p.get("TxBytes", 0)
+                rate_rx = rate_tx = None
+                if key in self.prev:
+                    t0, rx0, tx0 = self.prev[key]
+                    if now > t0 and rx >= rx0 and tx >= tx0:
+                        rate_rx, rate_tx = (rx - rx0) / (now - t0), (tx - tx0) / (now - t0)
+                self.prev[key] = (now, rx, tx)
+                ip = (p.get("TailscaleIPs") or [""])[0]
+                peers.append({
+                    "name": p.get("HostName"), "dns": (p.get("DNSName") or "").split(".")[0], "os": p.get("OS"),
+                    "ip": ip, "online": bool(p.get("Online")),
+                    "path": "direct" if p.get("CurAddr") else ("relay " + p["Relay"] if p.get("Relay") else "none"),
+                    "rx_bytes": rx, "tx_bytes": tx, "rx_rate": rate_rx, "tx_rate": rate_tx,
+                    "last_seen": p.get("LastSeen")})
+            peers.sort(key=lambda x: (not x["online"], x["name"] or ""))
+            s = raw.get("Self", {})
+            out = {"self": {"name": s.get("HostName"), "ip": (s.get("TailscaleIPs") or [""])[0]},
+                   "peers": peers, "read_at": now}
+            self.cache = (now, out)
+            return out
+
+
+def nomad_jobs() -> dict:
+    """Jobs and their allocations from the local Nomad agent, if there is one."""
+    addr = os.environ.get("NOMAD_ADDR", "http://127.0.0.1:4646")
+    tok_file = os.path.expanduser("~/.config/lb/nomad.token")
+    headers = {"X-Nomad-Token": open(tok_file).read().strip()} if os.path.exists(tok_file) else {}
+    def get(path):
+        req = urllib.request.Request(addr + path, headers=headers)
+        return json.loads(urllib.request.urlopen(req, timeout=3).read())
+    try:
+        allocs = get("/v1/allocations")
+        nodes = {n["ID"]: n["Name"] for n in get("/v1/nodes")}
+    except Exception as e:
+        return {"available": False, "why": f"Nomad not reachable at {addr} ({type(e).__name__})"}
+    out = [{"job": a["JobID"], "task_group": a["TaskGroup"], "node": nodes.get(a["NodeID"], a["NodeID"][:8]),
+            "status": a["ClientStatus"], "created": a["CreateTime"] / 1e9, "modified": a["ModifyTime"] / 1e9}
+           for a in allocs if a["ClientStatus"] in ("pending", "running") or
+           time.time() - a["ModifyTime"] / 1e9 < 3600]
+    out.sort(key=lambda a: -a["modified"])
+    return {"available": True, "allocations": out, "nodes": sorted(nodes.values())}
+
+
 def recent_rate(hist: list[tuple], now: float, window: float = 1800) -> float | None:
     """%/hour over the last `window` s, within the current 5-hour window only."""
     if not hist:
@@ -252,6 +365,7 @@ def advice(five_pct: float | None, five_reset: int | None, rate: float | None,
 class Ledger:
     def __init__(self, store: Store, accounts: list[dict], token: str):
         self.store, self.accounts, self.token = store, accounts, token
+        self.network = Network()
 
     def usage(self, now: float) -> dict:
         slots = self.store.live_slots(now)
@@ -308,12 +422,32 @@ def make_handler(ledger: Ledger):
             self.end_headers()
             self.wfile.write(data)
 
+        def _html(self) -> None:
+            data = open(DASHBOARD, "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+
         def log_message(self, *a):  # quiet
             pass
 
         def do_GET(self):
             u = urlparse(self.path)
             now = time.time()
+            if u.path in ("/", "/index.html"):
+                return self._html()
+            if u.path == "/nodes":
+                return self._send(200, {"nodes": ledger.store.nodes(now)})
+            if u.path == "/nodes/history":
+                hours = float(parse_qs(u.query).get("hours", ["6"])[0])
+                return self._send(200, ledger.store.node_history(now - hours * 3600))
+            if u.path == "/network":
+                return self._send(200, ledger.network.status(now))
+            if u.path == "/jobs":
+                return self._send(200, nomad_jobs())
             if u.path == "/usage":
                 return self._send(200, ledger.usage(now))
             if u.path == "/claims":
@@ -349,6 +483,11 @@ def make_handler(ledger: Ledger):
                     return self._send(400, {"error": "need holder and integer agents"})
                 ledger.store.set_claim(body.get("holder", "?"), agents, body.get("project", ""), now)
                 return self._send(200, {"ok": True, "agents_total": ledger.store.agents(now)})
+            if p == "/nodes/report":
+                if not isinstance(body.get("name"), str) or not body["name"]:
+                    return self._send(400, {"error": "need name"})
+                ledger.store.add_node(body, now)
+                return self._send(200, {"ok": True})
             if p == "/report":
                 r = parse_event(body.get("event", {}))
                 if not r or body.get("account") not in {a["name"] for a in ledger.accounts}:

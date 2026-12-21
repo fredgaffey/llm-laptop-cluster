@@ -2,3 +2,4 @@ install-usb/secrets/
 install-usb/out/
 *.iso
 setup/secrets/
+__pycache__/

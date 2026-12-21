@@ -46,9 +46,12 @@
       ansible.builtin.apt:
         name: nomad
 
-    - name: Nomad data folder belongs to fred
+    # Nomad runs as fred and also creates alloc_mounts beside data_dir, so
+    # fred owns the parent (/opt/nomad) as well, not just the data folder.
+    - name: Nomad folders belong to fred
+      loop: ["{{ nomad_data_dir | dirname }}", "{{ nomad_data_dir }}"]
       ansible.builtin.file:
-        path: "{{ nomad_data_dir }}"
+        path: "{{ item }}"
         state: directory
         owner: fred
         group: fred
@@ -105,14 +108,27 @@
       ansible.builtin.command: tailscale set --hostname={{ inventory_hostname }}
       changed_when: false
 
+    # SSH is key-only on these laptops, so sudo without a password adds no new
+    # way in; it lets setup and maintenance run unattended (same as deb).
+    # Done before the password change so the rest of this run keeps sudo.
+    - name: Passwordless sudo for fred
+      when: role == 'compute'
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/lb-fred
+        content: "fred ALL=(ALL) NOPASSWD: ALL\n"
+        mode: "0440"
+        validate: /usr/sbin/visudo -cf %s
+
     - name: Has the install password already been replaced?
       when: role == 'compute'
       ansible.builtin.stat:
         path: /etc/lb-password-set
       register: pwmark
 
+    # Opt-in: Fred keeps the install password until he says so. Then run with
+    #   -e change_password=true
     - name: Replace the install password with a random 12-character one
-      when: role == 'compute' and not pwmark.stat.exists
+      when: role == 'compute' and change_password | default(false) | bool and not pwmark.stat.exists
       vars:
         # No 0/O, 1/l/I: easy to read off a password manager and type.
         pw: "{{ lookup('ansible.builtin.password', 'secrets/passwords/' ~ inventory_hostname ~ ' length=12 chars=abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789') }}"
@@ -121,14 +137,14 @@
         password: "{{ pw | password_hash('sha512') }}"
 
     - name: Remember that it was replaced (so deleting the local copy is safe)
-      when: role == 'compute' and not pwmark.stat.exists
+      when: role == 'compute' and change_password | default(false) | bool and not pwmark.stat.exists
       ansible.builtin.copy:
         dest: /etc/lb-password-set
         content: "set by load_balancer setup\n"
         mode: "0644"
 
     - name: Tell Fred where the new password is
-      when: role == 'compute' and not pwmark.stat.exists
+      when: role == 'compute' and change_password | default(false) | bool and not pwmark.stat.exists
       ansible.builtin.debug:
         msg: "New password for {{ inventory_hostname }} is in setup/secrets/passwords/{{ inventory_hostname }}. Put it in your password manager, then delete that file."
 
