@@ -19,6 +19,13 @@ cp stick/meta-data "$OUT/"
 cp -R stick/lb "$OUT/lb"
 mkdir -p "$OUT/lb/secrets"
 if [ -z "${NO_TAILSCALE:-}" ] && [ -f secrets/tailscale.key ]; then cp secrets/tailscale.key "$OUT/lb/secrets/"; fi
+# For the installer helper: Claude's key (root SSH during install) and a static
+# Tailscale build, so remote access needs no download.
+cp ~/.ssh/id_ed25519.pub "$OUT/lb/authorized_keys"
+TS_VER=${TS_VER:-1.106.6}
+TGZ=out/cache/tailscale_${TS_VER}_amd64.tgz
+[ -f "$TGZ" ] || { mkdir -p out/cache; curl -fsSL -o "$TGZ" "https://pkgs.tailscale.com/stable/tailscale_${TS_VER}_amd64.tgz"; }
+cp "$TGZ" "$OUT/lb/tailscale.tgz"
 
 HASH="$HASH" PUBKEY="$(cat ~/.ssh/id_ed25519.pub)" OUT="$OUT" python3 - <<'PY'
 import json, os, pathlib
@@ -44,4 +51,4 @@ t = (t.replace("@@NETWORK@@\n", net)
       .replace("@@SSH_PUBKEY@@", os.environ["PUBKEY"]))
 pathlib.Path(os.environ["OUT"], "user-data").write_text(t)
 PY
-echo "Built $OUT:"; (cd "$OUT" && find . -type f | sort | sed 's/^\.\//  /')
+echo "Built $OUT:"; (cd "$OUT" && find . -type f | sort | sed 's/^\.\//  /'); du -sh "$OUT" | cut -f1

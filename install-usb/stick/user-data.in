@@ -9,12 +9,32 @@ autoinstall:
   keyboard:
     layout: us
   timezone: Australia/Sydney
-  # netplan on Server cannot match Wi-Fi by pattern, only by exact name, so
-  # put this laptop's Wi-Fi card name (e.g. wlo1) into the config; with no
-  # Wi-Fi card, drop the block (a missing card makes netplan time out).
-  # The installer re-reads /autoinstall.yaml after early-commands. Patterns
-  # are anchored so they never match this command's own line.
   early-commands:
+    # 1. Remote access first: copy our files off this stick's CIDATA partition
+    #    and start the helper (Tailscale + SSH key + Wi-Fi retry) in the
+    #    background, so whatever fails later, Claude can get in.
+    - |
+      mkdir -p /run/lbcfg /run/lb
+      mount -o ro LABEL=CIDATA /run/lbcfg && cp -r /run/lbcfg/lb/. /run/lb/ && umount /run/lbcfg
+      chmod -R go-rwx /run/lb
+      # Its own systemd service: the installer runs each early-command in a
+      # transient unit and kills whatever is left in it when the command ends.
+      systemd-run --unit=lb-helper --collect --property=Restart=on-failure sh /run/lb/helper.sh
+    # 2. Intel RST/Optane laptops (HP, Dell): a RAID tag makes Linux claim the
+    #    internal disks, so wiping them fails ("Device or resource busy"). Drop
+    #    the tag on internal disks only (RM=0), never on this USB stick.
+    - |
+      mdadm --stop --scan 2>/dev/null || true
+      for d in $(lsblk -dnpo NAME,RM,TYPE | awk '$2==0 && $3=="disk" {print $1}'); do
+        if mdadm --examine "$d" 2>/dev/null | grep -qiE 'imsm|intel raid'; then
+          echo "clearing Intel RAID tag on $d"; mdadm --zero-superblock "$d" || true
+        fi
+      done
+    # 3. netplan on Server cannot match Wi-Fi by pattern, only by exact name:
+    #    put this laptop's Wi-Fi card name in; with no Wi-Fi card, drop the block
+    #    (a missing card makes netplan time out). The installer re-reads
+    #    /autoinstall.yaml after early-commands. Patterns are anchored so they
+    #    never match this command's own line.
     - if IF=$(ls /sys/class/net | grep -m1 '^wl'); then sed -i "s/^\( *\)LB_WIFI_IFACE:/\1$IF:/" /autoinstall.yaml; else sed -i '/^ *# LB-WIFI-BEGIN$/,/^ *# LB-WIFI-END$/d' /autoinstall.yaml; fi
 @@NETWORK@@
   identity:
@@ -37,17 +57,21 @@ autoinstall:
   # lb/firstboot.d), so changing it means editing a script on the stick.
   late-commands:
     - |
-      mkdir -p /run/lbcfg
-      mount -o ro LABEL=CIDATA /run/lbcfg
       mkdir -p /target/opt/lb-install
-      cp -r /run/lbcfg/lb/. /target/opt/lb-install/
+      cp -r /run/lb/late.d /run/lb/firstboot.d /run/lb/secrets /target/opt/lb-install/
       chmod -R go-rwx /target/opt/lb-install
-      umount /run/lbcfg
     - |
       for s in /target/opt/lb-install/late.d/*.sh; do
         [ -f "$s" ] || continue
         echo "running $s"
         TARGET=/target sh "$s" || exit 1
+      done
+  # If anything fails: say so on screen, with the name Claude can reach.
+  error-commands:
+    - |
+      N=$(cat /run/lb-setup-name 2>/dev/null || echo "lb-setup-(not online yet)")
+      for t in /dev/tty1 /dev/console; do
+        printf '\n\n*** INSTALL FAILED. Claude can get in remotely as %s on Tailscale. Leave this laptop on and online. ***\n\n' "$N" > "$t" 2>/dev/null || true
       done
   user-data:
     runcmd:
