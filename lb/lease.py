@@ -181,15 +181,30 @@ def snapshot(node: str) -> str:
     return r.stdout
 
 
+# Hogs = busy processes whose own unit is a .service (system or --user),
+# other than Nomad: what a lease could leave running. Scopes don't count:
+# SSH sessions and `systemd-run --scope` (lb.shard) are other agents' work.
+HEALTH_SCRIPT = r"""
+tailscale ip -4 >/dev/null 2>&1 && echo ts-ok || echo ts-down
+df -BG --output=avail / | tail -1 | tr -dc 0-9; echo
+top -b -n 2 -d 2 -w 200 | awk '/^top -/{n++} n==2 && $9+0>HOG_PCT {print $1, $9, $12}' |
+while read -r pid pc cmd; do
+  cg=$(tail -1 /proc/$pid/cgroup 2>/dev/null | cut -d: -f3)
+  unit=${cg##*/}
+  case "$unit" in
+    nomad*) ;;
+    *.service) echo "$cmd pid $pid ${pc}% in $cg" ;;
+  esac
+done
+"""
+
+
 def health(node: str) -> tuple[bool, list[str]]:
     """Checks over SSH: Tailscale up, disk free, no CPU hogs. The Nomad part
     (client ready + tiny job) is the hub's probe, run by restore_and_check."""
     problems = []
     try:
-        r = ssh(node, "tailscale ip -4 >/dev/null && echo ts-ok; "
-                      "df -BG --output=avail / | tail -1 | tr -dc 0-9; echo; "
-                      "top -b -n 2 -d 2 -w 200 | awk '/^top -/{n++} n==2 && $9+0>" + str(HOG_PCT) +
-                      " && $12!=\"top\" {print $1, $2, $9, $12}'", timeout=60)
+        r = ssh(node, "bash -s", HEALTH_SCRIPT.replace("HOG_PCT", str(HOG_PCT)), timeout=60)
     except subprocess.TimeoutExpired:
         return False, ["ssh timed out"]
     if r.returncode != 0 and not r.stdout:
