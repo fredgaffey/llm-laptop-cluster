@@ -138,3 +138,45 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def usd_minutes(since: float) -> dict[int, float]:
+    """API value per minute (epoch minute -> USD) of every message since `since`,
+    priced per message by its exact model. Stateless: safe to re-send (the ledger
+    stores it with INSERT OR REPLACE), so a lost report heals on the next run."""
+    import datetime as _dt
+    out: dict[int, float] = {}
+    seen: set = set()
+    for f in glob.glob(os.path.join(projects_dir(), "**", "*.jsonl"), recursive=True):
+        try:
+            if os.path.getmtime(f) < since:
+                continue
+            fh = open(f, errors="ignore")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                msg = r.get("message") or {}
+                u = msg.get("usage") if isinstance(msg, dict) else None
+                if not u or msg.get("model") in (None, "<synthetic>"):
+                    continue
+                ts = _parse_ts(r.get("timestamp", ""))
+                if ts is None or ts < since:
+                    continue
+                mid = msg.get("id") or r.get("requestId") or r.get("uuid")
+                if mid in seen:
+                    continue
+                seen.add(mid)
+                cw = u.get("cache_creation_input_tokens") or 0
+                cw1 = (u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+                k = int(ts // 60 * 60)
+                out[k] = out.get(k, 0.0) + message_usd(str(msg["model"]).lower(), u.get("input_tokens") or 0,
+                                                        max(cw - cw1, 0), cw1, u.get("cache_read_input_tokens") or 0,
+                                                        u.get("output_tokens") or 0)
+    return {k: round(v, 6) for k, v in out.items()}

@@ -326,6 +326,9 @@ def _node_methods():
                 toks["usd"] += s_["usd"]
                 machines.add(m)
             wk = ("to " + dt.datetime.fromtimestamp(reset).strftime("%a %d %b")) if reset else "?"
+            exact = usd_between(t0, t1)
+            if exact is not None and exact > 0:
+                toks["usd"] = exact         # every machine's logs, re-sent hourly: survives lost reports
             weeks["L" + str(reset)] = {"week": wk, "pct": (hi or 0) - (lo or 0), "total": toks["total"],
                                        "output": toks["output"], "usd": toks["usd"], "machines": ", ".join(sorted(machines)) or "none yet",
                                        "start": t0, "end": t1, "source": "ledger", "resets_at": reset}
@@ -719,6 +722,7 @@ def reporter(url: str, every: int, token: str) -> None:
     import urllib.request
     url = url.rstrip("/")
     machine = machine_name()
+    last_minutes = 0.0
     while True:
         try:
             from lb import tokens as _tok
@@ -730,6 +734,17 @@ def reporter(url: str, every: int, token: str) -> None:
                 urllib.request.urlopen(req, timeout=10).read()
         except Exception as e:
             print(f"tokens report failed: {e}", flush=True)
+        if time.time() - last_minutes > 3600:     # self-healing exact API value, last 26 h
+            try:
+                from lb import tokens as _tok
+                mins = _tok.usd_minutes(time.time() - 26 * 3600)
+                req = urllib.request.Request(f"{url}/usd-minutes", method="POST",
+                                             data=json.dumps({"machines": {machine: mins}}).encode(),
+                                             headers={"Content-Type": "application/json", "X-LB-Token": token})
+                urllib.request.urlopen(req, timeout=60).read()
+                last_minutes = time.time()
+            except Exception as e:
+                print(f"usd-minutes report failed: {e}", flush=True)
         for a in load_accounts():
             try:
                 with urllib.request.urlopen(f"{url}/usage", timeout=10) as r:
