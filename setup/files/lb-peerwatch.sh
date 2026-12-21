@@ -58,7 +58,7 @@ stop_ap() {
 }
 case "${1:-}" in start) start_ap "by hand"; exit;; stop) stop_ap; exit;; esac
 
-declare -A gone; idle_since=0
+declare -A gone cool; idle_since=0; ap_since=0; served=0
 while sleep 15; do
   now=$(date +%s)
   gw=$(ip -4 route show dev "$IF" default 2>/dev/null | awk '{print $3; exit}')
@@ -70,19 +70,28 @@ while sleep 15; do
     n=${p%%=*}; ip=${p#*=}; [ "$n" = "$ME" ] && continue
     if ping -c1 -W3 "$ip" >/dev/null 2>&1; then gone[$n]=0; seen+=("$n")
     else [ "${gone[$n]:-0}" -eq 0 ] && gone[$n]=$now
-      [ $(( now - gone[$n] )) -ge 90 ] && missing+=("$n"); fi
+      # gone 90 s, and not just given up on (a laptop that left the house, like
+      # deb, gets one 15-min try, then none for 2 h)
+      [ $(( now - gone[$n] )) -ge 90 ] && [ $(( now - ${cool[$n]:-0} )) -ge 7200 ] && missing+=("$n"); fi
   done
   # Lead helper: the first in HELPERS that is online (me, or one I can reach).
   lead=""; for h in $HELPERS; do
     if [ "$h" = "$ME" ] || printf '%s\n' "${seen[@]}" | grep -qx "$h"; then lead=$h; break; fi
   done
+  if ap_up && [ "$served" = 0 ] && [ "$ap_since" -gt 0 ] && [ $(( now - ap_since )) -ge 900 ] \
+     && [ "$(iw dev $AP station dump 2>/dev/null | grep -c ^Station)" -eq 0 ]; then
+    for n in "${missing[@]}"; do cool[$n]=$now; done
+    log "nobody joined in 15 min (${missing[*]}): stopping; not again for them for 2 h"
+    stop_ap; ap_since=0; continue
+  fi
   if [ ${#missing[@]} -gt 0 ] && [ "$lead" = "$ME" ]; then
-    start_ap "${missing[*]}"; idle_since=0
+    ap_up || { start_ap "${missing[*]}" && ap_since=$now && served=0; }; idle_since=0
+    [ "$(iw dev $AP station dump 2>/dev/null | grep -c ^Station)" -gt 0 ] && served=1
   elif ap_up; then
     users=$(iw dev $AP station dump 2>/dev/null | grep -c ^Station)
     if [ "$users" -gt 0 ] || [ ${#missing[@]} -gt 0 ]; then idle_since=0
     else [ "$idle_since" -eq 0 ] && idle_since=$now
-      [ $(( now - idle_since )) -ge 600 ] && { stop_ap; idle_since=0; }
+      [ $(( now - idle_since )) -ge 600 ] && { stop_ap; idle_since=0; ap_since=0; }
     fi
   fi
 done

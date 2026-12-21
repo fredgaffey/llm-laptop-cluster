@@ -7,7 +7,7 @@
   become: true
   vars:
     helpers: "dingo numbat possum emu wombat"
-    peers: "{% for h in groups['linux'] if h != 'deb' %}{{ h }}={{ hostvars[h].ansible_host }} {% endfor %}"
+    peers: "{% for h in groups['linux'] %}{{ h }}={{ hostvars[h].ansible_host }} {% endfor %}"
   tasks:
     - name: hostapd (for the hotspot)
       ansible.builtin.apt: {name: hostapd, state: present}
@@ -74,3 +74,48 @@
       ansible.builtin.systemd: {name: lb-peerwatch, state: restarted, daemon_reload: true}
     - name: restart lb-netwatch
       ansible.builtin.systemd: {name: lb-netwatch, state: restarted}
+
+# deb: joins the hotspot too, the NetworkManager way, and nothing more: never a
+# reboot or driver reload on Fred's own laptop, and never a helper.
+- hosts: deb
+  become: true
+  tasks:
+    - name: /etc/lb
+      ansible.builtin.file: {path: /etc/lb, state: directory, mode: "0755"}
+    - name: hotspot password
+      ansible.builtin.copy:
+        content: "{{ lookup('file', lookup('env', 'HOME') + '/.config/lb/rescue.psk') }}"
+        dest: /etc/lb/rescue.psk
+        mode: "0600"
+      no_log: true
+    - name: lb-rescue as a last-choice Wi-Fi (NetworkManager falls back to it when the home Wi-Fi fails)
+      ansible.builtin.shell: |
+        set -e
+        psk=$(cat /etc/lb/rescue.psk)
+        nmcli -t -f NAME con show | grep -qx lb-rescue || \
+          nmcli con add type wifi ifname "*" con-name lb-rescue ssid lb-rescue >/dev/null
+        nmcli con modify lb-rescue wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$psk" \
+          connection.autoconnect yes connection.autoconnect-priority -50 \
+          802-11-wireless.hidden no ipv6.method disabled
+      changed_when: false
+      no_log: true
+    - name: back to the home Wi-Fi when it works again (every 5 min while on lb-rescue)
+      ansible.builtin.copy:
+        dest: /usr/local/bin/lb-rescue-home
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          nmcli -t -f NAME con show --active | grep -qx lb-rescue || exit 0
+          home=$(nmcli -t -f NAME,TYPE con show | awk -F: '$2=="802-11-wireless" && $1!="lb-rescue"{print $1; exit}')
+          logger -t lb-rescue "on lb-rescue: trying $home again"
+          nmcli --wait 30 con up id "$home" >/dev/null 2>&1 && logger -t lb-rescue "back on $home" \
+            || logger -t lb-rescue "$home still not working (NetworkManager falls back to lb-rescue)"
+    - name: timer
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.n }}"
+        content: "{{ item.c }}"
+      loop:
+        - {n: lb-rescue-home.service, c: "[Service]\nType=oneshot\nExecStart=/usr/local/bin/lb-rescue-home\n"}
+        - {n: lb-rescue-home.timer, c: "[Timer]\nOnBootSec=5min\nOnUnitActiveSec=5min\n[Install]\nWantedBy=timers.target\n"}
+    - name: timer on
+      ansible.builtin.systemd: {name: lb-rescue-home.timer, enabled: true, state: started, daemon_reload: true}
