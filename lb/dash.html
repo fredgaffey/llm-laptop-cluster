@@ -103,7 +103,7 @@
 <section style="padding-top:0"><h2>Claude usage</h2></section>
 <div class="usage">
   <div class="card" id="ucard"><div class="sub">loading usage…</div></div>
-  <div class="card"><div class="sub" style="margin-bottom:4px">Weekly limit this week</div>
+  <div class="card"><div class="sub" style="margin-bottom:4px">Weekly limit (earlier weeks fainter; a bar marks each reset)</div>
     <svg class="chart" id="wchart" role="img" aria-label="weekly usage chart"></svg>
     <div class="legend"><span><i style="border-color:var(--accent)"></i>used</span>
       <span><i style="border-color:var(--muted);border-top-style:dotted"></i>even pace to 100% at reset</span>
@@ -276,11 +276,21 @@ function lineChart(svg, rows, idx, resetIdx, windowS, opts) {
   if (!rows.length) { svg.innerHTML = `<text x="${L}" y="40">no readings yet</text>`; return; }
   const cur = rows[rows.length - 1], reset = cur[resetIdx], start = reset - windowS, now = cur[0];
   const pts = rows.filter(r => r[resetIdx] === reset);
-  const mode = svg._mode || "focus";
+  // Earlier periods stay on the chart, each as its own line, with a bar where the
+  // limit reset (the week's usage went back to 0).
+  const periods = [];
+  for (const r of rows) {
+    if (!periods.length || periods[periods.length - 1].reset !== r[resetIdx]) periods.push({reset: r[resetIdx], rows: []});
+    periods[periods.length - 1].rows.push(r);
+  }
+  const resets = periods.slice(0, -1).map(p => ({t: p.reset, last: p.rows[p.rows.length - 1][idx]}));
+  const mode = svg._mode || (opts.history && pts.length && now - pts[0][0] < 86400 && periods.length > 1 ? "weeks" : "focus");
+  svg._shown = mode;
   let t0 = start, t1 = reset;
   if (svg._view) [t0, t1] = svg._view;
+  else if (mode === "weeks") { t0 = Math.max(rows[0][0], now - 4 * windowS); t0 -= (reset - t0) * 0.02; }
   else if (mode === "focus" && pts.length) { t0 = Math.max(start, pts[0][0] - (reset - pts[0][0]) * 0.04); }
-  else if (typeof mode === "number") { t0 = Math.max(start, now - mode); t1 = Math.min(reset, now + mode * 0.15); }
+  else if (typeof mode === "number") { t0 = now - mode; t1 = Math.min(reset, now + mode * 0.15); }
   const span = Math.max(t1 - t0, 60);
   const x = t => L + (W - L - R) * (t - t0) / span;
   // forecast end (also decides the y range)
@@ -290,11 +300,11 @@ function lineChart(svg, rows, idx, resetIdx, windowS, opts) {
     fc = [end, cur[idx] + opts.rate * (end - now) / H];
   }
   const pace = t => 100 * (t - start) / windowS;
-  const vis = pts.filter(r => r[0] >= t0 && r[0] <= t1).map(r => r[idx]);
+  const vis = rows.filter(r => r[0] >= t0 && r[0] <= t1).map(r => r[idx]);
   const cand = [...vis, pace(Math.max(t0, start)), pace(Math.min(t1, reset))];
   if (fc && fc[0] >= t0) cand.push(Math.min(fc[1], 110));
   let y0 = 0, y1 = 110;
-  if (svg._view || mode !== "all") {
+  if (svg._view || (mode !== "all" && mode !== "weeks")) {
     const lo = Math.min(...cand), hi = Math.max(...cand), pad = Math.max(2, (hi - lo) * 0.1);
     y0 = Math.max(0, Math.floor((lo - pad) / 5) * 5); y1 = Math.min(110, Math.ceil((hi + pad) / 5) * 5);
     if (y1 - y0 < 10) y1 = y0 + 10;
@@ -309,7 +319,8 @@ function lineChart(svg, rows, idx, resetIdx, windowS, opts) {
   const ticks = Math.max(3, Math.min(8, Math.round((W - L - R) / 110)));
   for (let i = 0; i <= ticks; i++) {
     const t = t0 + span * i / ticks;
-    const lbl = span > 3 * 86400 ? new Date(t * 1000).toLocaleDateString([], {weekday: "short"})
+    const lbl = span > 9 * 86400 ? new Date(t * 1000).toLocaleDateString([], {day: "numeric", month: "short"})
+              : span > 3 * 86400 ? new Date(t * 1000).toLocaleDateString([], {weekday: "short"})
               : span > 86400 ? new Date(t * 1000).toLocaleString([], {weekday: "short", hour: "numeric"})
               : new Date(t * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
     g += `<text x="${x(t)}" y="${Hh - 6}" text-anchor="middle">${lbl}</text>`;
@@ -319,10 +330,24 @@ function lineChart(svg, rows, idx, resetIdx, windowS, opts) {
   if (fc) {
     inner += `<line x1="${x(now)}" y1="${y(cur[idx])}" x2="${x(fc[0])}" y2="${y(fc[1])}" stroke="var(--warn)" stroke-dasharray="6 4" stroke-width="2"/>`;
   }
-  const d = pts.map((r, i) => `${i ? "L" : "M"}${x(r[0]).toFixed(1)},${y(r[idx]).toFixed(1)}`).join("");
-  inner += `<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>`;
+  for (const p of periods) {
+    const d = p.rows.map((r, i) => `${i ? "L" : "M"}${x(r[0]).toFixed(1)},${y(r[idx]).toFixed(1)}`).join("");
+    const old = p.reset !== reset;
+    inner += `<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"${old ? ' stroke-opacity=".45"' : ""}/>`;
+  }
+  for (const r of resets) {          // where the limit reset: a solid bar, labelled
+    if (r.t < t0 || r.t > t1) continue;
+    inner += `<line x1="${x(r.t)}" x2="${x(r.t)}" y1="${T}" y2="${Hh - B}" stroke="var(--text)" stroke-width="2"/>`;
+  }
   inner += `<circle cx="${x(now)}" cy="${y(cur[idx])}" r="4" fill="var(--accent)" stroke="var(--card)" stroke-width="2"/>`;
   g += `<g clip-path="url(#clip-${svg.id})">${inner}</g>`;
+  for (const r of resets) {
+    if (r.t < t0 || r.t > t1) continue;
+    const right = x(r.t) < L + 150;
+    g += `<text x="${x(r.t) + (right ? 6 : -6)}" y="${T + 12}" text-anchor="${right ? "start" : "end"}" style="font-weight:600">reset ${
+      new Date(r.t * 1000).toLocaleString([], {weekday: "short", hour: "numeric"})}</text>`;
+    g += `<text x="${x(r.t) + (right ? 6 : -6)}" y="${T + 26}" text-anchor="${right ? "start" : "end"}">${opts.history ? "week" : "period"} ended at ${r.last}%</text>`;
+  }
   if (fc && fc[0] >= t0 && fc[0] <= t1)
     g += `<text x="${Math.min(x(fc[0]) + 4, W - R - 30)}" y="${y(fc[1]) - 6}" style="fill:var(--warn);font-weight:600">${fc[1].toFixed(0)}%</text>`;
   g += `<rect class="sel" x="0" y="${T}" width="0" height="${Hh - T - B}" fill="var(--accent)" fill-opacity=".12" display="none"/>`;
@@ -339,7 +364,7 @@ function lineChart(svg, rows, idx, resetIdx, windowS, opts) {
       const a = Math.min(drag, t), b = Math.max(drag, t);
       sel.setAttribute("display", "inline"); sel.setAttribute("x", x(a)); sel.setAttribute("width", Math.max(0, x(b) - x(a)));
     }
-    let best = pts[0]; for (const r of pts) if (Math.abs(r[0] - t) < Math.abs(best[0] - t)) best = r;
+    let best = rows[0]; for (const r of rows) if (Math.abs(r[0] - t) < Math.abs(best[0] - t)) best = r;
     tip.style.display = "block"; tip.style.left = ev.clientX + 12 + "px"; tip.style.top = ev.clientY + 12 + "px";
     tip.innerHTML = `${new Date(best[0] * 1000).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"})}<br><b>${best[idx]}%</b> used`;
   };
@@ -359,7 +384,7 @@ function zoomButtons(svg, choices) {
     bar = document.createElement("div"); bar.className = "zoombar"; svg.before(bar);
     bar._choices = choices;
   }
-  const cur = svg._view ? "drag" : (svg._mode || "focus");
+  const cur = svg._view ? "drag" : (svg._mode || svg._shown || "focus");
   bar.innerHTML = bar._choices.map(([label, m]) =>
     `<button data-m="${m}" class="${String(m) === String(cur) ? "on" : ""}">${label}</button>`).join("") +
     (svg._view ? `<span class="zhint">zoomed · double-click to reset</span>` : `<span class="zhint">drag on the chart to zoom</span>`);
@@ -372,7 +397,7 @@ function zoomButtons(svg, choices) {
 async function usageTick() {
   try {
     const [u, h] = await Promise.all([fetch("usage", {cache: "no-store"}).then(r => r.json()),
-                                      fetch("usage-history?hours=170", {cache: "no-store"}).then(r => r.json())]);
+                                      fetch("usage-history?hours=700", {cache: "no-store"}).then(r => r.json())]);
     const name = Object.keys(u.accounts || {})[0];
     if (!name) { $("ucard").innerHTML = `<div class="sub">no usage readings yet</div>`; return; }
     const a = u.accounts[name], rows = (h[name] || []).filter(r => r[3] != null);
@@ -398,8 +423,9 @@ async function usageTick() {
       <div class="row2"><span>even pace to reset <b>${even.toFixed(1)}%/h</b></span><span>agents now <b>${a.advice?.agents_now ?? "–"}</b></span></div>
       <div class="verdict ${cls}">${txt}</div>
       <div class="sub" style="margin-top:6px">reading ${a.age_s}s old · ${esc(a.source)}</div>`;
-    if (!$("wchart")._zb) { $("wchart")._zb = 1; zoomButtons($("wchart"), [["Focus", "focus"], ["Week", "all"], ["24 h", 86400], ["6 h", 21600]]); }
-    lineChart($("wchart"), rows, 3, 4, 7 * 86400, {rate: useRate});
+    if (!$("wchart")._zb) { $("wchart")._zb = 1; zoomButtons($("wchart"), [["Focus", "focus"], ["Week", "all"], ["4 weeks", "weeks"], ["24 h", 86400], ["6 h", 21600]]); }
+    lineChart($("wchart"), rows, 3, 4, 7 * 86400, {rate: useRate, history: true});
+    if (!$("wchart")._mode && $("wchart")._args) zoomButtons($("wchart"));
     if ($("umore").open) {
       if (!$("fchart")._zb) { $("fchart")._zb = 1; $("fchart")._mode = "all"; zoomButtons($("fchart"), [["Whole 5 h", "all"], ["Focus", "focus"], ["1 h", 3600]]); }
       lineChart($("fchart"), rows.filter(r => r[1] != null), 1, 2, 5 * H, {rate: rate(rows, 1, 1, now)});
