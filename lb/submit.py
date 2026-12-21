@@ -8,6 +8,9 @@ a Nomad batch job on the laptop where it should finish first.
                      (default: the name). Same kind = same sort of work.
     --est SECONDS    rough run time on an average laptop (first runs only;
                      after that the scheduler uses what it has learned)
+    --timeout T      kill the job if one attempt runs longer than T (seconds, or
+                     30m / 2h / 1d; max 7d). Default max(4 x --est, 2h), or 12h with
+                     no --est; --gpu jobs default to at least 24h. No retry.
     --priority N     -100..100, higher runs first (default 0)
     --needs KEY:BYTES  a dependency/cache the job uses (e.g.
                      hbc2js-deps@3f2a:2G). Laptops that already hold KEY
@@ -284,6 +287,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-n", "--name")
     ap.add_argument("--kind")
     ap.add_argument("--est", type=float, help="seconds on an average laptop")
+    ap.add_argument("--timeout", metavar="DURATION",
+                    help="kill the job if one attempt runs longer (seconds, or 30m / 2h / 1d; max 7d). "
+                         "Default: max(4 x --est, 2h) with --est, else 12h; --gpu at least 24h")
     ap.add_argument("--priority", type=int, default=0)
     ap.add_argument("--needs", action="append", default=[], metavar="KEY:BYTES")
     ap.add_argument("--cpu", type=int, default=1000)
@@ -352,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     from lb import sched
+    timeout_s = sched.parse_duration(args.timeout) if args.timeout else None
     sizes, holders = input_info(args.input) if args.input else ({}, {})
     spec = {"name": name, "kind": args.kind or name, "command": command, "cpu": args.cpu,
             "mem": args.mem, "gpu": args.gpu, "priority": args.priority, "est_s": args.est,
@@ -360,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
             "cpu_limit": None if args.no_cpu_limit else "cores",
             "owner": args.owner or default_owner(), "os": args.os, "arch": args.arch,
             "retries": args.retries, "daily": args.daily, "group": args.group,
-            "node": args.node}
+            "node": args.node, "timeout_s": timeout_s}
     if args.dry_run:
         print(json.dumps(spec, indent=2))
         return 0

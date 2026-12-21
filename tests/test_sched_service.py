@@ -134,6 +134,10 @@ class HelpersTest(unittest.TestCase):
 class ServiceTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        # The fake allocations "started" at a fixed 2026 time: don't let the default time limit fire.
+        patch = mock.patch.object(sched, "TIMEOUT_MIN_S", 6 * 86400)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.nomad = FakeNomad([nomad_node("fast", 4, 4000, 8000), nomad_node("slow", 4, 4000, 8000)])
         with mock.patch.object(sched, "load_speeds", return_value={"fast": 2.0, "slow": 0.5}):
             self.s = Scheduler(os.path.join(self.tmp.name, "db"), self.nomad)
@@ -217,6 +221,10 @@ class DailyTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        # The fake allocations "started" at a fixed 2026 time: don't let the default time limit fire.
+        patch = mock.patch.object(sched, "TIMEOUT_MIN_S", 6 * 86400)
+        patch.start()
+        self.addCleanup(patch.stop)
         deb = nomad_node("deb", 8, 8000, 16000)
         mac = nomad_node("freds-macbook-pro", 8, 8000, 16000)
         self.nomad = FakeNomad([nomad_node("slow", 4, 4000, 8000), deb, mac])
@@ -543,3 +551,135 @@ class AlertTest(ServiceTest):
         der = encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
         v.key.public_key().verify(der, f"{h}.{b}".encode(), ec.ECDSA(hashes.SHA256()))
         self.assertEqual(push.Vapid(os.path.join(self.tmp.name, "v.pem"), "x").public, v.public)  # key persists
+
+
+class TimeoutDefaultTest(unittest.TestCase):
+    def test_defaults(self):
+        from lb.sched import default_timeout as dt
+        self.assertEqual(dt(None, False), 12 * 3600)
+        self.assertEqual(dt(60, False), 2 * 3600)           # 4 x est below the 2 h floor
+        self.assertEqual(dt(3 * 3600, False), 12 * 3600)    # 4 x est
+        self.assertEqual(dt(None, True), 24 * 3600)         # GPU floor
+        self.assertEqual(dt(60, True), 24 * 3600)
+        self.assertEqual(dt(10 * 86400, False), 7 * 86400)  # hard cap
+        self.assertEqual(dt(10 * 86400, True), 7 * 86400)
+
+    def test_submit_duration_forms(self):
+        for text, secs in (("90", 90), ("30m", 1800), ("2h", 7200), ("1d", 86400)):
+            self.assertEqual(sched.parse_duration(text), secs)
+
+
+class TimeoutAndLogsTest(ServiceTest):
+    def run_job(self, **spec):
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100, **spec}, "t")["id"]
+        self.s.step()
+        r = self.row(jid)
+        self.nomad.start(r["nomad_id"])
+        with mock.patch.object(sched.time, "time", return_value=sched.nomad_time(T0) + 5):
+            self.s.step()
+        self.assertEqual(self.row(jid)["state"], "running")
+        return jid, r["nomad_id"]
+
+    def test_limit_stored_and_shown(self):
+        mock.patch.object(sched, "TIMEOUT_MIN_S", 2 * 3600).start()
+        self.addCleanup(mock.patch.stopall)
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        self.assertEqual(self.row(jid)["timeout_s"], 2 * 3600)
+        jid2 = self.s.enqueue({"command": ["x"], "timeout_s": 30 * 86400}, "t")["id"]
+        self.assertEqual(self.row(jid2)["timeout_s"], 7 * 86400)
+        gpu = self.s.enqueue({"command": ["x"], "gpu": True, "est_s": 10}, "t")["id"]
+        self.assertEqual(self.row(gpu)["timeout_s"], 24 * 3600)
+        self.assertEqual(self.s.job_view(self.row(jid))["time_limit"], "2.0h")
+
+    def test_running_past_limit_is_stopped_failed_and_logs_kept(self):
+        jid, nid = self.run_job(timeout_s=600)
+        started = self.row(jid)["started"]
+        saved = []
+        self.s.save_logs = lambda job, alloc, attempt=None: saved.append((job, alloc)) or {
+            "stdout": "partial out", "stderr": "partial err"}
+        with mock.patch.object(sched.time, "time", return_value=started + 599):
+            self.s.step()
+        self.assertEqual(self.row(jid)["state"], "running")
+        with mock.patch.object(sched.time, "time", return_value=started + 601):
+            self.s.step()
+        r = self.row(jid)
+        self.assertEqual(r["state"], "failed")
+        self.assertIn("timed out after", r["error"])
+        self.assertIn("limit 10.0m", r["error"])
+        self.assertIn("resubmit with a bigger --timeout", r["error"])
+        self.assertEqual(saved, [(jid, "alloc-" + nid)])
+        self.assertEqual(r["stdout_tail"], "partial out")
+        self.assertIn(nid, self.nomad.purged)
+        with mock.patch.object(sched.time, "time", return_value=started + 700):
+            self.s.step()
+        self.assertEqual(self.row(jid)["state"], "failed")     # no retry
+        self.assertEqual(self.row(jid)["attempts"], 1)
+
+    def test_timeout_ignores_retries(self):
+        jid, nid = self.run_job(timeout_s=60, retries=3)
+        with mock.patch.object(sched.time, "time", return_value=self.row(jid)["started"] + 61):
+            self.s.step()
+        self.assertEqual(self.row(jid)["state"], "failed")
+
+    def test_preempt_resets_clock(self):
+        jid, nid = self.run_job(timeout_s=600)
+        first = self.row(jid)["started"]
+        self.s.preempt("fast", "test", "all")
+        self.assertIsNone(self.row(jid)["started"])
+        self.assertEqual(self.row(jid)["state"], "queued")
+        self.assertEqual(self.row(jid)["timeout_s"], 600)
+
+    def test_cancel_keeps_logs_before_purge(self):
+        jid, nid = self.run_job()
+        order = []
+        self.s.save_logs = lambda job, alloc, attempt=None: order.append("save") or {
+            "stdout": "so far", "stderr": ""}
+        orig = self.nomad.purge
+        self.nomad.purge = lambda i: order.append("purge") or orig(i)
+        self.s.cancel(jid)
+        self.assertEqual(order, ["save", "purge"])
+        r = self.row(jid)
+        self.assertEqual((r["state"], r["stdout_tail"]), ("cancelled", "so far"))
+
+    def test_cancel_before_alloc_known_does_not_fail(self):
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        self.s.step()                      # dispatched, no allocation yet
+        self.assertEqual(self.s.cancel(jid)["state"], "cancelled")
+
+    def test_cancel_saves_real_log_file(self):
+        jid, nid = self.run_job()
+        body = b"line 1\nline 2\n"
+
+        class Resp:
+            def __init__(s): s.b = body
+            def read(s, n=-1):
+                d, s.b = s.b, b""
+                return d
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+        with mock.patch.object(sched.urllib.request, "urlopen", lambda *a, **k: Resp()):
+            self.s.cancel(jid)
+        with open(self.s.log_path(jid, "stdout"), "rb") as f:
+            self.assertEqual(f.read(), body)
+
+
+class DispatchBurstTest(ServiceTest):
+    def test_burst_dispatched_in_one_step_and_submit_wakes_loop(self):
+        self.assertFalse(self.s.wake.is_set())
+        ids = [self.s.enqueue({"command": ["x"], "est_s": 30, "cpu": 100}, "t")["id"] for _ in range(6)]
+        self.assertTrue(self.s.wake.is_set())
+        self.s.step()
+        self.assertEqual({self.row(i)["state"] for i in ids}, {"dispatched"})
+        self.assertEqual(len(self.nomad.jobs), 6)
+
+    def test_wait_for_next_wakes_early_but_not_faster_than_gap(self):
+        import time as _t
+        with mock.patch.object(sched, "LOOP_S", 30.0), mock.patch.object(sched, "COALESCE_S", 0.05), \
+                mock.patch.object(sched, "MIN_STEP_GAP_S", 0.3):
+            t = _t.time()
+            threading.Timer(0.05, self.s.wake.set).start()
+            self.s.wait_for_next(t)
+            dt = _t.time() - t
+            self.assertGreaterEqual(dt, 0.3)
+            self.assertLess(dt, 2.0)
+            self.assertFalse(self.s.wake.is_set())
