@@ -186,6 +186,17 @@ class ServiceTest(unittest.TestCase):
         fresh = self.s.enqueue({"command": ["x"], "kind": "new", "mem": 1024, "mem_auto": True}, "t")
         self.assertEqual((self.row(fresh["id"])["mem"], fresh["notes"]), (1024, []))
 
+    def test_cant_run_marks_lapse_on_setup_or_age(self):
+        jid = self.s.enqueue({"command": ["x"], "kind": "k"}, "t")["id"]
+        now = 1_000_000.0
+        self.s.db().execute("UPDATE jobs SET cannot=?, cannot_at=? WHERE id=?",
+                            ('["fast", "slow"]', json.dumps({"fast": now - 60, "slow": now - 7 * 3600}), jid))
+        self.s.db().commit()
+        self.assertEqual(self.s.cannot_now(self.row(jid), now), {"fast"})          # slow: too old
+        with mock.patch("time.time", return_value=now):
+            self.s.forgive("fast")                                                  # fast re-set-up
+        self.assertEqual(self.s.cannot_now(self.row(jid), now), set())
+
     def test_peak_recorded_from_guard_line(self):
         self.assertEqual(sched.PEAK_RE.findall("x\nlb: peak memory 812 MB (booked 4000 MB)\n"), ["812"])
 

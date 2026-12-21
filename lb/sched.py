@@ -411,6 +411,7 @@ PAUSE_MARK = "lb: paused for memory"
 PEAK_RE = re.compile(r"^lb: peak memory (\d+) MB", re.M)   # printed by lb.submit's guard at the end
 MEM_LEARN_MIN_RUNS = 3          # past successful runs of a kind before --mem is learned / checked
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
+CANT_RUN_TTL_S = 6 * 3600       # an exit-75 "can't run on X" mark lapses after this, or when X is re-set-up
 MAX_CANT_RUN = 4               # ... on at most this many laptops before giving up
 MIN_STEP_GAP_S = 1.0           # a POST /jobs wakes the loop early, but never more often than this
 COALESCE_S = 0.25              # ... after waiting this long for the rest of a burst of submissions
@@ -670,7 +671,7 @@ class Scheduler:
             for col, decl in (("os", "TEXT DEFAULT 'linux'"), ("arch", "TEXT DEFAULT 'any'"),
                               ("preempted", "INT DEFAULT 0"), ("retries", "INT DEFAULT 0"),
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
-                              ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"),
+                              ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"), ("cannot_at", "TEXT DEFAULT '{}'"),
                               ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
                               ("peak_mb", "INT")):
                 if col not in cols:
@@ -929,7 +930,7 @@ class Scheduler:
             if not j.only and any(eligible(j, n) for n in nodes if n.name not in tried):
                 j.avoid = tried
             # Laptops the job said it can't run on (exit 75): never, even if nowhere else is free.
-            j.avoid |= set(json.loads((r["cannot"] if "cannot" in r.keys() else None) or "[]"))
+            j.avoid |= self.cannot_now(r, now)
             queue.append(j)
         decisions = plan(queue, nodes, self.history(), now, self.speeds, self.usage(now))
         self.note_starved(decisions, rows, now)
@@ -1229,7 +1230,8 @@ class Scheduler:
                             stdout_tail=out, stderr_tail=err, attempt_log=json.dumps(hist))
             return
         if code == EXIT_CANT_RUN_HERE:
-            cannot = sorted(set(json.loads((r["cannot"] if "cannot" in keys else None) or "[]")) | {r["node"]})
+            cannot = sorted(self.cannot_now(r, now) | {r["node"]})
+            cannot_at = {**json.loads(r["cannot_at"] or "{}"), r["node"]: now}
             hist = json.loads((r["attempt_log"] if "attempt_log" in keys else None) or "[]")
             again = len(cannot) < MAX_CANT_RUN
             hist.append({"attempt": attempt, "node": r["node"], "exit": code, "started": started,
@@ -1238,6 +1240,7 @@ class Scheduler:
                          "stderr_tail": (err or "")[-500:]})
             if again:
                 self.update(r["id"], ("dispatched", "running"), state="queued", cannot=json.dumps(cannot),
+                            cannot_at=json.dumps(cannot_at),
                             attempts=max(attempt - 1, 0), node=None, nomad_id=None, alloc_id=None,
                             started=None, error=f"can't run on {', '.join(cannot)} (exit 75)",
                             stdout_tail=out, stderr_tail=err, attempt_log=json.dumps(hist))
@@ -1916,6 +1919,44 @@ class Scheduler:
             c.execute("DELETE FROM load_samples WHERE ts < ?", (now - LOAD_KEEP_S,))
         c.commit()
 
+    def setup_changed(self) -> dict[str, float]:
+        """When each laptop last booted or was re-set-up (its exit-75 marks lapse then)."""
+        from lb import clusterview
+        out: dict[str, float] = {}
+        c = self.db()
+        c.execute(clusterview.SCHEMA)
+        for node, ts in c.execute("SELECT node, ts FROM inspect WHERE kind IN ('boot', 'setup')"):
+            out[node] = max(out.get(node, 0.0), ts)
+        return out
+
+    def cannot_now(self, r, now: float) -> set[str]:
+        """The laptops this job still can't run on: marks under CANT_RUN_TTL_S old,
+        made after the laptop's last boot or setup. (A laptop missing a tool gets it
+        on its next setup run; its old marks shouldn't keep it idle, as koala was.)"""
+        keys = r.keys()
+        marks = json.loads((r["cannot_at"] if "cannot_at" in keys else None) or "{}")
+        changed = getattr(self, "_setup_changed", None)
+        if changed is None or now - changed[0] > 60:
+            changed = self._setup_changed = (now, self.setup_changed())
+        out = set()
+        for n in json.loads((r["cannot"] if "cannot" in keys else None) or "[]"):
+            t = marks.get(n, 0.0)
+            if now - t < CANT_RUN_TTL_S and t > changed[1].get(n, 0.0):
+                out.add(n)
+        return out
+
+    def forgive(self, node: str) -> int:
+        """Clear every queued job's exit-75 mark for this laptop (after fixing its setup)."""
+        from lb import clusterview
+        c = self.db()
+        c.execute(clusterview.SCHEMA)
+        c.execute("INSERT OR REPLACE INTO inspect(node, kind, ts, data) VALUES (?, 'setup', ?, '{}')",
+                  (node, time.time()))
+        c.commit()
+        self._setup_changed = None
+        return c.execute("SELECT COUNT(*) FROM jobs WHERE state='queued' AND cannot LIKE ?",
+                         (f'%"{node}"%',)).fetchone()[0]
+
     def load_history(self, since: float, step: int) -> dict:
         """Averages per time bucket, per laptop, and for the compute laptops together."""
         step = max(60, int(step))
@@ -2279,6 +2320,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         s = self.server.sched
         q = urllib.parse.parse_qs(url.query, keep_blank_values=True)
         try:
+            if method == "POST" and len(parts) == 3 and parts[0] == "nodes" and parts[2] == "forgive":
+                return self.send(200, {"node": parts[1], "jobs_cleared": s.forgive(parts[1])})
             if method == "POST" and parts == ["jobs"]:
                 n = int(self.headers.get("Content-Length") or 0)
                 if n > 1_000_000:
@@ -2776,6 +2819,8 @@ def main(argv: list[str] | None = None) -> int:
     rc = sub.add_parser("reclaim", help="decide and act on dirty laptops (run on a master: Mac or deb)")
     rc.add_argument("--force", action="store_true", help="restore now even if the pool isn't full")
     rc.add_argument("--loop", type=float, metavar="SECONDS", help="keep going, every SECONDS")
+    fg = sub.add_parser("forgive", help="a laptop's setup was fixed: let jobs that exited 75 there try it again")
+    fg.add_argument("node")
     mt = sub.add_parser("maint", help="planned maintenance: the laptop drains (no new jobs), then you work on it")
     mt.add_argument("action", nargs="?", choices=["list", "add", "start", "done", "cancel"])
     mt.add_argument("target", nargs="?", help="add: a laptop or 'all'; start/done/cancel: the #id")
@@ -2812,6 +2857,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_logs(args)
     if args.cmd == "maint":
         return cmd_maint(args)
+    if args.cmd == "forgive":
+        res = api("POST", f"/nodes/{args.node}/forgive", {})
+        print(f"{res['node']}: {res['jobs_cleared']} queued job(s) may try it again")
+        return 0
     if args.cmd == "kinds":
         return cmd_kinds(args)
     if args.cmd == "cancel":
