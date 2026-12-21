@@ -42,17 +42,22 @@ def parse_pmset(text: str) -> bool:
     return "Battery Power" not in first
 
 
+def _read(path: str) -> str:
+    with open(path) as f:
+        return f.read().strip()
+
+
 def linux_on_ac(root: str = "/sys/class/power_supply") -> bool:
     """On AC if any mains or USB-C supply is online, or there is no battery."""
     supplies = []
     for d in glob.glob(f"{root}/*"):
         try:
-            kind = open(f"{d}/type").read().strip()
+            kind = _read(f"{d}/type")
         except OSError:
             continue
         online = None
         try:
-            online = open(f"{d}/online").read().strip() == "1"
+            online = _read(f"{d}/online") == "1"
         except OSError:
             pass
         supplies.append((kind, online))
