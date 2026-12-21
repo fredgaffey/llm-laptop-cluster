@@ -1,0 +1,104 @@
+# SSH between the machines, with short names.
+#   ansible-playbook ssh-mesh.yml
+# - every compute laptop gets its own key and trusts every other compute laptop
+#   (wombat <-> possum <-> ...), plus the Mac's and deb's keys;
+# - compute laptops do NOT get keys into deb or the Mac (shared machines any
+#   agent uses should hold nothing that opens Fred's own computers);
+# - mDNS (avahi) so each compute laptop answers as <name>.local on the LAN;
+# - ~/.ssh/config short names (ssh wombat) on every machine, via Tailscale IPs,
+#   which use the direct LAN path when on the same network and work away from
+#   home too; known_hosts pre-filled so nothing stops to ask.
+# Safe to re-run; picks up new compute laptops from inventory.ini.
+
+- name: Work out the compute laptops
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Compute host list
+      ansible.builtin.set_fact:
+        compute_hosts: "{{ groups['all'] | map('extract', hostvars) | selectattr('role', 'defined')
+                           | selectattr('role', 'equalto', 'compute') | map(attribute='inventory_hostname') | list }}"
+      run_once: true
+
+- name: Compute laptops - keys, mDNS
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Key for fred (one per laptop)
+      when: hostvars[inventory_hostname].role | default('') == 'compute'
+      ansible.builtin.user:
+        name: fred
+        generate_ssh_key: true
+        ssh_key_type: ed25519
+        ssh_key_file: .ssh/id_ed25519
+        ssh_key_comment: "fred@{{ inventory_hostname }}"
+
+    - name: Read each laptop's public key
+      when: hostvars[inventory_hostname].role | default('') == 'compute'
+      ansible.builtin.slurp:
+        src: /home/fred/.ssh/id_ed25519.pub
+      register: own_pub
+
+    - name: mDNS so <name>.local works on the LAN
+      when: hostvars[inventory_hostname].role | default('') == 'compute'
+      become: true
+      ansible.builtin.apt:
+        name: [avahi-daemon, libnss-mdns]
+        state: present
+
+    - name: avahi running
+      when: hostvars[inventory_hostname].role | default('') == 'compute'
+      become: true
+      ansible.builtin.systemd:
+        name: avahi-daemon
+        state: started
+        enabled: true
+
+- name: Who may log in where
+  hosts: all
+  gather_facts: false
+  vars:
+    mac_pub: "{{ lookup('file', '~/.ssh/id_ed25519.pub') }}"
+  tasks:
+    - name: deb's public key
+      ansible.builtin.slurp:
+        src: /home/fred/.ssh/id_ed25519.pub
+      delegate_to: deb
+      run_once: true
+      register: deb_pub
+
+    - name: Trusted keys on compute laptops (Mac, deb, every compute laptop)
+      when: hostvars[inventory_hostname].role | default('') == 'compute'
+      ansible.posix.authorized_key:
+        user: fred
+        key: "{{ item }}"
+      loop: "{{ [mac_pub, deb_pub.content | b64decode | trim]
+                + (compute_hosts | map('extract', hostvars, ['own_pub', 'content']) | map('b64decode') | map('trim') | list) }}"
+      loop_control:
+        label: "{{ item.split()[-1] }}"
+
+    - name: Short names in ~/.ssh/config (every machine)
+      ansible.builtin.blockinfile:
+        path: "{{ '/Users/fred' if inventory_hostname == 'freds-macbook-pro' else '/home/fred' }}/.ssh/config"
+        create: true
+        mode: "0600"
+        marker: "# {mark} load_balancer compute laptops (managed by setup/ssh-mesh.yml)"
+        block: |
+          {% for h in compute_hosts if h != inventory_hostname %}
+          Host {{ h }}
+            HostName {{ hostvars[h].ansible_host }}
+            User fred
+          Host {{ h }}.local
+            User fred
+          {% endfor %}
+
+    - name: Pre-accept the compute laptops' host keys (Tailscale IP and .local)
+      ansible.builtin.shell: |
+        f=~/.ssh/known_hosts; touch "$f"
+        for n in {% for h in compute_hosts if h != inventory_hostname %}{{ hostvars[h].ansible_host }} {% endfor %}; do
+          ssh-keygen -F "$n" -f "$f" >/dev/null || ssh-keyscan -T 5 -t ed25519 "$n" 2>/dev/null >> "$f"
+        done
+        {% for h in compute_hosts if h != inventory_hostname %}
+        ssh-keygen -F {{ h }}.local -f "$f" >/dev/null || ssh-keyscan -T 5 -t ed25519 {{ hostvars[h].ansible_host }} 2>/dev/null | sed "s/^[^ ]*/{{ h }}.local,{{ h }}/" >> "$f"
+        {% endfor %}
+      changed_when: false
