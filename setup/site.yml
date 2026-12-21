@@ -154,7 +154,8 @@
       when: role == 'compute'
       ansible.builtin.copy:
         dest: /etc/default/grub.d/90-lb-consoleblank.cfg
-        content: 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT consoleblank=60"\n'
+        content: |
+          GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT consoleblank=60"
         mode: "0644"
       notify: update grub
 
@@ -162,6 +163,36 @@
       when: role == 'compute'
       ansible.builtin.shell: setterm --blank 1 --term linux </dev/tty1 >/dev/tty1
       changed_when: false
+
+    # The lid drives the screen: shut = screen off now, open = screen on now.
+    - name: acpid (reacts to the lid switch)
+      when: role == 'compute'
+      ansible.builtin.apt:
+        name: acpid
+        state: present
+
+    - name: Lid handler script
+      when: role == 'compute'
+      ansible.builtin.copy:
+        dest: /etc/acpi/lb-lid.sh
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # $3 is "open" or "close" (acpid passes the event's words as arguments).
+          case "$3" in
+            close) setterm --blank force --term linux </dev/tty1 >/dev/tty1 ;;
+            open)  setterm --blank poke  --term linux </dev/tty1 >/dev/tty1 ;;
+          esac
+
+    - name: Run the handler on lid events
+      when: role == 'compute'
+      ansible.builtin.copy:
+        dest: /etc/acpi/events/lb-lid
+        mode: "0644"
+        content: |
+          event=button/lid.*
+          action=/etc/acpi/lb-lid.sh %e
+      notify: restart acpid
 
     - name: Dedicated compute laptops ignore the lid switch
       when: role == 'compute'
@@ -182,6 +213,11 @@
 
     - name: update grub
       ansible.builtin.command: update-grub
+
+    - name: restart acpid
+      ansible.builtin.systemd:
+        name: acpid
+        state: restarted
 
 # ---------------------------------------------------------------- macOS
 - name: macOS nodes

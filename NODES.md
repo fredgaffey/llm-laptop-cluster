@@ -41,3 +41,19 @@ bilby, platypus, kangaroo, galah. Skip hard spellings (quokka, echidna).
 4. Copy `setup/secrets/passwords/wombat` into your password manager, then
    delete the file. Change `ansible_host` to `wombat` and move the name
    from Reserved to In use above.
+
+## Install gotchas (learned on wombat, 2026-12-21)
+
+- **Intel Optane / RST laptops (HP, Dell):** set BIOS storage mode to **AHCI**, not
+  RAID/RST, before installing. Otherwise Linux's mdadm claims the disk (isw_raid_member)
+  and the installer fails with "Device or resource busy" wiping it. Remote fix from the
+  installer shell: `mdadm --stop /dev/md12X; mdadm --zero-superblock /dev/nvmeXn1;
+  wipefs -a /dev/nvmeXn1`, then `snap restart subiquity` and type yes again.
+- Check RAM slots (`sudo dmidecode -t 17`): a free SODIMM slot is the cheapest upgrade;
+  agents are RAM-bound (~300-500 MB each), and two sticks also give dual-channel.
+- HP consumer laptops: no battery charge limit from Linux; enable "Adaptive Battery
+  Optimizer" in BIOS (Esc, F10, Configuration).
+
+| Name | Model | CPU | RAM | Disk | Notes |
+|---|---|---|---|---|---|
+| wombat | HP Pavilion x360 14-dw0xxx | i5-1035G1 4c/8t, 15 W (PL1 17 W, PL2 40 W) | 8 GB DDR4-3200, 1 slot free (max 32) | 512 GB SSD + 27 GB Optane (free) | Tailscale 100.79.119.47; 98 °C at full load |
