@@ -22,6 +22,7 @@ unit-tested) and the service (SQLite queue, Nomad polling, HTTP API).
 """
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import glob
 import json
@@ -388,7 +389,22 @@ PENDING_TIMEOUT_S = 180.0      # sent to Nomad but not placed by then: take it b
 MAX_ATTEMPTS = 2               # infra failures: first try + one retry on a different laptop
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
 MAX_CANT_RUN = 4               # ... on at most this many laptops before giving up
+MIN_STEP_GAP_S = 1.0           # a POST /jobs wakes the loop early, but never more often than this
+COALESCE_S = 0.25              # ... after waiting this long for the rest of a burst of submissions
+DISPATCH_THREADS = 8           # Nomad POSTs of one step go out in parallel
+TIMEOUT_MIN_S = 2 * 3600       # default limit with --est: max(4 x est, this)
+TIMEOUT_NO_EST_S = 12 * 3600   # default limit with no --est
+TIMEOUT_GPU_MIN_S = 24 * 3600  # default limit floor for --gpu jobs
+TIMEOUT_MAX_S = 7 * 86400      # hard cap, also for explicit --timeout
 MAX_RETRIES = 5                # --retries cap (retries of the job's own non-zero exits)
+
+
+def default_timeout(est_s: float | None, gpu: bool) -> float:
+    """Run-time limit (per attempt) when --timeout isn't given."""
+    t = max(4 * est_s, TIMEOUT_MIN_S) if est_s else TIMEOUT_NO_EST_S
+    if gpu:
+        t = max(t, TIMEOUT_GPU_MIN_S)
+    return min(t, TIMEOUT_MAX_S)
 
 
 def is_infra_failure(code: int | None, client_status: str = "") -> bool:
@@ -608,6 +624,7 @@ class Scheduler:
         self.raw_nodes: list[dict] = []
         self.starved: list[str] = []
         self.state_dir = os.path.dirname(os.path.abspath(db_path))
+        self.wake = threading.Event()        # set by enqueue: run a step soon
         with self.db() as c:
             c.executescript(SCHEMA)
             # Columns added after the first deploy (CREATE TABLE IF NOT EXISTS
@@ -623,7 +640,7 @@ class Scheduler:
                               ("preempted", "INT DEFAULT 0"), ("retries", "INT DEFAULT 0"),
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"),
-                              ("only", "TEXT")):
+                              ("only", "TEXT"), ("timeout_s", "REAL")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -717,10 +734,14 @@ class Scheduler:
         if arch not in ARCHES:
             raise ValueError(f"arch: one of {ARCHES}")
         job_id = f"{name[:24].strip('-') or 'job'}-{secrets.token_hex(3)}"
+        est_s = num("est_s", None, 0.1, 30 * 86400, float)
+        timeout_s = num("timeout_s", None, 1, 10 * 365 * 86400, float)
+        timeout_s = (min(timeout_s, TIMEOUT_MAX_S) if timeout_s
+                     else default_timeout(est_s, bool(spec.get("gpu"))))
         row = dict(id=job_id, name=name, kind=kind, state="queued",
                    priority=num("priority", 0, -100, 100), submitted=time.time(),
                    cpu=num("cpu", 1000, 100, 200000), mem=num("mem", 1024, 32, 1000000),
-                   gpu=int(bool(spec.get("gpu"))), est_s=num("est_s", None, 0.1, 30 * 86400, float),
+                   gpu=int(bool(spec.get("gpu"))), est_s=est_s, timeout_s=timeout_s,
                    origin=str(spec.get("origin") or "")[:64], battery_ok=int(bool(spec.get("battery_ok"))),
                    submitter=submitter, command=json.dumps(cmd), inputs=json.dumps(sizes("inputs")),
                    input_nodes=json.dumps({str(k): sorted(map(str, v)) for k, v in (spec.get("input_nodes") or {}).items()}),
@@ -733,6 +754,7 @@ class Scheduler:
         self.db().execute(f"INSERT INTO jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                           list(row.values()))
         log("queued", job_id, "kind", kind, "prio", row["priority"], "by", submitter)
+        self.wake.set()
         with self.lock:
             nodes = list(self.nodes)
         ests = estimates(job_from_row(row), nodes, self.history(), time.time(), self.speeds) if nodes else []
@@ -745,6 +767,8 @@ class Scheduler:
         if r["state"] in FINAL:
             return {"id": job_id, "state": r["state"]}
         if self.update(job_id, ACTIVE, state="cancelled", finished=time.time()) and r["nomad_id"]:
+            # Keep what it printed so far (the purge takes the Nomad alloc and its logs).
+            self.keep_logs(r)
             self.purge(r["nomad_id"])
         log("cancelled", job_id)
         return {"id": job_id, "state": "cancelled"}
@@ -753,6 +777,49 @@ class Scheduler:
         ids = [r["id"] for r in self.db().execute(
             f"SELECT id FROM jobs WHERE grp=? AND state IN ({','.join('?' * len(ACTIVE))})", (group, *ACTIVE))]
         return [self.cancel(i) for i in ids]
+
+    def keep_logs(self, r) -> tuple[str | None, str | None]:
+        """Save a still-live allocation's output (before its Nomad job is
+        purged) and return the (stdout, stderr) tails. Never raises."""
+        try:
+            alloc_id = r["alloc_id"]
+            if not alloc_id and r["nomad_id"]:
+                allocs = self.nomad._req(
+                    "GET", f"/v1/job/{urllib.parse.quote(r['nomad_id'], safe='')}/allocations") or []
+                if allocs:
+                    alloc_id = max(allocs, key=lambda x: x.get("CreateIndex", 0))["ID"]
+            if not alloc_id:
+                return None, None
+            saved = self.save_logs(r["id"], alloc_id, r["attempts"] or 1)
+            out = saved["stdout"] if "stdout" in saved else self.logs(alloc_id, "stdout")
+            err = saved["stderr"] if "stderr" in saved else self.logs(alloc_id, "stderr")
+            self.db().execute("UPDATE jobs SET stdout_tail=?, stderr_tail=?, alloc_id=? WHERE id=?",
+                              (out, err, alloc_id, r["id"]))
+            return out, err
+        except Exception as e:
+            log("keep logs", r["id"], "failed:", repr(e))
+            return None, None
+
+    def time_out(self, r, alloc: dict, started: float, now: float) -> None:
+        """Running longer than its limit: stop it, keep its logs, fail it (no retry)."""
+        limit = float(r["timeout_s"])
+        ran = now - started
+        msg = f"timed out after {fmt_s(ran)} (limit {fmt_s(limit)}); resubmit with a bigger --timeout"
+        if not self.update(r["id"], ("dispatched", "running"), state="failed", finished=now,
+                           started=started, run_s=ran, error=msg, alloc_id=alloc["ID"]):
+            return
+        out, err = self.keep_logs({**dict(r), "alloc_id": alloc["ID"]})
+        self.purge(r["nomad_id"])
+        hist = json.loads((r["attempt_log"] if "attempt_log" in r.keys() else None) or "[]")
+        hist.append({"attempt": r["attempts"], "node": r["node"], "exit": None, "started": started,
+                     "finished": now, "retried": False, "timed_out": True, "why": msg,
+                     "stderr_tail": (err or "")[-500:]})
+        self.update(r["id"], ("failed",), attempt_log=json.dumps(hist), tried=json.dumps(
+            sorted(set(json.loads(r["tried"] or "[]")) | {r["node"]})))
+        self.db().execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                          (r["id"], r["attempts"], r["kind"], r["node"], started, now, ran,
+                           None, None, None, None))
+        log("timed out", r["id"], "on", r["node"], msg)
 
     def live_logs(self, alloc_id: str, kind: str, offset: int):
         """Nomad's log for a still-running allocation, from byte `offset`."""
@@ -814,6 +881,7 @@ class Scheduler:
         decisions = plan(queue, nodes, self.history(), now, self.speeds, self.usage(now))
         self.note_starved(decisions, rows, now)
         gpu_placed: set[str] = set()
+        todo: list[tuple] = []
         for d in decisions:
             r = rows[d.job]
             opts = json.dumps([est_dict(e) for e in d.options])
@@ -823,11 +891,17 @@ class Scheduler:
                 else:
                     gpu_placed.add(d.node)
             if d.node:
-                self.dispatch(r, d, opts)
+                todo.append((r, d, opts))
             else:
                 self.update(d.job, ("queued",), estimate=json.dumps(est_dict(d.est)),
                             estimates=opts, held_for=d.held_for,
                             why=self.why_waiting(r, d, all_nodes, nodes))
+        if len(todo) > 1:      # each is a Nomad POST: send a burst in parallel, not one by one
+            with concurrent.futures.ThreadPoolExecutor(min(DISPATCH_THREADS, len(todo))) as ex:
+                list(ex.map(lambda t: self.dispatch(*t), todo))
+        else:
+            for t in todo:
+                self.dispatch(*t)
 
     def dispatch(self, r, d: Decision, opts: str) -> None:
         attempt = (r["attempts"] or 0) + 1
@@ -1003,6 +1077,11 @@ class Scheduler:
             started = nomad_time(task.get("StartedAt"))
             cs = a.get("ClientStatus")
             if cs in ("pending", "running"):
+                lim = r["timeout_s"] if "timeout_s" in r.keys() else None
+                t0 = r["started"] or started
+                if lim and t0 and cs == "running" and now - t0 > lim:
+                    self.time_out(r, a, t0, now)
+                    continue
                 if r["state"] == "dispatched" and (started or cs == "running"):
                     self.update(r["id"], ("dispatched",), state="running", alloc_id=a["ID"],
                                 started=started or now)
@@ -1125,7 +1204,21 @@ class Scheduler:
                     self.alert_tick(t)
                 except Exception as e:
                     log("alert tick failed:", repr(e))
-            time.sleep(max(0.5, LOOP_S - (time.time() - t)))
+            self.wait_for_next(t)
+
+    def wait_for_next(self, t: float) -> None:
+        """Sleep until the next step: LOOP_S after the last, or earlier when a job
+        was submitted (woken by enqueue) - after a short wait for the rest of a
+        burst, and never closer than MIN_STEP_GAP_S to the last step."""
+        deadline = t + LOOP_S
+        if self.wake.wait(max(0.0, deadline - time.time())):
+            time.sleep(COALESCE_S)
+            self.wake.clear()
+            gap = t + MIN_STEP_GAP_S - time.time()
+            if gap > 0:
+                time.sleep(gap)
+        elif time.time() - t > LOOP_S:       # the step itself was slow: still breathe
+            time.sleep(0.5)
 
 
     # ---------------------------------------------------------------- daily laptops
@@ -1615,6 +1708,8 @@ class Scheduler:
         for k in ("command", "inputs", "input_nodes", "needs", "tried", "estimate", "estimates", "attempt_log"):
             d[k] = json.loads(d[k]) if d.get(k) else None
         d["gpu"], d["battery_ok"] = bool(d["gpu"]), bool(d["battery_ok"])
+        if d.get("timeout_s"):
+            d["time_limit"] = fmt_s(d["timeout_s"])
         if not full:
             for k in ("stdout_tail", "stderr_tail", "estimates", "input_nodes", "inputs"):
                 d.pop(k, None)
