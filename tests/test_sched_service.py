@@ -83,6 +83,11 @@ class FakeNomad:
 
 
 class HelpersTest(unittest.TestCase):
+    def test_learned_run(self):
+        self.assertEqual(sched.learned_run(100, 20), 80)      # plausible transfer: subtract
+        self.assertEqual(sched.learned_run(4, 100), 4)        # transfer can't have happened: all of it
+        self.assertEqual(sched.learned_run(100, 0), 100)
+
     def test_nomad_time(self):
         self.assertAlmostEqual(nomad_time(T1) - nomad_time(T0), 10.0)
         self.assertIsNone(nomad_time("0001-01-01T00:00:00Z"))
@@ -100,6 +105,20 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(node.running, [(sched.FOREIGN_END_S, 2000, 1000)])
         self.assertAlmostEqual(node.idle_frac, 0.75)
         self.assertEqual(node.cores, 8)
+
+    def test_cpu_in_core_units(self):
+        # emu: 6 cores = 14250 MHz. A foreign 2375 MHz alloc is one core; a
+        # 1-core job is sent to Nomad as 2375 MHz.
+        n = nomad_node("emu", 6, 14250, 7321)
+        alloc = {"JobID": "x", "AllocatedResources": {"Tasks": {"main": {
+            "Cpu": {"CpuShares": 2375}, "Memory": {"MemoryMB": 100}}}}}
+        node = node_from_nomad(n, {}, [alloc], {"CPU": [{"Idle": 100 - 100 / 6}] * 6}, 0, {}, 1.0, set())
+        self.assertEqual((node.cpu_total, node.cpu_free), (6000, 5000))
+        self.assertAlmostEqual(node.idle_frac, 1.0)       # the busy core is Nomad's own
+        row = {"id": "x-1", "name": "x", "kind": "k", "command": json.dumps(["true"]), "origin": "mac",
+               "cpu": 1000, "mem": 256, "gpu": 0, "inputs": "{}", "battery_ok": 0}
+        res = nomad_job(row, "emu", "lbs-x-1-1", node.mhz_per_core)["Job"]["TaskGroups"][0]["Tasks"][0]["Resources"]
+        self.assertEqual(res["CPU"], 2375)
 
     def test_nomad_job_pinned_no_restarts(self):
         row = {"id": "x-1", "name": "x", "kind": "k", "command": json.dumps(["echo", "hi"]), "origin": "mac",

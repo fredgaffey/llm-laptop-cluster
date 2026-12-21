@@ -252,8 +252,11 @@ isolates and enforces the battery rule. Classic HEFT-style list scheduling. Exam
 - **Run-time estimate.** Own history for (kind, laptop) > other laptops' history for the
   kind, scaled by speed > the job's `--est` hint scaled by speed > 10 min default. Then
   slowed down if the laptop's free cores (after outside load) are fewer than the job's
-  (at most 4x). History learns wall time minus the estimated transfer (never less than
-  half the wall time), EWMA weight 0.3.
+  (at most 4x). History learns wall time, minus the estimated transfer when that is
+  plausible (under half the wall time), EWMA weight 0.3.
+- **CPU in cores.** Nomad's MHz per core differ a lot (emu 2375, possum 1271, wombat
+  1000), so the hub counts CPU in core units (`--cpu 1000` = one real core anywhere) and
+  converts to the chosen laptop's MHz when it sends the job to Nomad.
 - **Speeds.** `bench/bench.sh` on each laptop writes `bench/results-<date>/<host>.txt`;
   `load_speeds` takes each laptop's newest finished run (sustained all-core per core
   blended with single-core), fleet median = 1.0. Copied to the hub on deploy.

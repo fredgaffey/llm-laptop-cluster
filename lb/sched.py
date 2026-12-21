@@ -47,6 +47,7 @@ class Node:
     cpu_total: int
     mem_total: int
     cores: int = 0             # real cores (Nomad TotalCpuCores); 0 = cpu_total / CPU_PER_CORE
+    mhz_per_core: float = CPU_PER_CORE   # Nomad MHz of one core here (dispatch converts to it)
     speed: float = 1.0         # benchmark speed, fleet median = 1.0
     bw: float = DEFAULT_BW     # bytes/s into this laptop
     accepts: str = "any"       # battery rule (Nomad meta.accepts)
@@ -371,16 +372,22 @@ def nomad_time(s: str | None) -> float | None:
 
 
 def learned_run(wall: float, est_transfer: float) -> float:
-    """Compute time to learn from a finished run: wall time minus the estimated
-    transfer (the job fetched its own missing data), never under half the wall
-    time, so a wrong transfer guess can't teach a near-zero run time."""
-    return max(wall - est_transfer, wall / 2)
+    """Compute time to learn from a finished run. The job fetched its own
+    missing data, so wall time includes the transfer: subtract the estimate
+    only when it is plausible (under half the wall time). A bigger estimate
+    than that means the data wasn't really moved (or moved much faster), so
+    learn the whole wall time rather than a near-zero run."""
+    return wall - est_transfer if est_transfer < wall / 2 else wall
 
 
 def node_from_nomad(n: dict, detail: dict, allocs: list[dict], stats: dict | None,
                     now: float, ours: dict[str, float], speed: float,
                     cached: set[str]) -> Node:
     """Build a model Node from Nomad's view of one client.
+
+    CPU is converted to core units (CPU_PER_CORE = one real core) because
+    Nomad's MHz per core differ a lot between laptops (emu 2375, wombat 1000):
+    a job asking for 1000 gets one core wherever it lands.
 
     allocs: this node's allocations that hold resources (pending/running).
     ours: Nomad job id -> estimated end time, for jobs this service placed.
@@ -389,14 +396,16 @@ def node_from_nomad(n: dict, detail: dict, allocs: list[dict], stats: dict | Non
     res, rsv = n.get("NodeResources") or {}, n.get("ReservedResources") or {}
     cores = int((res.get("Cpu") or {}).get("TotalCpuCores") or 0)
     cpu_raw = int((res.get("Cpu") or {}).get("CpuShares") or 0)
-    cpu_total = cpu_raw - int((rsv.get("Cpu") or {}).get("CpuShares") or 0)
+    mhz = cpu_raw / cores if (cpu_raw and cores) else float(CPU_PER_CORE)
+    scale = CPU_PER_CORE / mhz
+    cpu_total = int((cpu_raw - int((rsv.get("Cpu") or {}).get("CpuShares") or 0)) * scale)
     mem_total = int((res.get("Memory") or {}).get("MemoryMB") or 0) - int((rsv.get("Memory") or {}).get("MemoryMB") or 0)
     gpu = any((d.get("Type") == "gpu") for d in (res.get("Devices") or []))
     running, cpu_used, mem_used = [], 0, 0
     for a in allocs:
         c = m = 0
         for t in ((a.get("AllocatedResources") or {}).get("Tasks") or {}).values():
-            c += int((t.get("Cpu") or {}).get("CpuShares") or 0)
+            c += int(int((t.get("Cpu") or {}).get("CpuShares") or 0) * scale)
             m += int((t.get("Memory") or {}).get("MemoryMB") or 0)
         cpu_used += c
         mem_used += m
@@ -405,11 +414,11 @@ def node_from_nomad(n: dict, detail: dict, allocs: list[dict], stats: dict | Non
     if stats and stats.get("CPU") and cores:
         idle_pct = sum(c.get("Idle", 100) for c in stats["CPU"]) / len(stats["CPU"])
         busy_cores = cores * (1 - idle_pct / 100)
-        nomad_cores = cpu_used / (cpu_raw / cores) if cpu_raw else 0
+        nomad_cores = cpu_used / CPU_PER_CORE
         outside = max(0.0, busy_cores - nomad_cores)
         idle = max(0.0, min(1.0, 1 - outside / cores))
     return Node(name=n["Name"], cpu_free=cpu_total - cpu_used, mem_free=mem_total - mem_used,
-                cpu_total=cpu_total, mem_total=mem_total, cores=cores, speed=speed,
+                cpu_total=cpu_total, mem_total=mem_total, cores=cores, mhz_per_core=mhz, speed=speed,
                 accepts=((detail or {}).get("Meta") or {}).get("accepts", "any"), gpu=gpu,
                 idle_frac=round(idle, 3), running=running, cached=set(cached))
 
@@ -430,14 +439,15 @@ def est_dict(e: Estimate | None) -> dict | None:
             "run": round(e.run, 1), "finish": round(e.finish, 1)}
 
 
-def nomad_job(row, node: str, nomad_id: str) -> dict:
-    """The Nomad batch job for one attempt: lb.submit's job, pinned to `node`.
+def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE) -> dict:
+    """The Nomad batch job for one attempt: lb.submit's job, pinned to `node`,
+    its CPU converted from core units to that laptop's Nomad MHz.
     Nomad doesn't restart or reschedule it: a failure comes back here, and the
     retry goes to a different laptop."""
     from lb.submit import build_job
     inputs = list(json.loads(row["inputs"] or "{}"))
     job = build_job(name=row["name"], command=json.loads(row["command"]), origin=row["origin"] or "",
-                    cpu=row["cpu"], mem=row["mem"], gpu=bool(row["gpu"]), inputs=inputs,
+                    cpu=max(int(row["cpu"] * mhz_per_core / CPU_PER_CORE), 1), mem=row["mem"], gpu=bool(row["gpu"]), inputs=inputs,
                     battery_ok=bool(row["battery_ok"]), job_id=nomad_id)
     j = job["Job"]
     j["Constraints"].append({"LTarget": "${node.unique.name}", "Operand": "=", "RTarget": node})
@@ -603,7 +613,8 @@ class Scheduler:
         attempt = (r["attempts"] or 0) + 1
         nomad_id = f"{NOMAD_PREFIX}{r['id']}-{attempt}"
         try:
-            res = self.nomad.submit(nomad_job(r, d.node, nomad_id))
+            mhz = next((n.mhz_per_core for n in self.nodes if n.name == d.node), CPU_PER_CORE)
+            res = self.nomad.submit(nomad_job(r, d.node, nomad_id, mhz))
         except Exception as e:
             log("dispatch", r["id"], "to", d.node, "failed:", e)
             return
