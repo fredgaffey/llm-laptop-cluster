@@ -5,7 +5,8 @@
 #                  of /var/lib/lb-sched/sched.db and ~fred/.local/share/lb/ledger.sqlite
 #                  (plus lb-sched's vapid.pem push key) into /var/backups/lb/,
 #                  14 days of dated copies. Each copy is integrity-checked.
-#   deb     03:45  lb-backup-pull.timer (systemd --user): rsync over ssh from wombat to
+#   deb and every compute laptop (a full copy each; ~170 MB, capped at 10 GB)
+#           03:45  lb-backup-pull.timer (systemd --user): rsync over ssh from wombat to
 #                  ~/backups/lb/, 30 days kept. Nice 19 / idle IO class / bandwidth
 #                  cap, so it never competes with Fred's training. deb already has
 #                  key access to wombat (ssh-mesh.yml), so no new key is made.
@@ -115,8 +116,10 @@
         daemon_reload: true
       ignore_errors: "{{ ansible_check_mode }}"   # the unit does not exist yet in a dry run
 
-- name: Off-machine copy (deb pulls from wombat)
-  hosts: deb
+- name: Off-machine copies (deb and every compute laptop pull from wombat)
+  # A full copy on each: a 7-way mirror. The whole set is ~170 MB, so splitting it
+  # RAID-style would save nothing and need several laptops alive to restore.
+  hosts: "linux:!wombat"
   become: false
   vars:
     keep_days_deb: 30
@@ -149,6 +152,10 @@
             -e 'ssh -o BatchMode=yes -o ConnectTimeout=20' \
             wombat:{{ '/var/backups/lb/' }} "$dest/"
           find "$dest" -maxdepth 1 -type f -mtime +{{ keep_days_deb }} -delete
+          # never more than 10 GB here: drop the oldest copies first
+          while [ "$(du -sm "$dest" | cut -f1)" -gt 10240 ]; do
+            old=$(ls -1tr "$dest" | head -1); [ -n "$old" ] || break; rm -f "$dest/$old"
+          done
           echo "pulled; newest: $(ls -1t "$dest" | head -1)"
 
     - name: Pull service
@@ -176,7 +183,7 @@
 
           [Timer]
           OnCalendar=*-*-* 03:45:00
-          RandomizedDelaySec=120
+          RandomizedDelaySec={{ 120 if inventory_hostname == 'deb' else 3600 }}
           Persistent=true
 
           [Install]

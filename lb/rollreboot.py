@@ -42,11 +42,19 @@ def say(*a) -> None:
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-def one(host: str, become: str | None, drain_s: float) -> bool:
+def open_maint(host: str) -> int:
+    """This laptop's open maintenance (draining or ready), or a new one due now."""
+    for x in sched.api("GET", "/maint"):
+        if x.get("node") == host and x.get("state") in ("draining", "ready", "due", "planned"):
+            return x["id"]
     m = sched.api("POST", "/maint", {"node": host, "task": "rolling reboot (kernel/security updates)",
                                      "due": time.time() - 60, "lead_s": 0, "every_s": None})[0]
-    mid = m["id"]
-    say(host, f"draining (maintenance #{mid}, {m['running_jobs']} job(s) to finish)")
+    return m["id"]
+
+
+def one(host: str, become: str | None, drain_s: float, mid: int | None = None) -> bool:
+    mid = mid or open_maint(host)
+    say(host, f"draining (maintenance #{mid})")
     t0 = time.time()
     try:
         while True:
@@ -86,11 +94,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("hosts", nargs="*")
     ap.add_argument("--become", default=os.environ.get("LB_BECOME"))
     ap.add_argument("--drain", default="4h", help="give up on a laptop whose jobs run longer than this")
+    ap.add_argument("--together", action="store_true",
+                    help="stop new jobs on all of them now; reboot each as soon as it is empty")
     args = ap.parse_args(argv)
     hosts = args.hosts or [h for h in doctor.LAPTOPS if needs_reboot(h)]
     if not hosts:
         say("no laptop needs a reboot")
         return 0
+    if args.together:
+        import concurrent.futures as cf
+        mids = {h: open_maint(h) for h in hosts}          # all stop taking jobs now
+        say("no new jobs on", ", ".join(hosts), "- each reboots as soon as it is empty")
+        with cf.ThreadPoolExecutor(len(hosts)) as ex:
+            res = dict(zip(hosts, ex.map(lambda h: one(h, args.become, sched.parse_duration(args.drain), mids[h]), hosts)))
+        ok = [h for h in hosts if res[h]]
+        say("done:", f"{len(ok)}/{len(hosts)} rebooted")
+        return 0 if len(ok) == len(hosts) else 1
     say("will reboot, one at a time:", ", ".join(hosts))
     # Each round, the laptop that empties soonest: draining one with a long job
     # would leave its free cores idle for hours (dingo, Dec 2026).
