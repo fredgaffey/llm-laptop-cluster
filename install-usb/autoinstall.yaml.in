@@ -7,6 +7,10 @@ autoinstall:
   keyboard:
     layout: us
   timezone: Australia/Sydney
+  # Stop once on the network screen so Wi-Fi can be chosen and its password
+  # typed at the laptop. Everything else is automatic.
+  interactive-sections:
+    - network
 @@NETWORK@@
   identity:
     hostname: lb-node          # renamed below to lb-<serial>
@@ -31,6 +35,19 @@ autoinstall:
     - curtin in-target -- systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
     - mkdir -p /target/etc/systemd/logind.conf.d
     - printf '[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\nHandleLidSwitchDocked=ignore\n' > /target/etc/systemd/logind.conf.d/lb-lid.conf
+    # Any wired link added later (phone USB tethering, USB adapter) gets DHCP.
+    - |
+      cat > /target/etc/netplan/90-lb-any-wired.yaml <<'NETPLAN'
+      network:
+        version: 2
+        ethernets:
+          any-wired:
+            match:
+              name: "en*"
+            dhcp4: true
+            optional: true
+      NETPLAN
+      chmod 600 /target/etc/netplan/90-lb-any-wired.yaml
     # Tailscale joins on first boot (needs the network up, so not here).
     # The key is optional: without it, run `sudo tailscale up` at the laptop.
     - if [ -f /cdrom/lb/tailscale.key ]; then install -m 600 /cdrom/lb/tailscale.key /target/root/tailscale.key; fi
