@@ -32,6 +32,7 @@ Commands run as fred, in the annex folder (~/lb-data) on whichever machine.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import socket
@@ -140,7 +141,10 @@ def local_origin() -> str:
 # ---------------------------------------------------------------- job
 def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, mem: int = 1024,
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
-              held: dict[str, int] | None = None, job_id: str | None = None) -> dict:
+              held: dict[str, int] | None = None, job_id: str | None = None,
+              cpu_limit: float | None = 1.0) -> dict:
+    """cpu_limit: hard CPU cap in cores (systemd user scope CPUQuota); None = no cap.
+    Callers pass the requested cores; the default 1.0 matches cpu=1000."""
     inputs = inputs or []
     if inputs:
         # Inputs live in the annex; a machine without it cannot run this job.
@@ -149,13 +153,27 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     else:
         # No inputs: run in the annex if this machine has one, else in ~/work.
         script = "set -e\nif [ -d ~/lb-data ]; then cd ~/lb-data; else mkdir -p ~/work && cd ~/work; fi\n"
+    if cpu_limit:
+        # Cap the job at the cores it asked for, so `make -j$(nproc)` can't take the
+        # whole laptop. Needs fred's systemd user manager (lingering); without it,
+        # run uncapped rather than fail.
+        pct = max(int(round(cpu_limit * 100)), 10)
+        script += ("export XDG_RUNTIME_DIR=/run/user/$(id -u)\n"
+                   "if [ -S \"$XDG_RUNTIME_DIR/systemd/private\" ] && command -v systemd-run >/dev/null; then\n"
+                   f"  exec systemd-run --user --scope --quiet --collect -p CPUQuota={pct}% -- "
+                   + shlex.join(command) + "\nfi\n")
     script += "exec " + shlex.join(command) + "\n"
+    # Nomad expands ${...} anywhere in a job's config, which mangled scripts like
+    # `echo ${#HOME}`. Ship the script base64-encoded: base64 never contains "$".
+    b64 = base64.b64encode(script.encode()).decode()
+    launcher = f"eval \"$(printf %s {b64} | base64 -d)\""
 
     resources: dict = {"CPU": cpu, "MemoryMB": mem}
     if gpu:
         resources["Devices"] = [{"Name": "nvidia/gpu", "Count": 1}]
 
-    meta = {"lb_origin": origin, "lb_command": shlex.join(command)}
+    meta = {"lb_origin": origin,
+            "lb_command_b64": base64.b64encode(shlex.join(command).encode()).decode()}
     if battery_ok:
         meta["lb_battery_ok"] = "true"
 
@@ -175,7 +193,7 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
             "Tasks": [{
                 "Name": "main",
                 "Driver": "raw_exec",
-                "Config": {"command": "/bin/bash", "args": ["-lc", script]},
+                "Config": {"command": "/bin/bash", "args": ["-lc", launcher]},
                 "Resources": resources,
             }],
         }],
@@ -191,6 +209,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--needs", action="append", default=[], metavar="KEY:BYTES")
     ap.add_argument("--cpu", type=int, default=1000)
     ap.add_argument("--mem", type=int, default=1024)
+    ap.add_argument("--no-cpu-limit", action="store_true",
+                    help="don't cap the job at --cpu cores (default: capped)")
     ap.add_argument("--gpu", action="store_true")
     ap.add_argument("-i", "--input", action="append", default=[])
     ap.add_argument("--battery-ok", action="store_true")
@@ -215,7 +235,8 @@ def main(argv: list[str] | None = None) -> int:
         nomad = Nomad()
         job = build_job(name=name, command=command, origin=origin, cpu=args.cpu, mem=args.mem,
                         gpu=args.gpu, inputs=args.input, battery_ok=args.battery_ok,
-                        held=bytes_by_node(whereis(args.input)))
+                        held=bytes_by_node(whereis(args.input)),
+                        cpu_limit=None if args.no_cpu_limit else args.cpu / 1000)
         if args.dry_run:
             print(json.dumps(job, indent=2))
             return 0
@@ -228,7 +249,8 @@ def main(argv: list[str] | None = None) -> int:
     spec = {"name": name, "kind": args.kind or name, "command": command, "cpu": args.cpu,
             "mem": args.mem, "gpu": args.gpu, "priority": args.priority, "est_s": args.est,
             "origin": origin, "battery_ok": args.battery_ok, "inputs": sizes,
-            "input_nodes": holders, "needs": needs}
+            "input_nodes": holders, "needs": needs,
+            "cpu_limit": None if args.no_cpu_limit else "cores"}
     if args.dry_run:
         print(json.dumps(spec, indent=2))
         return 0

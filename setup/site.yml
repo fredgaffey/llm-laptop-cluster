@@ -196,6 +196,12 @@
 
     # Test suites crash programs on purpose (hbc2js's hermes segfaults); apport
     # then burns CPU on every crash for reports nobody reads. Off on compute.
+    - name: fred's systemd user manager always runs (jobs' CPU cap uses user scopes)
+      ansible.builtin.command: loginctl enable-linger {{ ansible_user }}
+      args:
+        creates: "/var/lib/systemd/linger/{{ ansible_user }}"
+      when: role == "compute"
+
     - name: No crash reporter on compute laptops
       when: role == 'compute'
       ansible.builtin.lineinfile:

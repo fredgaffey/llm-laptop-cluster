@@ -339,7 +339,7 @@ CREATE TABLE IF NOT EXISTS jobs(
   node TEXT, nomad_id TEXT, alloc_id TEXT, attempts INT DEFAULT 0, tried TEXT DEFAULT '[]',
   dispatched REAL, started REAL, finished REAL, run_s REAL, exit_code INT,
   estimate TEXT, estimates TEXT, held_for TEXT, error TEXT,
-  stdout_tail TEXT, stderr_tail TEXT, updated REAL);
+  stdout_tail TEXT, stderr_tail TEXT, updated REAL, cpu_limit TEXT DEFAULT 'cores');
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 CREATE TABLE IF NOT EXISTS history(
   kind TEXT, node TEXT, run_s REAL, n INT, updated REAL, PRIMARY KEY(kind, node));
@@ -448,7 +448,9 @@ def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE)
     inputs = list(json.loads(row["inputs"] or "{}"))
     job = build_job(name=row["name"], command=json.loads(row["command"]), origin=row["origin"] or "",
                     cpu=max(int(row["cpu"] * mhz_per_core / CPU_PER_CORE), 1), mem=row["mem"], gpu=bool(row["gpu"]), inputs=inputs,
-                    battery_ok=bool(row["battery_ok"]), job_id=nomad_id)
+                    battery_ok=bool(row["battery_ok"]), job_id=nomad_id,
+                    cpu_limit=None if (row["cpu_limit"] if "cpu_limit" in row.keys() else "cores") == "none"
+                    else row["cpu"] / CPU_PER_CORE)
     j = job["Job"]
     j["Constraints"].append({"LTarget": "${node.unique.name}", "Operand": "=", "RTarget": node})
     j["Affinities"] = []
@@ -474,6 +476,11 @@ class Scheduler:
         self.state_dir = os.path.dirname(os.path.abspath(db_path))
         with self.db() as c:
             c.executescript(SCHEMA)
+            # Columns added after the first deploy (CREATE TABLE IF NOT EXISTS
+            # won't add them to an existing database).
+            cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
+            if "cpu_limit" not in cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN cpu_limit TEXT DEFAULT 'cores'")
 
     # ---------------------------------------------------------------- db
     def db(self) -> sqlite3.Connection:
@@ -545,7 +552,8 @@ class Scheduler:
                    origin=str(spec.get("origin") or "")[:64], battery_ok=int(bool(spec.get("battery_ok"))),
                    submitter=submitter, command=json.dumps(cmd), inputs=json.dumps(sizes("inputs")),
                    input_nodes=json.dumps({str(k): sorted(map(str, v)) for k, v in (spec.get("input_nodes") or {}).items()}),
-                   needs=json.dumps(sizes("needs")), updated=time.time())
+                   needs=json.dumps(sizes("needs")), updated=time.time(),
+                   cpu_limit="cores" if spec.get("cpu_limit", "cores") == "cores" else "none")
         self.db().execute(f"INSERT INTO jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                           list(row.values()))
         log("queued", job_id, "kind", kind, "prio", row["priority"], "by", submitter)

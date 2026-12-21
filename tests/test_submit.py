@@ -1,3 +1,8 @@
+import json
+import tempfile
+import subprocess
+import os
+import base64
 import re
 import unittest
 
@@ -12,6 +17,12 @@ WHEREIS = [
      "whereis": [{"description": "deb", "here": False, "uuid": "u1"}]},
 ]
 
+
+
+def decoded(task: dict) -> str:
+    """The job script inside the base64 launcher."""
+    m = re.search(r"printf %s (\S+) \| base64 -d", task["Config"]["args"][1])
+    return base64.b64decode(m.group(1)).decode()
 
 class GravityTest(unittest.TestCase):
     def test_key_size(self):
@@ -53,10 +64,31 @@ class JobTest(unittest.TestCase):
 
     def test_script_fetches_inputs_then_runs_quoted_command(self):
         task = self.job(inputs=["audio/my file.wav"])["TaskGroups"][0]["Tasks"][0]
-        script = task["Config"]["args"][1]
+        script = decoded(task)
         self.assertIn("git annex get -- 'audio/my file.wav'\n", script)
         self.assertTrue(script.endswith("exec python3 train.py --lr 1e-3\n"))
         self.assertEqual(task["Driver"], "raw_exec")
+
+    def test_no_dollar_brace_reaches_nomad(self):
+        # Nomad expands ${...} in task config: the user's script must not contain it raw.
+        job = self.job(command=["bash", "-c", 'echo "${#HOME} ${NOPE:-x}"'])
+        task = job["TaskGroups"][0]["Tasks"][0]
+        self.assertNotIn("${", json.dumps(task["Config"]))
+        self.assertNotIn("${", json.dumps(job["Meta"]))
+        self.assertIn('${#HOME}', decoded(task))
+
+    def test_launcher_runs_dollar_brace_script_in_bash(self):
+        job = self.job(command=["bash", "-c", 'echo "len=${#X} def=${NOPE:-fb}"'], cpu_limit=None)
+        launcher = job["TaskGroups"][0]["Tasks"][0]["Config"]["args"][1]
+        with tempfile.TemporaryDirectory() as home:
+            out = subprocess.run(["bash", "-c", launcher], capture_output=True, text=True,
+                                 env={"PATH": os.environ["PATH"], "HOME": home, "X": "abcd"})
+        self.assertEqual(out.stdout.strip(), "len=4 def=fb", out.stderr)
+
+    def test_cpu_cap_default_and_off(self):
+        capped = decoded(self.job(cpu=4000, cpu_limit=4.0)["TaskGroups"][0]["Tasks"][0])
+        self.assertIn("CPUQuota=400%", capped)
+        self.assertNotIn("CPUQuota", decoded(self.job(cpu_limit=None)["TaskGroups"][0]["Tasks"][0]))
 
     def test_gpu_device(self):
         res = self.job(gpu=True)["TaskGroups"][0]["Tasks"][0]["Resources"]
