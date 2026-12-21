@@ -1784,6 +1784,7 @@ class Scheduler:
                 except ValueError:
                     rep = {}
                 hw = {"load1": rep.get("load1"), "on_ac": rep.get("on_ac"),
+                      "battery": rep.get("battery"), "temp_c": rep.get("temp_c"),
                       "mem_avail_gb": rep.get("mem_free_gb"), "disk_free_gb": rep.get("disk_free_gb"),
                       "gpu": rep.get("gpu_stats"), "at": daily[n["name"]]["at"]}
                 hw = {k: v for k, v in hw.items() if v is not None}

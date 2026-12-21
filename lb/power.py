@@ -42,6 +42,34 @@ def parse_pmset(text: str) -> bool:
     return "Battery Power" not in first
 
 
+def battery_pct() -> int | None:
+    """Battery charge in %, or None (no battery / unknown). macOS: pmset; Linux: sysfs."""
+    import re
+    try:
+        if platform.system() == "Darwin":
+            out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r"(\d+)%", out)
+            return int(m.group(1)) if m else None
+        for d in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+            return int(_read(f"{d}/capacity"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def temp_c() -> int | None:
+    """Hottest thermal zone (Linux); None elsewhere."""
+    best = None
+    for f in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+        try:
+            t = int(_read(f)) // 1000
+        except (OSError, ValueError):
+            continue
+        if 0 < t < 130:
+            best = t if best is None else max(best, t)
+    return best
+
+
 def _read(path: str) -> str:
     with open(path) as f:
         return f.read().strip()
