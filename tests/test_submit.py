@@ -66,7 +66,7 @@ class JobTest(unittest.TestCase):
         task = self.job(inputs=["audio/my file.wav"])["TaskGroups"][0]["Tasks"][0]
         script = decoded(task)
         self.assertIn("git annex get -- 'audio/my file.wav'\n", script)
-        self.assertTrue(script.endswith("exec python3 train.py --lr 1e-3\n"))
+        self.assertTrue(script.endswith('exec nice -n "$N" python3 train.py --lr 1e-3\n'))
         self.assertEqual(task["Driver"], "raw_exec")
 
     def test_no_dollar_brace_reaches_nomad(self):

@@ -36,6 +36,8 @@ DEFAULT_BW = 30e6              # bytes/s to a laptop on Wi-Fi (learned later)
 EWMA = 0.3                     # weight of the newest run in the history average
 CPU_PER_CORE = 1000            # a job's Nomad "cpu" MHz that counts as one core
 OVERRUN_S = 60.0               # a running job past its estimate: assume it ends this much later
+DAILY_BIAS_S = 60.0            # Fred's daily laptops (role=daily: the Mac, deb) rank this much
+                               # later, so on a near tie a compute laptop wins (daily ones preempt)
 
 
 # ------------------------------------------------------------------ model
@@ -52,6 +54,9 @@ class Node:
     bw: float = DEFAULT_BW     # bytes/s into this laptop
     accepts: str = "any"       # battery rule (Nomad meta.accepts)
     gpu: bool = False
+    os: str = "linux"          # Nomad attr kernel.name: linux | darwin
+    arch: str = "amd64"        # Nomad attr cpu.arch: amd64 | arm64
+    role: str = "compute"      # Nomad meta role: compute | daily (idle-only: the Mac, deb)
     idle_frac: float = 1.0     # share of the CPU not used by anything (incl. non-Nomad)
     # (end_time, cpu, mem) of what is running or pinned here, for the wait estimate
     running: list[tuple[float, int, int]] = dataclasses.field(default_factory=list)
@@ -77,6 +82,8 @@ class Job:
     needs: dict[str, int] = dataclasses.field(default_factory=dict)    # cache key -> bytes
     avoid: set[str] = dataclasses.field(default_factory=set)   # laptops it already failed on
     owner: str = ""                        # which agent/project: fair share between owners
+    os: str = "linux"                      # linux | darwin | any (the Mac only takes opted-in jobs)
+    arch: str = "any"                      # amd64 | arm64 | any
 
 
 def eligible(job: Job, node: Node) -> bool:
@@ -86,7 +93,13 @@ def eligible(job: Job, node: Node) -> bool:
         return False
     if node.name in job.avoid:
         return False
-    if node.accepts not in ("any", job.origin) and not job.battery_ok:
+    if job.os != "any" and job.os != node.os:
+        return False
+    if job.arch != "any" and job.arch != node.arch:
+        return False
+    # Daily laptops: their idle watcher gates them (AC power included), and the
+    # service drops them from the pool while their user is around.
+    if node.role != "daily" and node.accepts not in ("any", job.origin) and not job.battery_ok:
         return False
     return True
 
@@ -194,7 +207,8 @@ def estimates(job: Job, nodes: list[Node], hist: History, now: float,
         if eligible(job, n):
             tr, rn = transfer_s(job, n), run_s(job, n, hist, speeds)
             out.append(Estimate(n.name, wait_s(job, n, now, tr + rn), tr, rn))
-    out.sort(key=lambda e: (e.finish, e.node))
+    bias = {n.name: DAILY_BIAS_S for n in nodes if n.role == "daily"}
+    out.sort(key=lambda e: (e.finish + bias.get(e.node, 0.0), e.node))
     return out
 
 
@@ -256,8 +270,13 @@ def plan(queue: list[Job], nodes: list[Node], hist: History, now: float,
 
 
 # ------------------------------------------------------------- speed table
-def load_speeds(bench_dir: str | None = None) -> dict[str, float]:
+def load_speeds(bench_dir: str | None = None, extra_dirs: list[str] | tuple = ()) -> dict[str, float]:
     """Speed per laptop from bench/results-*/, fleet median = 1.0.
+
+    extra_dirs: more results-*/ parents, read after bench_dir (newer wins), e.g.
+    the hub's state folder where idle watchers upload their own short runs.
+    bench/estimated.txt ("name speed  # why") gives a guess for a laptop with no
+    run yet (the Mac and deb are benchmarked only while idle, by their watcher).
 
     Each laptop's newest finished run counts (a results folder may hold only
     the laptop just added); a run without "done 1" is used only if that laptop
@@ -268,7 +287,10 @@ def load_speeds(bench_dir: str | None = None) -> dict[str, float]:
     jobs use one to a few cores, so per-core speed is what decides how fast one
     runs.
     """
-    dirs = sorted(glob.glob(os.path.join(bench_dir or os.path.join(REPO, "bench"), "results-*")))
+    bench_dir = bench_dir or os.path.join(REPO, "bench")
+    dirs = sorted(glob.glob(os.path.join(bench_dir, "results-*")))
+    for extra in extra_dirs:
+        dirs += sorted(glob.glob(os.path.join(extra, "results-*")))
     raw: dict[str, tuple[bool, float]] = {}
     for d in dirs:                        # oldest first: newer runs override
         for f in sorted(glob.glob(os.path.join(d, "*.txt"))):
@@ -295,11 +317,19 @@ def load_speeds(bench_dir: str | None = None) -> dict[str, float]:
             host = kv.get("host", os.path.basename(f)[:-4])
             if done or not raw.get(host, (False, 0))[0]:
                 raw[host] = (done, (one * per_core) ** 0.5)
-    if not raw:
-        return {}
-    vals = sorted(v for _, v in raw.values())
-    median = vals[len(vals) // 2]
-    return {k: round(v / median, 3) for k, (_, v) in raw.items()}
+    out: dict[str, float] = {}
+    if raw:
+        vals = sorted(v for _, v in raw.values())
+        median = vals[len(vals) // 2]
+        out = {k: round(v / median, 3) for k, (_, v) in raw.items()}
+    try:
+        for line in open(os.path.join(bench_dir, "estimated.txt")):
+            parts = line.split("#", 1)[0].split()
+            if len(parts) >= 2 and parts[0] not in out:
+                out[parts[0]] = float(parts[1])
+    except (OSError, ValueError):
+        pass
+    return out
 
 
 # =================================================================== service
@@ -340,6 +370,11 @@ SERVER_WARNING = ("this laptop runs the Nomad server and lb-sched: never stop, r
                   "upgrade Nomad, lb-sched or Tailscale on it, and don't reboot it, or the whole "
                   "cluster stops scheduling")
 FINAL = ("done", "failed", "cancelled")
+# Daily laptops (Nomad meta role=daily: the Mac, deb) take jobs only while their
+# idle watcher (lb/idle.py) says the user is away; no fresh report = not in the pool.
+DAILY_STALE_S = 45.0
+OSES = ("linux", "darwin", "any")
+ARCHES = ("amd64", "arm64", "any")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs(
@@ -349,7 +384,8 @@ CREATE TABLE IF NOT EXISTS jobs(
   node TEXT, nomad_id TEXT, alloc_id TEXT, attempts INT DEFAULT 0, tried TEXT DEFAULT '[]',
   dispatched REAL, started REAL, finished REAL, run_s REAL, exit_code INT,
   estimate TEXT, estimates TEXT, held_for TEXT, error TEXT,
-  stdout_tail TEXT, stderr_tail TEXT, updated REAL, cpu_limit TEXT DEFAULT 'cores', owner TEXT);
+  stdout_tail TEXT, stderr_tail TEXT, updated REAL, cpu_limit TEXT DEFAULT 'cores', owner TEXT,
+  os TEXT DEFAULT 'linux', arch TEXT DEFAULT 'any', preempted INT DEFAULT 0);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 CREATE TABLE IF NOT EXISTS history(
   kind TEXT, node TEXT, run_s REAL, n INT, updated REAL, PRIMARY KEY(kind, node));
@@ -362,6 +398,8 @@ CREATE TABLE IF NOT EXISTS leases(
   id INTEGER PRIMARY KEY AUTOINCREMENT, node TEXT, owner TEXT, reason TEXT, state TEXT,
   created REAL, expires REAL, released REAL, restored REAL, note TEXT, by TEXT, warning TEXT,
   owner_state TEXT, decision TEXT, decision_why TEXT, baseline INT DEFAULT 0);
+CREATE TABLE IF NOT EXISTS daily(
+  node TEXT PRIMARY KEY, state TEXT, available INT, reason TEXT, report TEXT, at REAL);
 """
 
 
@@ -411,6 +449,8 @@ def node_from_nomad(n: dict, detail: dict, allocs: list[dict], stats: dict | Non
     cpu_total = int((cpu_raw - int((rsv.get("Cpu") or {}).get("CpuShares") or 0)) * scale)
     mem_total = int((res.get("Memory") or {}).get("MemoryMB") or 0) - int((rsv.get("Memory") or {}).get("MemoryMB") or 0)
     gpu = any((d.get("Type") == "gpu") for d in (res.get("Devices") or []))
+    attrs = (detail or {}).get("Attributes") or n.get("Attributes") or {}
+    meta = (detail or {}).get("Meta") or {}
     running, cpu_used, mem_used = [], 0, 0
     for a in allocs:
         c = m = 0
@@ -429,7 +469,9 @@ def node_from_nomad(n: dict, detail: dict, allocs: list[dict], stats: dict | Non
         idle = max(0.0, min(1.0, 1 - outside / cores))
     return Node(name=n["Name"], cpu_free=cpu_total - cpu_used, mem_free=mem_total - mem_used,
                 cpu_total=cpu_total, mem_total=mem_total, cores=cores, mhz_per_core=mhz, speed=speed,
-                accepts=((detail or {}).get("Meta") or {}).get("accepts", "any"), gpu=gpu,
+                accepts=meta.get("accepts", "any"), gpu=gpu,
+                os=attrs.get("kernel.name", "linux"), arch=attrs.get("cpu.arch", "amd64"),
+                role=meta.get("role", "compute"),
                 idle_frac=round(idle, 3), running=running, cached=set(cached))
 
 
@@ -440,7 +482,9 @@ def job_from_row(r) -> Job:
                inputs=json.loads(r["inputs"] or "{}"),
                input_nodes={k: set(v) for k, v in json.loads(r["input_nodes"] or "{}").items()},
                needs=json.loads(r["needs"] or "{}"),
-               owner=(r["owner"] if "owner" in r.keys() else None) or r["submitter"] or "")
+               owner=(r["owner"] if "owner" in r.keys() else None) or r["submitter"] or "",
+               os=(r["os"] if "os" in r.keys() else None) or "linux",
+               arch=(r["arch"] if "arch" in r.keys() else None) or "any")
 
 
 def est_dict(e: Estimate | None) -> dict | None:
@@ -450,19 +494,26 @@ def est_dict(e: Estimate | None) -> dict | None:
             "run": round(e.run, 1), "finish": round(e.finish, 1)}
 
 
-def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE) -> dict:
+def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE,
+              daily: bool = False) -> dict:
     """The Nomad batch job for one attempt: lb.submit's job, pinned to `node`,
     its CPU converted from core units to that laptop's Nomad MHz.
     Nomad doesn't restart or reschedule it: a failure comes back here, and the
-    retry goes to a different laptop."""
+    retry goes to a different laptop.
+    daily: the node is a daily laptop (meta.accepts there is "idle-only", which
+    no ordinary job matches); this service already checked its idle watcher, so
+    drop the battery constraint and allow role=daily."""
     from lb.submit import build_job
     inputs = list(json.loads(row["inputs"] or "{}"))
     job = build_job(name=row["name"], command=json.loads(row["command"]), origin=row["origin"] or "",
                     cpu=max(int(row["cpu"] * mhz_per_core / CPU_PER_CORE), 1), mem=row["mem"], gpu=bool(row["gpu"]), inputs=inputs,
                     battery_ok=bool(row["battery_ok"]), job_id=nomad_id,
+                    os=(row["os"] if "os" in row.keys() else None) or "linux",
                     cpu_limit=None if (row["cpu_limit"] if "cpu_limit" in row.keys() else "cores") == "none"
                     else row["cpu"] / CPU_PER_CORE)
     j = job["Job"]
+    if daily:
+        j["Constraints"] = [c for c in j["Constraints"] if c["LTarget"] != "${meta.accepts}"]
     j["Constraints"].append({"LTarget": "${node.unique.name}", "Operand": "=", "RTarget": node})
     j["Affinities"] = []
     j["Meta"].update({"lb_sched_id": row["id"], "lb_kind": row["kind"]})
@@ -476,10 +527,14 @@ class Scheduler:
     def __init__(self, db_path: str, nomad, bench_dir: str | None = None):
         self.db_path = db_path
         self.nomad = nomad
-        self.speeds = load_speeds(bench_dir)
+        self.bench_dir = bench_dir
+        # Short runs the idle watchers upload (POST /bench/<node>) land here.
+        self.uploaded_bench = os.path.join(os.path.dirname(os.path.abspath(db_path)), "bench")
+        self.speeds = load_speeds(bench_dir, [self.uploaded_bench])
         self._local = threading.local()
         self.lock = threading.Lock()        # guards the snapshot below
-        self.nodes: list[Node] = []
+        self.nodes: list[Node] = []           # the pool plan() uses now
+        self.all_nodes: list[Node] = []       # every ready node, daily ones too (for status)
         self.node_info: dict[str, dict] = {}   # name -> {"id", "detail", "detail_at"}
         self.stats: dict[str, tuple[float, dict | None]] = {}
         self.raw_nodes: list[dict] = []
@@ -494,6 +549,10 @@ class Scheduler:
                 c.execute("ALTER TABLE jobs ADD COLUMN cpu_limit TEXT DEFAULT 'cores'")
             if "owner" not in cols:
                 c.execute("ALTER TABLE jobs ADD COLUMN owner TEXT")
+            for col, decl in (("os", "TEXT DEFAULT 'linux'"), ("arch", "TEXT DEFAULT 'any'"),
+                              ("preempted", "INT DEFAULT 0")):
+                if col not in cols:
+                    c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
     # ---------------------------------------------------------------- db
     def db(self) -> sqlite3.Connection:
@@ -577,6 +636,12 @@ class Scheduler:
                 raise ValueError(f"{key}: an object of name -> bytes")
             return {str(k): int(v) for k, v in d.items()}
 
+        os_ = str(spec.get("os") or "linux")
+        arch = str(spec.get("arch") or "any")
+        if os_ not in OSES:
+            raise ValueError(f"os: one of {OSES}")
+        if arch not in ARCHES:
+            raise ValueError(f"arch: one of {ARCHES}")
         job_id = f"{name[:24].strip('-') or 'job'}-{secrets.token_hex(3)}"
         row = dict(id=job_id, name=name, kind=kind, state="queued",
                    priority=num("priority", 0, -100, 100), submitted=time.time(),
@@ -587,7 +652,7 @@ class Scheduler:
                    input_nodes=json.dumps({str(k): sorted(map(str, v)) for k, v in (spec.get("input_nodes") or {}).items()}),
                    needs=json.dumps(sizes("needs")), updated=time.time(),
                    cpu_limit="cores" if spec.get("cpu_limit", "cores") == "cores" else "none",
-                   owner=str(spec.get("owner") or submitter)[:64])
+                   owner=str(spec.get("owner") or submitter)[:64], os=os_, arch=arch)
         self.db().execute(f"INSERT INTO jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                           list(row.values()))
         log("queued", job_id, "kind", kind, "prio", row["priority"], "by", submitter)
@@ -625,9 +690,12 @@ class Scheduler:
         all_nodes = self.snapshot(now)
         self.lease_tick(now)
         held = self.leased_nodes()
-        nodes = [n for n in all_nodes if n.name not in held]
+        avail = self.daily_available(now)
+        # Daily laptops (the Mac, deb) join the pool only while their user is away.
+        nodes = [n for n in all_nodes if n.name not in held and (n.role != "daily" or n.name in avail)]
         with self.lock:
             self.nodes = nodes
+            self.all_nodes = all_nodes
         rows = {r["id"]: r for r in self.db().execute("SELECT * FROM jobs WHERE state='queued'")}
         if not rows:
             self.starved = []
@@ -655,8 +723,9 @@ class Scheduler:
         attempt = (r["attempts"] or 0) + 1
         nomad_id = f"{NOMAD_PREFIX}{r['id']}-{attempt}"
         try:
-            mhz = next((n.mhz_per_core for n in self.nodes if n.name == d.node), CPU_PER_CORE)
-            res = self.nomad.submit(nomad_job(r, d.node, nomad_id, mhz))
+            n = next((n for n in self.nodes if n.name == d.node), None)
+            res = self.nomad.submit(nomad_job(r, d.node, nomad_id, n.mhz_per_core if n else CPU_PER_CORE,
+                                              daily=bool(n and n.role == "daily")))
         except Exception as e:
             log("dispatch", r["id"], "to", d.node, "failed:", e)
             return
@@ -827,6 +896,83 @@ class Scheduler:
             time.sleep(max(0.5, LOOP_S - (time.time() - t)))
 
 
+    # ---------------------------------------------------------------- daily laptops
+    # The Mac and deb run lb/idle.py: it reports every few seconds whether the
+    # user is away (and the machine fit: AC, RAM, disk, GPU), pauses our jobs
+    # there the moment the user comes back, and asks for a preemption when the
+    # user's own use gets heavy or a pause lasts too long.
+    def daily_report(self, node: str, body: dict) -> dict:
+        state = str(body.get("state") or "unknown")[:20]
+        avail = bool(body.get("available"))
+        reason = str(body.get("reason") or "")[:200]
+        now = time.time()
+        old = self.db().execute("SELECT state, available FROM daily WHERE node=?", (node,)).fetchone()
+        self.db().execute("INSERT OR REPLACE INTO daily VALUES (?,?,?,?,?,?)",
+                          (node, state, int(avail), reason, json.dumps(body)[:4000], now))
+        if old is None or old["state"] != state or bool(old["available"]) != avail:
+            log("daily", node, state, "available" if avail else "not available", reason)
+        return {"node": node, "state": state, "available": avail}
+
+    def daily_available(self, now: float) -> set[str]:
+        return {r["node"] for r in self.db().execute(
+            "SELECT node FROM daily WHERE available=1 AND at > ?", (now - DAILY_STALE_S,))}
+
+    def daily_view(self, now: float | None = None) -> dict[str, dict]:
+        now = now or time.time()
+        out = {}
+        for r in self.db().execute("SELECT * FROM daily"):
+            d = {"state": r["state"], "available": bool(r["available"]), "reason": r["reason"],
+                 "age_s": round(now - r["at"], 1)}
+            if now - r["at"] > DAILY_STALE_S:
+                d.update(state="no-report", available=False,
+                         reason=f"watcher silent {fmt_s(now - r['at'])} (was {r['state']})")
+            try:
+                rep = json.loads(r["report"] or "{}")
+                d.update({k: rep[k] for k in ("idle_s", "paused_s", "fake", "jobs") if k in rep})
+            except ValueError:
+                pass
+            out[r["node"]] = d
+        return out
+
+    def preempt(self, node: str, reason: str) -> dict:
+        """The user of a daily laptop is back for real: take our jobs off it.
+        Each goes back in the queue WITHOUT using up an attempt (not the job's
+        fault) and the laptop leaves the pool until its watcher says idle again,
+        so the requeued job lands elsewhere. Only lbs- jobs placed here."""
+        reason = str(reason or "user back")[:200]
+        now = time.time()
+        self.db().execute("UPDATE daily SET available=0, state='preempting', reason=?, at=? WHERE node=?",
+                          (reason, now, node))
+        rows = self.db().execute("SELECT * FROM jobs WHERE node=? AND state IN ('dispatched','running')",
+                                 (node,)).fetchall()
+        moved = []
+        for r in rows:
+            if self.update(r["id"], ("dispatched", "running"), state="queued", node=None, nomad_id=None,
+                           alloc_id=None, started=None, attempts=max((r["attempts"] or 1) - 1, 0),
+                           preempted=(r["preempted"] or 0) + 1, held_for=None,
+                           error=f"preempted on {node}: {reason}"):
+                if r["started"]:
+                    self.db().execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                      (r["id"], r["attempts"], r["kind"], node, r["started"], now,
+                                       now - r["started"], None, None, None, None))
+                if r["nomad_id"]:
+                    self.purge(r["nomad_id"])
+                moved.append(r["id"])
+                log("preempted", r["id"], "on", node, "-", reason, "- requeued")
+        return {"node": node, "requeued": moved}
+
+    def put_bench(self, node: str, text: str) -> dict:
+        """A short benchmark the node's idle watcher ran while its user was away."""
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", node) or "cpu1_gbs" not in text:
+            raise ValueError("a bench.sh output for a valid node name")
+        d = os.path.join(self.uploaded_bench, "results-idle")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, f"{node}.txt"), "w") as f:
+            f.write(text[:20000])
+        self.speeds = load_speeds(self.bench_dir, [self.uploaded_bench])
+        log("bench from", node, "speeds now", self.speeds)
+        return {"node": node, "speed": self.speeds.get(node)}
+
     # ---------------------------------------------------------------- leases
     # A lease gives one owner a whole laptop (sudo, system changes, reboots).
     # Nomad drains it, then it is theirs until release or expiry. Then it is
@@ -886,6 +1032,8 @@ class Scheduler:
         owner = str(spec.get("owner") or by)[:64]
         reason = str(spec.get("reason") or "")[:300]
         n = self.nomad_node(name)
+        if ((self.node_info.get(name, {}).get("detail") or {}).get("Meta") or {}).get("role") == "daily":
+            raise ValueError(f"{name} is someone's daily laptop: it can't be leased")
         now = time.time()
         cur = self.lease_row(name)
         if cur:
@@ -1081,7 +1229,9 @@ class Scheduler:
 
     def nodes_view(self) -> list[dict]:
         with self.lock:
-            nodes = list(self.nodes)
+            nodes = list(self.all_nodes or self.nodes)
+            pool = {n.name for n in self.nodes}
+        daily = self.daily_view()
         mine: dict[str, list[str]] = {}
         held: dict[str, list[str]] = {}
         for r in self.db().execute("SELECT id, node, held_for, state FROM jobs WHERE state IN ('queued','dispatched','running')"):
@@ -1093,7 +1243,11 @@ class Scheduler:
                  "mem_free": n.mem_free, "mem_total": n.mem_total, "speed": n.speed,
                  "idle_frac": n.idle_frac, "accepts": n.accepts, "gpu": n.gpu,
                  "nomad_allocs": len(n.running), "jobs": mine.get(n.name, []),
-                 "waiting_for_it": held.get(n.name, []), "cached": sorted(n.cached)} for n in nodes]
+                 "waiting_for_it": held.get(n.name, []), "cached": sorted(n.cached),
+                 "os": n.os, "arch": n.arch, "role": n.role, "in_pool": n.name in pool,
+                 "daily": daily.get(n.name, {"state": "no-report", "available": False,
+                                             "reason": "no idle watcher report yet"})
+                 if n.role == "daily" else None} for n in nodes]
 
 
 # ---------------------------------------------------------------- HTTP API
@@ -1183,6 +1337,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(200, res) if res else self.send(404, {"error": "no such job"})
             if method == "GET" and parts == ["nodes"]:
                 return self.send(200, s.nodes_view())
+            if parts[:1] in (["daily"], ["bench"]) and method == "POST" and len(parts) in (2, 3):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 100_000:
+                    return self.send(413, {"error": "too big"})
+                body = json.loads(self.rfile.read(n) or b"{}")
+                if parts[0] == "bench" and len(parts) == 2:
+                    return self.send(200, s.put_bench(parts[1], str(body.get("text", ""))))
+                if parts[0] == "daily" and len(parts) == 2:
+                    return self.send(200, s.daily_report(parts[1], body))
+                if parts[0] == "daily" and parts[2] == "preempt":
+                    return self.send(200, s.preempt(parts[1], str(body.get("reason", ""))))
+            if method == "GET" and parts == ["daily"]:
+                return self.send(200, s.daily_view())
             if parts[:1] == ["leases"]:
                 body: dict = {}
                 if method == "POST":
@@ -1304,11 +1471,19 @@ def cmd_status(args) -> int:
             print(f"{l['node']:<8} {l['state']:<15} {l['owner'][:18]:<18} {fmt_s(l['left_s']):>6}  "
                   f"{(l['reason'] or '')[:40]}" + (f"  [{l['decision']}]" if l.get("decision") else "")
                   + ("  ** NOMAD SERVER **" if l.get("warning") else ""))
-    print(f"\n{'LAPTOP':<8} {'SPEED':>5} {'IDLE':>5} {'CPU FREE':>13} {'MEM FREE':>13}  JOBS")
-    for n in nodes:
-        print(f"{n['name']:<8} {n['speed']:>5.2f} {n['idle_frac']:>5.0%} {n['cpu_free']:>6}/{n['cpu_total']:<6} "
-              f"{n['mem_free']:>6}/{n['mem_total']:<6}  {len(n['jobs'])} ours, {n['nomad_allocs']} allocs"
-              + (f", {len(n['waiting_for_it'])} waiting" if n["waiting_for_it"] else ""))
+    w = max([8] + [len(n["name"]) for n in nodes])
+    print(f"\n{'LAPTOP':<{w}} {'SPEED':>5} {'IDLE':>5} {'CPU FREE':>13} {'MEM FREE':>13}  JOBS")
+    for n in sorted(nodes, key=lambda n: (n.get("role") == "daily", n["name"])):
+        line = (f"{n['name']:<{w}} {n['speed']:>5.2f} {n['idle_frac']:>5.0%} {n['cpu_free']:>6}/{n['cpu_total']:<6} "
+                f"{n['mem_free']:>6}/{n['mem_total']:<6}  {len(n['jobs'])} ours, {n['nomad_allocs']} allocs"
+                + (f", {len(n['waiting_for_it'])} waiting" if n["waiting_for_it"] else ""))
+        if n.get("os", "linux") != "linux":
+            line += f"  [{n['os']}/{n['arch']}]"
+        d = n.get("daily")
+        if d:   # idle-only daily laptop: idle (in the pool) / active / paused / preempting / blocked
+            line += (f"  DAILY {d['state'].upper()}" + (" (fake)" if d.get("fake") else "")
+                     + (f": {d['reason']}" if d.get("reason") else ""))
+        print(line)
     return 0
 
 

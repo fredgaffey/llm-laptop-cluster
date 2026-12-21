@@ -1,0 +1,6 @@
+# Guessed speeds (fleet median = 1.0) for laptops with no benchmark run yet.
+# A real run in bench/results-*/ (or one uploaded by the laptop's idle watcher
+# to the hub) replaces the guess. The Mac and deb are only benchmarked while
+# their user is away (lb.idle runs `bench.sh 60` once, the first time it is idle).
+deb                1.6   # i9-14900HX: ~1.5x dingo per core, 32 threads
+freds-macbook-pro  1.6   # Apple M5: fast cores, SHA extensions; jobs there run at utility QoS

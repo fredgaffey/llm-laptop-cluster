@@ -17,6 +17,9 @@ a Nomad batch job on the laptop where it should finish first.
     --cpu MHZ        CPU to reserve (default 1000)
     --mem MB         memory to reserve (default 1024)
     --gpu            needs one NVIDIA GPU
+    --os OS          linux (default) | darwin | any. Only darwin/any jobs can
+                     go to the Mac (idle-only, arm64, no CPU cap, low priority)
+    --arch ARCH      amd64 | arm64 | any (default any)
     -i PATH          an input file in the shared annex (repeatable). The job
                      prefers machines that already hold the most input bytes,
                      and fetches only what is missing before it starts.
@@ -156,9 +159,16 @@ def default_owner() -> str:
 def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, mem: int = 1024,
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
               held: dict[str, int] | None = None, job_id: str | None = None,
-              cpu_limit: float | None = 1.0) -> dict:
+              cpu_limit: float | None = 1.0, os: str = "linux") -> dict:
     """cpu_limit: hard CPU cap in cores (systemd user scope CPUQuota); None = no cap.
-    Callers pass the requested cores; the default 1.0 matches cpu=1000."""
+    Callers pass the requested cores; the default 1.0 matches cpu=1000.
+    os: linux | darwin | any, a constraint on Nomad's ${attr.kernel.name}.
+
+    Niceness: a node may hold ~/.config/lb/job-nice (the daily laptops do: 10),
+    so jobs there yield to their user. On macOS there is no systemd, so no hard
+    CPU cap: jobs run niced at a lower QoS clamp (~/.config/lb/job-qos: utility
+    by default, or background = efficiency cores only), and lb.idle pauses them
+    the moment the user comes back."""
     inputs = inputs or []
     if inputs:
         # Inputs live in the annex; a machine without it cannot run this job.
@@ -167,6 +177,12 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     else:
         # No inputs: run in the annex if this machine has one, else in ~/work.
         script = "set -e\nif [ -d ~/lb-data ]; then cd ~/lb-data; else mkdir -p ~/work && cd ~/work; fi\n"
+    script += ("if [ \"$(uname -s)\" = Darwin ]; then\n"
+               "  N=$(cat ~/.config/lb/job-nice 2>/dev/null || echo 10)\n"
+               "  Q=$(cat ~/.config/lb/job-qos 2>/dev/null || echo utility)\n"
+               "  exec nice -n \"$N\" taskpolicy -c \"$Q\" " + shlex.join(command) + "\n"
+               "fi\n"
+               "N=$(cat ~/.config/lb/job-nice 2>/dev/null || echo 0)\n")
     if cpu_limit:
         # Cap the job at the cores it asked for, so `make -j$(nproc)` can't take the
         # whole laptop. Needs fred's systemd user manager (lingering); without it,
@@ -174,9 +190,9 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
         pct = max(int(round(cpu_limit * 100)), 10)
         script += ("export XDG_RUNTIME_DIR=/run/user/$(id -u)\n"
                    "if [ -S \"$XDG_RUNTIME_DIR/systemd/private\" ] && command -v systemd-run >/dev/null; then\n"
-                   f"  exec systemd-run --user --scope --quiet --collect -p CPUQuota={pct}% -- "
+                   f"  exec nice -n \"$N\" systemd-run --user --scope --quiet --collect -p CPUQuota={pct}% -- "
                    + shlex.join(command) + "\nfi\n")
-    script += "exec " + shlex.join(command) + "\n"
+    script += "exec nice -n \"$N\" " + shlex.join(command) + "\n"
     # Nomad expands ${...} anywhere in a job's config, which mangled scripts like
     # `echo ${#HOME}`. Ship the script base64-encoded: base64 never contains "$".
     b64 = base64.b64encode(script.encode()).decode()
@@ -185,6 +201,10 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     resources: dict = {"CPU": cpu, "MemoryMB": mem}
     if gpu:
         resources["Devices"] = [{"Name": "nvidia/gpu", "Count": 1}]
+    constraints = [{"LTarget": "${meta.accepts}", "Operand": "regexp",
+                    "RTarget": f"^(any|{re.escape(origin)})$"}]
+    if os != "any":
+        constraints.append({"LTarget": "${attr.kernel.name}", "Operand": "=", "RTarget": os})
 
     meta = {"lb_origin": origin,
             "lb_command_b64": base64.b64encode(shlex.join(command).encode()).decode()}
@@ -198,8 +218,7 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
         "Type": "batch",
         "Datacenters": [DATACENTER],
         "Meta": meta,
-        "Constraints": [{"LTarget": "${meta.accepts}", "Operand": "regexp",
-                         "RTarget": f"^(any|{re.escape(origin)})$"}],
+        "Constraints": constraints,
         "Affinities": affinities(held or {}),
         "TaskGroups": [{
             "Name": "main",
@@ -228,6 +247,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-cpu-limit", action="store_true",
                     help="don't cap the job at --cpu cores (default: capped)")
     ap.add_argument("--gpu", action="store_true")
+    ap.add_argument("--os", choices=["linux", "darwin", "any"], default="linux",
+                    help="where it may run: linux (default), darwin (the Mac), any")
+    ap.add_argument("--arch", choices=["amd64", "arm64", "any"], default="any")
     ap.add_argument("-i", "--input", action="append", default=[])
     ap.add_argument("--battery-ok", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -252,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
         job = build_job(name=name, command=command, origin=origin, cpu=args.cpu, mem=args.mem,
                         gpu=args.gpu, inputs=args.input, battery_ok=args.battery_ok,
                         held=bytes_by_node(whereis(args.input)),
-                        cpu_limit=None if args.no_cpu_limit else args.cpu / 1000)
+                        cpu_limit=None if args.no_cpu_limit else args.cpu / 1000, os=args.os)
         if args.dry_run:
             print(json.dumps(job, indent=2))
             return 0
@@ -267,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
             "origin": origin, "battery_ok": args.battery_ok, "inputs": sizes,
             "input_nodes": holders, "needs": needs,
             "cpu_limit": None if args.no_cpu_limit else "cores",
-            "owner": args.owner or default_owner()}
+            "owner": args.owner or default_owner(), "os": args.os, "arch": args.arch}
     if args.dry_run:
         print(json.dumps(spec, indent=2))
         return 0
