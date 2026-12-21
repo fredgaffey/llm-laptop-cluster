@@ -194,6 +194,25 @@
           action=/etc/acpi/lb-lid.sh %e
       notify: restart acpid
 
+    # Test suites crash programs on purpose (hbc2js's hermes segfaults); apport
+    # then burns CPU on every crash for reports nobody reads. Off on compute.
+    - name: No crash reporter on compute laptops
+      when: role == 'compute'
+      ansible.builtin.lineinfile:
+        path: /etc/default/apport
+        regexp: '^enabled='
+        line: enabled=0
+        create: true
+        mode: "0644"
+
+    - name: apport stopped
+      when: role == 'compute'
+      ansible.builtin.systemd:
+        name: apport
+        state: stopped
+        enabled: false
+      failed_when: false
+
     - name: Dedicated compute laptops ignore the lid switch
       when: role == 'compute'
       ansible.builtin.copy:
