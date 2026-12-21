@@ -294,7 +294,10 @@ def plan(queue: list[Job], nodes: list[Node], hist: History, now: float,
     reserve: dict[str, tuple[str, int, int]] = {}      # job id -> (node, cpu, mem)
     for job in sorted((j for j in queue if j.gpu), key=lambda j: (-j.priority, j.submitted, j.id)):
         for n in nodes:
-            if n.gpu and n.name not in {r[0] for r in reserve.values()} and eligible(job, n):
+            # gpu_ok is off while another GPU job runs there; hold the room anyway, or CPU
+            # jobs fill it during that run and the next GPU job can't start (deb, 22 Dec).
+            if n.gpu and n.name not in {r[0] for r in reserve.values()} and \
+                    eligible(job, dataclasses.replace(n, gpu_ok=True)):
                 c, m = min(job.cpu, max(n.cpu_free, 0)), min(job.mem, max(n.mem_free, 0))
                 n.cpu_free -= c
                 n.mem_free -= m

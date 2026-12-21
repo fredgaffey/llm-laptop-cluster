@@ -167,6 +167,13 @@ class EligibleTest(unittest.TestCase):
         self.assertEqual(p["x"], "emu")
         self.assertEqual(p["y"], "possum")       # y can't share emu with x
 
+    def test_room_held_for_gpu_job_while_gpu_busy(self):
+        deb = node("deb", gpu=True, mem=16000, role="daily", cpu_ok=True, gpu_ok=False)
+        cpu = [job(id=f"c{i}", mem=5000, daily=True, submitted=NOW - 100 + i) for i in range(3)]
+        g = job(id="g", gpu=True, mem=10000, submitted=NOW)
+        p = placed(plan(cpu + [g], [deb], History(), NOW))
+        self.assertEqual(sum(1 for k, v in p.items() if k != "g" and v == "deb"), 1)   # 10 GB kept free
+
     def test_battery_rule(self):
         on_batt = node("deb", accepts="deb")
         self.assertFalse(eligible(job(origin="freds-mac"), on_batt))

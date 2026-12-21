@@ -198,6 +198,7 @@ class ServiceTest(unittest.TestCase):
             self.s.forgive("fast")                                                  # fast re-set-up
         self.assertEqual(self.s.cannot_now(self.row(jid), now), set())
 
+    @mock.patch.object(sched, "LEARNED_BOOKING", True)
     def test_learned_peak_is_booked_but_limit_kept(self):
         for peak in (900, 1000, 1100):
             jid = self.s.enqueue({"command": ["x"], "kind": "fea", "mem": 8000}, "t")["id"]
@@ -229,6 +230,7 @@ class ServiceTest(unittest.TestCase):
         self.s.db().commit()
         self.assertEqual(self.s.mem_peaks("flex_a"), (3, 4400))
 
+    @mock.patch.object(sched, "LEARNED_BOOKING", True)
     def test_cpu_booked_from_measured_use(self):
         for used in (0.9, 1.1, 1.3):
             jid = self.s.enqueue({"command": ["x"], "kind": "thin", "cpu": 4000}, "t")["id"]
