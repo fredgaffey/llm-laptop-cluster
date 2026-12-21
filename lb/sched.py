@@ -279,11 +279,28 @@ def plan(queue: list[Job], nodes: list[Node], hist: History, now: float,
     out = []
     used = dict(usage or {})
     remaining = list(queue)
+    # A laptop's GPU is the scarcest thing here: for the first queued --gpu job
+    # that could use each GPU laptop, hold back the CPU and memory it needs, so
+    # CPU jobs placed in this pass can't fill the laptop and leave the GPU idle
+    # behind them (deb, Dec 2026). The job gets its share back on its turn.
+    reserve: dict[str, tuple[str, int, int]] = {}      # job id -> (node, cpu, mem)
+    for job in sorted((j for j in queue if j.gpu), key=lambda j: (-j.priority, j.submitted, j.id)):
+        for n in nodes:
+            if n.gpu and n.name not in {r[0] for r in reserve.values()} and eligible(job, n):
+                c, m = min(job.cpu, max(n.cpu_free, 0)), min(job.mem, max(n.mem_free, 0))
+                n.cpu_free -= c
+                n.mem_free -= m
+                reserve[job.id] = (n.name, c, m)
+                break
     while remaining:
         # Pick the next job each time: every job placed charges its owner, so one
         # owner's 100 queued jobs don't take every free slot in a single pass.
         job = min(remaining, key=lambda j: (-j.priority, used.get(j.owner, 0.0), j.submitted, j.id))
         remaining.remove(job)
+        if job.id in reserve:
+            rn, c, m = reserve.pop(job.id)
+            by_name[rn].cpu_free += c
+            by_name[rn].mem_free += m
         ests = estimates(job, nodes, hist, now, speeds)
         if not ests or ests[0].finish == float("inf"):
             out.append(Decision(job.id, None, ests[0] if ests else None, options=ests))

@@ -149,6 +149,15 @@ class EligibleTest(unittest.TestCase):
         self.assertFalse(eligible(job(gpu=True), node("possum")))
         self.assertTrue(eligible(job(gpu=True), node("deb", gpu=True)))
 
+    def test_cpu_jobs_leave_room_for_a_queued_gpu_job(self):
+        # 3 earlier CPU jobs would fill deb's memory; the later GPU job must still start
+        cpu = [job(id=f"c{i}", mem=5000, submitted=NOW - 100 + i) for i in range(3)]
+        g = job(id="g", gpu=True, mem=10000, submitted=NOW)
+        d = plan(cpu + [g], [node("deb", gpu=True, mem=16000)], History(), NOW)
+        p = placed(d)
+        self.assertEqual(p.get("g"), "deb")
+        self.assertEqual(sum(1 for k, v in p.items() if k != "g" and v == "deb"), 1)
+
     def test_battery_rule(self):
         on_batt = node("deb", accepts="deb")
         self.assertFalse(eligible(job(origin="freds-mac"), on_batt))
