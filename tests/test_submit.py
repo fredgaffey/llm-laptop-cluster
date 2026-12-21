@@ -20,9 +20,8 @@ WHEREIS = [
 
 
 def decoded(task: dict) -> str:
-    """The job script inside the base64 launcher."""
-    m = re.search(r"printf %s (\S+) \| base64 -d", task["Config"]["args"][1])
-    return base64.b64decode(m.group(1)).decode()
+    """The job script (shipped base64-encoded as a Nomad template file)."""
+    return base64.b64decode(task["Templates"][0]["EmbeddedTmpl"]).decode()
 
 class GravityTest(unittest.TestCase):
     def test_key_size(self):
@@ -47,8 +46,7 @@ class JobTest(unittest.TestCase):
         from lb.submit import build_job, mem_limit_mb
         for cpu_limit in (1.0, None):
             j = build_job(name="t", command=["true"], origin="x", cpu=1000, mem=5000, cpu_limit=cpu_limit)
-            args = (j.get("Job") or j)["TaskGroups"][0]["Tasks"][0]["Config"]["args"][-1]
-            script = base64.b64decode(_re.search(r"printf %s (\S+) ", args).group(1)).decode()
+            script = decoded((j.get("Job") or j)["TaskGroups"][0]["Tasks"][0])
             self.assertIn("-p MemoryMax=5500M -p MemorySwapMax=0", script)
             self.assertIn("exec nice", script)
         self.assertEqual(mem_limit_mb(1024), 1280)
@@ -90,11 +88,34 @@ class JobTest(unittest.TestCase):
 
     def test_launcher_runs_dollar_brace_script_in_bash(self):
         job = self.job(command=["bash", "-c", 'echo "len=${#X} def=${NOPE:-fb}"'], cpu_limit=None)
-        launcher = job["TaskGroups"][0]["Tasks"][0]["Config"]["args"][1]
+        task = job["TaskGroups"][0]["Tasks"][0]
+        launcher = task["Config"]["args"][1]
         with tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(home, "lb-job.b64"), "w") as f:
+                f.write(task["Templates"][0]["EmbeddedTmpl"])
             out = subprocess.run(["bash", "-c", launcher], capture_output=True, text=True,
-                                 env={"PATH": os.environ["PATH"], "HOME": home, "X": "abcd"})
+                                 env={"PATH": os.environ["PATH"], "HOME": home, "X": "abcd", "NOMAD_TASK_DIR": home})
         self.assertEqual(out.stdout.strip(), "len=4 def=fb", out.stderr)
+
+    def test_big_push_keeps_every_argument_small(self):
+        # Linux refuses any single argument over 128 KB; a 300 KB push used to fail.
+        from lb.submit import push_command
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as home:
+            with open(os.path.join(src, "blob.bin"), "wb") as f:
+                f.write(os.urandom(300_000))
+            job = self.job(command=push_command(src, ["bash", "-c", "wc -c < blob.bin"]), cpu_limit=None)
+            task = job["TaskGroups"][0]["Tasks"][0]
+            self.assertTrue(all(len(a) < 100_000 for a in task["Config"]["args"]))
+            script = decoded(task)
+            for line in script.splitlines():
+                if line.startswith("exec "):
+                    self.assertLess(len(line), 100_000)
+            with open(os.path.join(home, "lb-job.b64"), "w") as f:
+                f.write(task["Templates"][0]["EmbeddedTmpl"])
+            out = subprocess.run(["bash", "-c", task["Config"]["args"][1]], capture_output=True, text=True,
+                                 env={"PATH": os.environ["PATH"], "HOME": home, "NOMAD_TASK_DIR": home})
+            self.assertEqual(out.stdout.strip(), "300000", out.stderr)
+            self.assertEqual([n for n in os.listdir(os.path.join(home, "work")) if n.startswith(".lbpush")], [])
 
     def test_cpu_cap_default_and_off(self):
         capped = decoded(self.job(cpu=4000, cpu_limit=4.0)["TaskGroups"][0]["Tasks"][0])

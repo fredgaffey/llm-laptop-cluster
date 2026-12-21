@@ -1,0 +1,17 @@
+# CRIU on the compute laptops: lets lb.submit's guard freeze a job that outgrows
+# its --mem to disk and lb-sched resume it with more memory (instead of killing it).
+# Ubuntu 24.04 has no criu package: use the CRIU project's PPA. criu runs as fred
+# with two file capabilities (no root).
+- hosts: compute
+  become: true
+  tasks:
+    - name: CRIU PPA
+      ansible.builtin.apt_repository:
+        repo: ppa:criu/ppa
+    - name: criu
+      ansible.builtin.apt:
+        name: criu
+        update_cache: true
+    - name: Capabilities for unprivileged checkpoint/restore
+      ansible.builtin.command: setcap cap_checkpoint_restore,cap_sys_ptrace+eip /usr/sbin/criu
+      changed_when: false

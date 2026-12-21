@@ -383,8 +383,26 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     script += "exec nice -n \"$N\" " + shlex.join(command) + "\n"
     # Nomad expands ${...} anywhere in a job's config, which mangled scripts like
     # `echo ${#HOME}`. Ship the script base64-encoded: base64 never contains "$".
+    # One program argument may be at most 128 KB (Linux MAX_ARG_STRLEN), so a big
+    # --push used to fail before the job started. Lift pushed data out of the command
+    # into files the script writes first, and ship the script as a file (a Nomad
+    # template in the task folder), so no argument is ever large.
+    key = secrets.token_hex(4)
+    payloads: list[str] = []
+
+    def _hoist(m: "re.Match") -> str:
+        if m.group(1) not in payloads:          # the same command appears once per OS path
+            payloads.append(m.group(1))
+        f = f'"$HOME/work/.lbpush-{key}-{payloads.index(m.group(1)) + 1}.b64"'
+        return "{ base64 -d < " + f + "; rm -f " + f + "; }"
+    script = re.sub(r"printf %s ([A-Za-z0-9+/=]{2000,}) \| base64 -d", _hoist, script)
+    if payloads:
+        pre = "mkdir -p ~/work; find ~/work -maxdepth 1 -name '.lbpush-*' -mmin +1440 -delete 2>/dev/null\n"
+        for i, data in enumerate(payloads, 1):
+            pre += f"cat > \"$HOME/work/.lbpush-{key}-{i}.b64\" <<'LBPUSHEOF'\n{data}\nLBPUSHEOF\n"
+        script = script.replace("set -e\n", "set -e\n" + pre, 1)
     b64 = base64.b64encode(script.encode()).decode()
-    launcher = f"eval \"$(printf %s {b64} | base64 -d)\""
+    launcher = 'eval "$(base64 -d < "$NOMAD_TASK_DIR/lb-job.b64")"'
 
     resources: dict = {"CPU": cpu, "MemoryMB": mem}
     if gpu:
@@ -395,7 +413,7 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
         constraints.append({"LTarget": "${attr.kernel.name}", "Operand": "=", "RTarget": os})
 
     meta = {"lb_origin": origin,
-            "lb_command_b64": base64.b64encode(shlex.join(command).encode()).decode()}
+            "lb_command_b64": base64.b64encode(shlex.join(command)[:4000].encode()).decode()}
     if battery_ok:
         meta["lb_battery_ok"] = "true"
 
@@ -415,6 +433,7 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
                 "Name": "main",
                 "Driver": "raw_exec",
                 "Config": {"command": "/bin/bash", "args": ["-lc", launcher]},
+                "Templates": [{"EmbeddedTmpl": b64, "DestPath": "local/lb-job.b64", "ChangeMode": "noop"}],
                 "Resources": resources,
             }],
         }],
