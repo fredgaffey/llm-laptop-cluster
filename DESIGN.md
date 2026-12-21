@@ -308,7 +308,10 @@ States: ready -> draining -> leased -> dirty -> restoring -> ready (or needs-rei
   `pool_full`); a quiet pool leaves dirty laptops alone. Restore = purge packages added
   during the lease, `setup/restore.sh` (site, ssh-mesh, nomad, wired plays), health check
   -> ready, else needs-reinstall.
-- **Health check.** Tailscale up, > 20 GB free on /, no process over 50% CPU (SSH); Nomad
+- **SSH work too.** `lb.shard` asks lb-sched for leases and leaves leased/dirty laptops
+  out of its default host list (it still uses one named with `-H`, with a warning).
+- **Health check.** Tailscale up, > 20 GB free on /, no `.service` process over 50% CPU (SSH; agents' SSH sessions and
+  `systemd-run --scope` jobs don't count); Nomad
   client ready and a tiny pinned probe job passes (hub). Never reboots.
 - **TODO(reinstall).** needs-reinstall laptops wait for a person. The plan: a one-time
   `efibootmgr --bootnext <USB stick>` + reboot, the stick reinstalls (see "Self-healing
