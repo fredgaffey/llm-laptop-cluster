@@ -34,7 +34,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_RUN_S = 600.0          # a job with no hint and no history
 DEFAULT_BW = 30e6              # bytes/s to a laptop on Wi-Fi (learned later)
 EWMA = 0.3                     # weight of the newest run in the history average
-CPU_PER_CORE = 1000            # Nomad "cpu" MHz that counts as one core here
+CPU_PER_CORE = 1000            # a job's Nomad "cpu" MHz that counts as one core
+OVERRUN_S = 60.0               # a running job past its estimate: assume it ends this much later
 
 
 # ------------------------------------------------------------------ model
@@ -45,6 +46,7 @@ class Node:
     mem_free: int              # MB free now
     cpu_total: int
     mem_total: int
+    cores: int = 0             # real cores (Nomad TotalCpuCores); 0 = cpu_total / CPU_PER_CORE
     speed: float = 1.0         # benchmark speed, fleet median = 1.0
     bw: float = DEFAULT_BW     # bytes/s into this laptop
     accepts: str = "any"       # battery rule (Nomad meta.accepts)
@@ -72,12 +74,15 @@ class Job:
     inputs: dict[str, int] = dataclasses.field(default_factory=dict)   # path -> bytes
     input_nodes: dict[str, set[str]] = dataclasses.field(default_factory=dict)  # path -> nodes with it
     needs: dict[str, int] = dataclasses.field(default_factory=dict)    # cache key -> bytes
+    avoid: set[str] = dataclasses.field(default_factory=set)   # laptops it already failed on
 
 
 def eligible(job: Job, node: Node) -> bool:
     if job.cpu > node.cpu_total or job.mem > node.mem_total:
         return False
     if job.gpu and not node.gpu:
+        return False
+    if node.name in job.avoid:
         return False
     if node.accepts not in ("any", job.origin) and not job.battery_ok:
         return False
@@ -128,8 +133,10 @@ def run_s(job: Job, node: Node, hist: History, speeds: dict[str, float]) -> floa
         else:
             base = DEFAULT_RUN_S / node.speed
     # Work Nomad can't see (an SSH job, another agent) slows this one down.
+    # Nomad's cpu MHz differ a lot per laptop (emu: 6 cores = 14250 MHz), so
+    # count real cores on the node side.
     cores = max(job.cpu / CPU_PER_CORE, 1.0)
-    total_cores = max(node.cpu_total / CPU_PER_CORE, 1.0)
+    total_cores = max(node.cores or node.cpu_total / CPU_PER_CORE, 1.0)
     idle_cores = node.idle_frac * total_cores
     share = max(min(idle_cores / cores, 1.0), 0.25)
     return base / share
@@ -175,8 +182,11 @@ class Estimate:
         return self.wait + self.transfer + self.run
 
 
-def estimates(job: Job, nodes: list[Node], hist: History, now: float) -> list[Estimate]:
-    speeds = {n.name: n.speed for n in nodes}
+def estimates(job: Job, nodes: list[Node], hist: History, now: float,
+              speeds: dict[str, float] | None = None) -> list[Estimate]:
+    # speeds of every laptop, including ones that are down now: history from a
+    # laptop not in `nodes` must still be normalised by its own speed.
+    speeds = {**(speeds or {}), **{n.name: n.speed for n in nodes}}
     out = []
     for n in nodes:
         if eligible(job, n):
@@ -194,7 +204,8 @@ class Decision:
     held_for: str | None = None
 
 
-def plan(queue: list[Job], nodes: list[Node], hist: History, now: float) -> list[Decision]:
+def plan(queue: list[Job], nodes: list[Node], hist: History, now: float,
+         speeds: dict[str, float] | None = None) -> list[Decision]:
     """One scheduling pass. Returns a decision per queued job, highest priority
     first, then oldest.
 
@@ -203,12 +214,16 @@ def plan(queue: list[Job], nodes: list[Node], hist: History, now: float) -> list
     booked there, so later (lower-priority) jobs only use that laptop if they
     finish before the booking starts or fit beside it (backfill).
     """
-    nodes = [dataclasses.replace(n, running=list(n.running), held=list(n.held),
-                                 cached=set(n.cached)) for n in nodes]
+    # Work on copies. A running job already past its estimated end still holds
+    # its CPU/RAM: assume it ends a little later, not "now" (which would count
+    # its resources as free twice).
+    nodes = [dataclasses.replace(
+        n, running=[(max(e, now + OVERRUN_S) if e <= now else e, c, m) for e, c, m in n.running],
+        held=list(n.held), cached=set(n.cached)) for n in nodes]
     by_name = {n.name: n for n in nodes}
     out = []
     for job in sorted(queue, key=lambda j: (-j.priority, j.submitted, j.id)):
-        ests = estimates(job, nodes, hist, now)
+        ests = estimates(job, nodes, hist, now, speeds)
         if not ests or ests[0].finish == float("inf"):
             out.append(Decision(job.id, None, ests[0] if ests else None))
             continue
