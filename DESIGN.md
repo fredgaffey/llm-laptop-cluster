@@ -37,7 +37,9 @@ dedicated compute laptop arrives, it becomes the hub (always on, lid ignored).
 
 Custom code is only the glue between them:
 
-- `lb-power` — runs on each laptop, watches AC/battery, sets Nomad tags.
+- `lb-power` — runs on each compute laptop, watches AC/battery, sets Nomad tags.
+- `lb-idle` — on the daily laptops (Mac, deb): jobs only while the user is away;
+  pauses them on return, requeues them elsewhere if the use gets heavy.
 - `lb-submit` — queues a job on `lb-sched` (or, with `--direct`, wraps
   `nomad job run`, adding the battery rule and data-gravity affinities).
 - `lb-sched` — the hub's queue: earliest-finish placement onto Nomad, learned
@@ -269,7 +271,69 @@ isolates and enforces the battery rule. Classic HEFT-style list scheduling. Exam
 
 Not yet: learned bandwidth per src->dst pair (the `runs` table has what's needed),
 moving a queued job's data ahead of time, nightly backup of sched.db (it's small: copy it
-to the NAS with `sqlite3 .backup` once it matters), deb and the Mac as Nomad clients.
+to the NAS with `sqlite3 .backup` once it matters).
+
+### Daily laptops: idle-only workers (Fred, 2026-12-21)
+
+The Mac (freds-macbook-pro, macOS arm64, M5) and deb (Ubuntu, i9-14900HX, RTX 4070,
+Fred's ML box) are Nomad clients of wombat with `meta.role = daily`. They take jobs only
+while Fred has been away from the keyboard/mouse for 10 minutes; otherwise they are just
+more nodes with speeds.
+
+- **Nomad side.** `meta.accepts = "idle-only"`: no ordinary job's battery constraint
+  (`^(any|<origin>)$`) matches it, so `--direct` jobs and old code never land there.
+  lb-sched drops that constraint only for jobs it pins to a daily node. Nomad reserves
+  2 cores and 8 GB there. deb: Nomad from apt (pinned to the server's version), run as
+  fred, niced. The Mac: the official darwin_arm64 binary in `~/.local/bin/nomad`, config
+  `~/.config/lb/nomad/`, data `~/.local/share/lb/nomad/`, launchd agent `lb.nomad`; no
+  sudo, no Homebrew. Both from `setup/nomad.yml`.
+- **Idle watcher `lb.idle`** (lb/idle.py; launchd agent `lb.idle` on the Mac, systemd user
+  service `lb-idle` on deb) polls every 2 s and reports to lb-sched (`POST /daily/<node>`)
+  every 10 s and on change. Idle time: Mac `ioreg` HIDIdleTime; Linux Mutter's IdleMonitor
+  over D-Bus when GNOME runs, else logind IdleHint of the seat0 session (the login screen,
+  as deb usually sits), and the newest keypress on the user's terminals (/dev/pts atime,
+  i.e. typing over SSH). No report for 45 s = out of the pool.
+- **States.** `idle` (away >= 10 min, on AC, RAM/disk/GPU fine: in the pool) ·
+  `active` (user there, no jobs) · `blocked` (battery, low RAM/disk, GPU busy) ·
+  `paused` · `preempting`. On return the watcher SIGSTOPs every process of every lbs- job
+  there at once (found from Nomad's allocs: descendants of each alloc's executor, plus on
+  Linux any process carrying its NOMAD_ALLOC_ID; never Nomad itself, never anything else).
+  Light use: stay paused, SIGCONT once away 10 min again. Heavy use (busy CPU >= 40% of all
+  cores for 30 s, free RAM or disk under 4 GB, a CUDA process that isn't ours, battery) or
+  paused 30 min: `POST /daily/<node>/preempt`; lb-sched requeues the jobs WITHOUT using up
+  an attempt (`preempted` count on the job, `error` says why, a `runs` row with no exit
+  code), purges the Nomad jobs and takes the laptop out of the pool, so the job goes
+  elsewhere; the watcher then TERM/CONT/KILLs anything left. The laptop returns to the
+  pool when the watcher says idle again (the job isn't barred from it for good).
+- **Thresholds** in `~/.config/lb/idle.json` (keys and defaults: `lb.idle.DEFAULTS`:
+  idle_after_s 600, poll_s 2, report_s 10, heavy_cpu_pct 40, heavy_for_s 30,
+  min_free_mem_gb 4, min_free_disk_gb 4, max_pause_s 1800, gpu_busy_pct 10, require_ac
+  true, bench_s 60). Free RAM on macOS = kern.memorystatus_level (what memory_pressure
+  prints) of hw.memsize; vm_stat's free+inactive undercounts.
+- **Testing without leaving the desk:** `~/.config/lb/idle-fake.json`, e.g.
+  `{"idle_s": 900}` (away), `{"idle_s": 0, "cpu_pct": 5}` (back, light),
+  `{"idle_s": 0, "cpu_pct": 95}` (heavy). Its keys override what is measured; reports
+  say "(fake)". Delete it afterwards.
+- **deb's extra rules.** Never while its GPU is busy (any CUDA process not ours, or
+  utilisation >= 10%): Fred's training wins. >= 4 GB RAM and disk free. Only lbs-
+  processes are signalled. Placement: `DAILY_BIAS_S` = 60 s added when ranking, so a
+  compute laptop wins a near tie. `--gpu` jobs still can't go there (no Nomad NVIDIA
+  plugin on deb).
+- **The Mac: opt-in only.** Jobs default to `--os linux`; only `--os darwin` or
+  `--os any` jobs may go there (`--arch arm64|amd64|any` too). The scheduler reads Nomad's
+  `kernel.name` and `cpu.arch`; build_job adds a `${attr.kernel.name}` constraint. No
+  systemd, so no hard CPU cap: jobs run `nice -n 10 taskpolicy -c utility`
+  (`~/.config/lb/job-qos` = `background` keeps them on the efficiency cores only), and
+  `caffeinate -i` holds off idle sleep while they run. deb's jobs are niced 10 too
+  (`~/.config/lb/job-nice`), on top of the usual CPUQuota cap.
+- **Speeds.** Benchmarked only while idle, by the watcher itself: the first time it is
+  idle with no jobs, `bench/bench.sh 60` (60 s sustained, not 300; macOS uses Homebrew's
+  OpenSSL 3), killed if Fred comes back, uploaded to lb-sched (`POST /bench/<node>`,
+  stored in /var/lib/lb-sched/bench/results-idle/, read after the repo's runs). Until then
+  `bench/estimated.txt` guesses 1.6 for both.
+- **Leases:** daily laptops can't be leased. `lb.shard` (SSH) never uses them by default.
+- `python3 -m lb.sched status` lists them last with `DAILY IDLE|ACTIVE|PAUSED|BLOCKED|
+  PREEMPTING|NO-REPORT: reason`; `GET /nodes` has `role`, `os`, `arch`, `in_pool`, `daily`.
 
 ### Whole-laptop leases (Fred, 2026-12-21)
 
