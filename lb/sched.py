@@ -419,6 +419,7 @@ EXIT_PAUSED = 76                # lb.submit's guard froze the job to disk (CRIU)
 PAUSE_MARK = "lb: paused for memory"
 PEAK_RE = re.compile(r"^lb: peak memory (\d+) MB", re.M)
 CPU_RE = re.compile(r"^lb: cpu (\d+) core-seconds over (\d+) s", re.M)   # ... and its average cores   # printed by lb.submit's guard at the end
+LEARNED_BOOKING = False         # OFF 22 Dec 00:30: possum, koala, emu hung (likely memory) under it
 REAL_MEM_HEADROOM_MB = 1024    # placement leaves this much of a laptop's measured free RAM untouched
 MEM_LEARN_MIN_RUNS = 3          # past successful runs of a kind before --mem is learned / checked
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
@@ -1033,10 +1034,10 @@ class Scheduler:
             if r["kind"] not in fits:
                 n_runs, peak = self.mem_peaks(r["kind"])
                 fits[r["kind"]] = max(256, int(peak * 1.25) + 128) if n_runs >= MEM_LEARN_MIN_RUNS else None
-            if fits[r["kind"]] and fits[r["kind"]] < j.mem and not j.exclusive:
+            if LEARNED_BOOKING and fits[r["kind"]] and fits[r["kind"]] < j.mem and not j.exclusive:
                 j.mem = fits[r["kind"]]
             self._book[r["id"]] = j.mem
-            if not j.exclusive and not j.gpu:
+            if LEARNED_BOOKING and not j.exclusive and not j.gpu:
                 ck = ("cpu", r["kind"])
                 if ck not in fits:
                     fits[ck] = self.cpu_fit(r["kind"], max((n.cores or n.cpu_total / 1000) for n in nodes) if nodes else 8)
