@@ -1,7 +1,8 @@
 # Wired Ethernet for compute laptops (USB 3 RTL8153 gigabit adapters, r8152).
 # Replaces /etc/netplan/90-lb-any-wired.yaml (the Wi-Fi file is never touched).
-# - matches any USB/wired NIC (en*), DHCP, optional: boot never waits for it
-# - route metric 100 < Wi-Fi's 600, so wired wins when present, Wi-Fi is fallback
+# - r8152 gigabit adapter: DHCP, optional, metric 100 < Wi-Fi's 600, so wired wins
+#   when present and Wi-Fi is the fallback
+# - any other wired link (phone tether): DHCP, optional, metric 700, never default
 # Validates with `netplan generate`; applies only if that succeeds. Run one
 # node at a time (serial: 1) and it checks Tailscale is still reachable.
 #
@@ -30,14 +31,26 @@
           network:
             version: 2
             ethernets:
-              any-wired:
+              # systemd-networkd uses the first matching file alphabetically, so
+              # the r8152 gigabit adapter gets "a-" and wins over the catch-all.
+              a-usb-gigabit:
+                match:
+                  driver: r8152
+                dhcp4: true
+                dhcp6: false
+                optional: true
+                dhcp4-overrides:
+                  route-metric: 100
+              # Anything else wired (phone USB tether, dock): works, but never
+              # beats Wi-Fi (600) for the default route.
+              z-other-wired:
                 match:
                   name: "en*"
                 dhcp4: true
                 dhcp6: false
                 optional: true
                 dhcp4-overrides:
-                  route-metric: 100
+                  route-metric: 700
       register: np
 
     - name: Validate (does not change the running network)

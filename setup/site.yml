@@ -299,9 +299,9 @@
       when: hub | default(false) | bool
       ansible.builtin.shell: >
         NOMAD_ADDR=http://{{ ts_ip }}:4646 nomad acl bootstrap -json
-        > /etc/nomad.d/bootstrap.json && chmod 600 /etc/nomad.d/bootstrap.json
+        > /etc/nomad-acl/bootstrap.json && chmod 600 /etc/nomad-acl/bootstrap.json
       args:
-        creates: /etc/nomad.d/bootstrap.json
+        creates: /etc/nomad-acl/bootstrap.json
 
     - name: VictoriaMetrics (usage metrics store, OTLP in, 90 days kept)
       when: hub | default(false) | bool

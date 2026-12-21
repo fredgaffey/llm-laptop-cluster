@@ -56,13 +56,22 @@
 
     # ACLs are on, so the new server needs a one-time bootstrap. The management
     # token stays on the server (root-only); `sudo jq -r .SecretID` reads it.
+    # Not in /etc/nomad.d: Nomad loads every .json there as config and would
+    # refuse to start on a root-only file.
+    - name: Folder for the ACL token
+      when: nomad_server | default(false) | bool
+      ansible.builtin.file:
+        path: /etc/nomad-acl
+        state: directory
+        mode: "0700"
+
     - name: Bootstrap Nomad ACLs once (token saved on the server)
       when: nomad_server | default(false) | bool
       ansible.builtin.shell: >
         NOMAD_ADDR=http://{{ ts_ip }}:4646 nomad acl bootstrap -json
-        > {{ nomad_config_dir }}/bootstrap.json && chmod 600 {{ nomad_config_dir }}/bootstrap.json
+        > /etc/nomad-acl/bootstrap.json && chmod 600 /etc/nomad-acl/bootstrap.json
       args:
-        creates: "{{ nomad_config_dir }}/bootstrap.json"
+        creates: "/etc/nomad-acl/bootstrap.json"
 
   handlers:
     - name: restart nomad
