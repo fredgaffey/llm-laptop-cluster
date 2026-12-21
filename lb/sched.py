@@ -662,12 +662,15 @@ class Scheduler:
         return out
 
     def logs(self, alloc_id: str, kind: str) -> str:
-        try:
-            b = self.nomad.raw("GET", f"/v1/client/fs/logs/{alloc_id}?task=main&type={kind}"
-                               f"&origin=end&offset={TAIL_BYTES}&plain=true", timeout=10)
-            return b.decode("utf-8", "replace")[-TAIL_BYTES:]
-        except Exception as e:
-            return f"(logs unavailable: {e})"
+        base = f"/v1/client/fs/logs/{alloc_id}?task=main&type={kind}&plain=true"
+        err = None
+        # The end of the log; if Nomad rejects an offset past a short file, read it all.
+        for q in (f"&origin=end&offset={TAIL_BYTES}", "&origin=start&offset=0"):
+            try:
+                return self.nomad.raw("GET", base + q, timeout=10).decode("utf-8", "replace")[-TAIL_BYTES:]
+            except Exception as e:
+                err = e
+        return f"(logs unavailable: {err})"
 
     def track(self, now: float) -> None:
         for r in self.db().execute("SELECT * FROM jobs WHERE state IN ('dispatched','running')").fetchall():
