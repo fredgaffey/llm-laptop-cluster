@@ -159,7 +159,7 @@ const ucol = () => st.price === "then" ? "usd_then" : "usd_now";
 
 function table(cols, rows, fmt) {
   return "<table><tr>" + cols.map(c => `<th>${esc(c)}</th>`).join("") + "</tr>" +
-    rows.map(r => "<tr>" + r.map((v, i) => `<td${typeof v === "string" && !/^[-$\d.,%≈ kMB–]*$/.test(v) ? ' style="text-align:left"' : ""}>${fmt ? fmt(cols[i], v) : esc(v)}</td>`).join("") + "</tr>").join("") + "</table>";
+    rows.map(r => "<tr>" + r.map((v, i) => `<td${typeof v === "string" && !/^[-$\d.,%≈× kMB–]*$/.test(v) ? ' style="text-align:left"' : ""}>${fmt ? fmt(cols[i], v) : esc(v)}</td>`).join("") + "</tr>").join("") + "</table>";
 }
 const cellFmt = (c, v) => c.startsWith("usd") ? money(v) : (typeof v === "number" && !["hour", "day"].includes(c)) ? num(v) : esc(v);
 
