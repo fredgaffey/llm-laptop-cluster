@@ -204,7 +204,7 @@ def machine_name() -> str:
         return os.environ["LB_NODE"]
     if sys.platform == "darwin":
         try:
-            return subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True,
+            return subprocess.run(["/usr/sbin/scutil", "--get", "LocalHostName"], capture_output=True,
                                   text=True, timeout=5).stdout.strip().lower() or socket.gethostname()
         except OSError:
             pass
