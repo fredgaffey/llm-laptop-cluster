@@ -133,8 +133,10 @@ RATIO_SUFFIX = "#vs-est"        # history rows: actual run / the job's --est, pe
 class History:
     """Run times per (kind, node), as an EWMA of seconds, plus run counts."""
 
-    def __init__(self, rows: dict[tuple[str, str], float] | None = None):
+    def __init__(self, rows: dict[tuple[str, str], float] | None = None,
+                 counts: dict[tuple[str, str], int] | None = None):
         self.rows = dict(rows or {})
+        self.counts = dict(counts or {})     # runs behind each row (unknown = treat as plenty)
 
     def add(self, kind: str, node: str, run_s: float) -> None:
         old = self.rows.get((kind, node))
@@ -156,10 +158,15 @@ def run_s(job: Job, node: Node, hist: History, speeds: dict[str, float]) -> floa
         # taken versus its own --est, per laptop. Mixed-size jobs of one kind then
         # each get their own estimate instead of one blurred average.
         r = hist.get(rkind, node.name)
+        n = hist.counts.get((rkind, node.name), 99)
         if r is None:
             seen = hist.others(rkind)
-            r = sum(x * speeds.get(n, 1.0) for n, x in seen) / len(seen) / node.speed
-        base = job.est_s * r
+            r = sum(x * speeds.get(nm, 1.0) for nm, x in seen) / len(seen) / node.speed
+            n = sum(hist.counts.get((rkind, nm), 99) for nm, _ in seen)
+        # Few runs behind the ratio: trust the job's own --est more (one short test
+        # run must not rescale a 7-hour job). Weight n/(n+3): 1 run = 25 %, 9 runs = 75 %.
+        w = n / (n + 3)
+        base = job.est_s * (w * r + (1 - w) / node.speed)
     elif own is not None:
         base = own
     else:
@@ -600,6 +607,8 @@ class Scheduler:
                 c.execute("ALTER TABLE jobs ADD COLUMN cpu_limit TEXT DEFAULT 'cores'")
             if "owner" not in cols:
                 c.execute("ALTER TABLE jobs ADD COLUMN owner TEXT")
+            if "why" not in cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN why TEXT")
             for col, decl in (("os", "TEXT DEFAULT 'linux'"), ("arch", "TEXT DEFAULT 'any'"),
                               ("preempted", "INT DEFAULT 0"), ("retries", "INT DEFAULT 0"),
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
@@ -627,8 +636,9 @@ class Scheduler:
         return self.db().execute(q, [*cols.values(), job_id, *where_states]).rowcount == 1
 
     def history(self) -> History:
-        return History({(r["kind"], r["node"]): r["run_s"]
-                        for r in self.db().execute("SELECT kind, node, run_s FROM history")})
+        rows = self.db().execute("SELECT kind, node, run_s, n FROM history").fetchall()
+        return History({(r["kind"], r["node"]): r["run_s"] for r in rows},
+                       {(r["kind"], r["node"]): r["n"] or 1 for r in rows})
 
     def learn(self, kind: str, node: str, run: float) -> None:
         c = self.db()
@@ -803,7 +813,8 @@ class Scheduler:
                 self.dispatch(r, d, opts)
             else:
                 self.update(d.job, ("queued",), estimate=json.dumps(est_dict(d.est)),
-                            estimates=opts, held_for=d.held_for)
+                            estimates=opts, held_for=d.held_for,
+                            why=self.why_waiting(r, d, all_nodes, nodes))
 
     def dispatch(self, r, d: Decision, opts: str) -> None:
         attempt = (r["attempts"] or 0) + 1
@@ -1032,7 +1043,7 @@ class Scheduler:
         if ok:
             for key, size in json.loads(r["needs"] or "{}").items():
                 self.db().execute("INSERT OR REPLACE INTO cache VALUES (?,?,?,?)", (r["node"], key, size, now))
-            self.update(r["id"], ("dispatched", "running"), state="done", exit_code=code or 0,
+            self.update(r["id"], ("dispatched", "running"), state="done", exit_code=code or 0, error=None,
                         started=started, finished=finished, run_s=wall, stdout_tail=out, stderr_tail=err,
                         alloc_id=alloc["ID"] if alloc else r["alloc_id"])
             log("done", r["id"], "on", r["node"], f"{wall:.1f}s" if wall is not None else "", "est", est.get("run"))
@@ -1508,6 +1519,36 @@ class Scheduler:
             except Exception as e:
                 log("lease tick", r["node"], e)
 
+    def why_waiting(self, r, d: Decision, all_nodes: list[Node], pool: list[Node]) -> str:
+        """One line for status/show: why this queued job has no laptop yet."""
+        j = job_from_row(r)
+        if d.options:
+            if d.held_for:
+                return f"booked on {d.held_for}, starts in ~{fmt_s(d.est.wait if d.est else None)}"
+            return "waiting for free cores/memory"
+        if j.gpu:
+            gpus = [n for n in all_nodes if n.gpu]
+            if not gpus:
+                return "no laptop with a GPU is reporting (deb's watcher down?)"
+            big = max(n.mem_total for n in gpus)
+            if j.mem > big:
+                return f"--mem {j.mem} > {big} MB, the most a GPU laptop allows: lower --mem"
+            g = gpus[0]
+            mine = self.db().execute("SELECT id FROM jobs WHERE gpu=1 AND node=? AND state IN "
+                                     "('dispatched','running')", (g.name,)).fetchone()
+            if mine:
+                return f"waiting for the GPU: {mine['id']} is using it (one GPU job at a time)"
+            rep = self.db().execute("SELECT report FROM daily WHERE node=?", (g.name,)).fetchone()
+            why = (json.loads(rep["report"] or "{}").get("gpu_why") if rep else None) or "GPU not free"
+            return f"waiting for the GPU on {g.name}: {why}"
+        fits = [n for n in all_nodes if j.mem <= n.mem_total and j.cpu <= n.cpu_total]
+        if not fits:
+            return (f"--mem {j.mem} / --cpu {j.cpu} fits no laptop (largest: "
+                    f"{max(n.mem_total for n in all_nodes)} MB, {max(n.cpu_total for n in all_nodes)} cpu)")
+        if not any(eligible(j, n) for n in all_nodes):
+            return "no laptop matches its --os/--arch/--daily or exit-75 exclusions"
+        return "its laptops are leased, in maintenance, or (Mac/deb) their user is around"
+
     def note_starved(self, decisions: list[Decision], rows: dict, now: float) -> None:
         """Pool full = a queued job, waiting over STARVED_S, that could not
         start now on any clean laptop (every option has a wait, or none fits)."""
@@ -1962,6 +2003,8 @@ def cmd_status(args) -> int:
         where = j.get("node") or (("->" + j["held_for"]) if j.get("held_for") else "")
         if j["state"] == "running" and j.get("started"):
             note = f"running {fmt_s(now - j['started'])}"
+        elif j["state"] == "queued" and j.get("why"):
+            note = j["why"][:70]
         elif j["state"] == "queued" and e:
             note = f"wait {fmt_s(e.get('wait'))} + move {fmt_s(e.get('transfer'))}"
         elif j["state"] in FINAL:

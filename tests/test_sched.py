@@ -335,5 +335,13 @@ class RatioToEstTest(unittest.TestCase):
         h.add("k", "a", 50.0)                   # blurred absolute average
         n = node("a", 1.0)
         self.assertAlmostEqual(run_s(job(est_s=30), n, h, {}), 60.0, delta=1)
-        self.assertAlmostEqual(run_s(job(est_s=600), n, h, {}), 1200.0, delta=1)
+        self.assertAlmostEqual(run_s(job(est_s=600), n, h, {}), 1200.0, delta=40)   # many runs: ~2x
         self.assertAlmostEqual(run_s(job(), n, h, {}), 50.0, delta=1)   # no --est: absolute
+
+    def test_one_short_run_barely_rescales_a_long_job(self):
+        from lb.sched import run_s, RATIO_SUFFIX
+        h = History({("k" + RATIO_SUFFIX, "a"): 0.22}, {("k" + RATIO_SUFFIX, "a"): 1})
+        # a 7.5 h job after one 10-min test that ran at 0.22x its --est:
+        # 25 % weight on the ratio -> ~0.8x, not 0.22x
+        got = run_s(job(est_s=27000), node("a", 1.0), h, {})
+        self.assertGreater(got, 0.75 * 27000)
