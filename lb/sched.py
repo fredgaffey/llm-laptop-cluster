@@ -391,6 +391,8 @@ LOAD_EVERY_S = 60              # load history: one sample per laptop a minute ..
 LOAD_KEEP_S = 90 * 86400       # ... kept 90 days (~1M small rows)
 EXIT_PAUSED = 76                # lb.submit's guard froze the job to disk (CRIU) for memory: resume it
 PAUSE_MARK = "lb: paused for memory"
+PEAK_RE = re.compile(r"^lb: peak memory (\d+) MB", re.M)   # printed by lb.submit's guard at the end
+MEM_LEARN_MIN_RUNS = 3          # past successful runs of a kind before --mem is learned / checked
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
 MAX_CANT_RUN = 4               # ... on at most this many laptops before giving up
 MIN_STEP_GAP_S = 1.0           # a POST /jobs wakes the loop early, but never more often than this
@@ -652,7 +654,8 @@ class Scheduler:
                               ("preempted", "INT DEFAULT 0"), ("retries", "INT DEFAULT 0"),
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"),
-                              ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0")):
+                              ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
+                              ("peak_mb", "INT")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -750,9 +753,23 @@ class Scheduler:
         timeout_s = num("timeout_s", None, 1, 10 * 365 * 86400, float)
         timeout_s = (min(timeout_s, TIMEOUT_MAX_S) if timeout_s
                      else default_timeout(est_s, bool(spec.get("gpu"))))
+        notes = []
+        mem = num("mem", 1024, 32, 1000000)
+        n_peaks, peak = self.mem_peaks(kind)
+        if n_peaks >= MEM_LEARN_MIN_RUNS:
+            fit = max(256, int(peak * 1.25) + 128)
+            if spec.get("mem_auto"):
+                mem = fit
+                notes.append(f"--mem {mem} MB learned from this kind's last {n_peaks} runs (peak {peak} MB)")
+            elif mem > 3 * peak + 512:
+                notes.append(f"booked --mem {mem} MB, but this kind peaked at {peak} MB over its last {n_peaks} "
+                             f"runs: --mem {fit} would let more jobs run at once")
+            elif mem < peak:
+                notes.append(f"this kind peaked at {peak} MB (last {n_peaks} runs), more than --mem {mem}: "
+                             "it may be paused or killed for memory")
         row = dict(id=job_id, name=name, kind=kind, state="queued",
                    priority=num("priority", 0, -100, 100), submitted=time.time(),
-                   cpu=num("cpu", 1000, 100, 200000), mem=num("mem", 1024, 32, 1000000),
+                   cpu=num("cpu", 1000, 100, 200000), mem=mem,
                    gpu=int(bool(spec.get("gpu"))), est_s=est_s, timeout_s=timeout_s,
                    origin=str(spec.get("origin") or "")[:64], battery_ok=int(bool(spec.get("battery_ok"))),
                    submitter=submitter, command=json.dumps(cmd), inputs=json.dumps(sizes("inputs")),
@@ -770,7 +787,14 @@ class Scheduler:
         with self.lock:
             nodes = list(self.nodes)
         ests = estimates(job_from_row(row), nodes, self.history(), time.time(), self.speeds) if nodes else []
-        return {"id": job_id, "state": "queued", "estimates": [est_dict(e) for e in ests]}
+        return {"id": job_id, "state": "queued", "estimates": [est_dict(e) for e in ests], "notes": notes}
+
+    def mem_peaks(self, kind: str) -> tuple[int, int]:
+        """(runs, highest peak MB) over this kind's last 10 successful runs."""
+        rows = [r[0] for r in self.db().execute(
+            "SELECT peak_mb FROM jobs WHERE kind=? AND state='done' AND peak_mb IS NOT NULL "
+            "ORDER BY finished DESC LIMIT 10", (kind,))]
+        return len(rows), max(rows, default=0)
 
     def cancel(self, job_id: str) -> dict | None:
         r = self.db().execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -1137,6 +1161,9 @@ class Scheduler:
             out = saved.get("stdout") if "stdout" in saved else self.logs(alloc["ID"], "stdout")
             err = saved.get("stderr") if "stderr" in saved else self.logs(alloc["ID"], "stderr")
         self.purge(r["nomad_id"])
+        peaks = [int(x) for x in PEAK_RE.findall(err or "")]
+        if peaks:
+            self.db().execute("UPDATE jobs SET peak_mb=MAX(COALESCE(peak_mb, 0), ?) WHERE id=?", (max(peaks), r["id"]))
         est = json.loads(r["estimate"] or "null") or {}
         wall = (finished - started) if (started and finished) else None
         if wall is not None:

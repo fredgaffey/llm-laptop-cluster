@@ -172,6 +172,23 @@ class ServiceTest(unittest.TestCase):
         est = json.loads(self.row(jid2)["estimates"])
         self.assertEqual({e["node"]: e["run"] for e in est}, {"fast": 10.0, "slow": 40.0})
 
+    def test_mem_learned_from_peaks(self):
+        for peak in (500, 800, 650):
+            jid = self.s.enqueue({"command": ["x"], "kind": "k", "mem": 4000}, "t")["id"]
+            self.s.db().execute("UPDATE jobs SET state='done', peak_mb=?, finished=? WHERE id=?", (peak, 1.0 * peak, jid))
+        self.s.db().commit()
+        auto = self.s.enqueue({"command": ["x"], "kind": "k", "mem": 1024, "mem_auto": True}, "t")
+        self.assertEqual(self.row(auto["id"])["mem"], int(800 * 1.25) + 128)
+        self.assertIn("learned", auto["notes"][0])
+        big = self.s.enqueue({"command": ["x"], "kind": "k", "mem": 9000}, "t")
+        self.assertEqual(self.row(big["id"])["mem"], 9000)
+        self.assertIn("peaked at 800 MB", big["notes"][0])
+        fresh = self.s.enqueue({"command": ["x"], "kind": "new", "mem": 1024, "mem_auto": True}, "t")
+        self.assertEqual((self.row(fresh["id"])["mem"], fresh["notes"]), (1024, []))
+
+    def test_peak_recorded_from_guard_line(self):
+        self.assertEqual(sched.PEAK_RE.findall("x\nlb: peak memory 812 MB (booked 4000 MB)\n"), ["812"])
+
     def test_failure_retries_elsewhere_then_fails(self):
         jid = self.s.enqueue({"command": ["false"], "est_s": 100, "retries": 1}, "tester")["id"]
         self.s.step()

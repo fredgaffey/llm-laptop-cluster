@@ -288,6 +288,7 @@ fi
 kill "$w" 2>/dev/null
 [ -n "$S" ] && { sleep 1.2; wait "$t1" "$t2" 2>/dev/null; }
 for p in $(cat "$C/cgroup.procs" 2>/dev/null); do [ "$p" = $$ ] || kill -KILL "$p" 2>/dev/null; done
+pk=$(cat "$C/memory.peak" 2>/dev/null) && [ -n "$pk" ] && echo "lb: peak memory $((pk / 1048576)) MB (booked @MEM@ MB)" >&2
 if [ -n "$S" ] && [ -f "$S/paused" ]; then
   echo "lb: paused for memory: used more than its --mem @MEM@ MB; snapshot of $(du -sh "$S/img" | cut -f1) taken at $(cat "$S/when"), resumes on this laptop with more memory" >&2
   exit @PAUSED@
@@ -451,7 +452,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--priority", type=int, default=0)
     ap.add_argument("--needs", action="append", default=[], metavar="KEY:BYTES")
     ap.add_argument("--cpu", type=int, default=1000)
-    ap.add_argument("--mem", type=int, default=1024)
+    ap.add_argument("--mem", type=int, default=None,
+                    help="MB to book (default: learned from this kind's past peaks, else 1024)")
     ap.add_argument("--node", metavar="LAPTOP",
                     help="run only on this laptop (repro/debugging of a host-specific bug); "
                          "it waits for that laptop, never runs elsewhere")
@@ -504,7 +506,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--gpu needs the scheduler (it checks deb's GPU is free): drop --direct")
     if args.direct:
         nomad = Nomad()
-        job = build_job(name=name, command=command, origin=origin, cpu=args.cpu, mem=args.mem,
+        job = build_job(name=name, command=command, origin=origin, cpu=args.cpu, mem=args.mem or 1024,
                         gpu=args.gpu, inputs=args.input, battery_ok=args.battery_ok,
                         held=bytes_by_node(whereis(args.input)),
                         cpu_limit=None if args.no_cpu_limit else args.cpu / 1000, os=args.os)
@@ -519,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
     timeout_s = sched.parse_duration(args.timeout) if args.timeout else None
     sizes, holders = input_info(args.input) if args.input else ({}, {})
     spec = {"name": name, "kind": args.kind or name, "command": command, "cpu": args.cpu,
-            "mem": args.mem, "gpu": args.gpu, "priority": args.priority, "est_s": args.est,
+            "mem": args.mem or 1024, "mem_auto": args.mem is None, "gpu": args.gpu, "priority": args.priority, "est_s": args.est,
             "origin": origin, "battery_ok": args.battery_ok, "inputs": sizes,
             "input_nodes": holders, "needs": needs,
             "cpu_limit": None if args.no_cpu_limit else "cores",
@@ -531,6 +533,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     res = sched.api("POST", "/jobs", spec)
     print(f"queued {res['id']}")
+    for note in res.get("notes", []):
+        print(f"  note: {note}")
     for e in res.get("estimates", [])[:3]:
         print(f"  {e['node']:<8} finish ~{sched.fmt_s(e['finish'])} "
               f"(wait {sched.fmt_s(e['wait'])} + move {sched.fmt_s(e['transfer'])} + run {sched.fmt_s(e['run'])})")
