@@ -2,7 +2,7 @@
 # its --mem to disk and lb-sched resume it with more memory (instead of killing it).
 # Ubuntu 24.04 has no criu package: use the CRIU project's PPA. criu runs as fred
 # with two file capabilities (no root).
-- hosts: compute
+- hosts: linux
   become: true
   tasks:
     - name: CRIU PPA
