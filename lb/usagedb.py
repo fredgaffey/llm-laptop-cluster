@@ -96,6 +96,7 @@ GROUPS = {
     "hour": "CAST(ts / 3600 AS INT) * 3600",
     "day": "date(ts, 'unixepoch', 'localtime')",
     "week": "strftime('%Y-W%W', ts, 'unixepoch', 'localtime')",
+    "month": "strftime('%Y-%m', ts, 'unixepoch', 'localtime')",
     "family": "CASE WHEN model LIKE '%opus%' THEN 'Opus' WHEN model LIKE '%sonnet%' THEN 'Sonnet' "
               "WHEN model LIKE '%haiku%' THEN 'Haiku' WHEN model LIKE '%fable%' THEN 'Fable' ELSE 'Other' END",
     "model": "model", "machine": "machine", "project": "project", "session": "session",
