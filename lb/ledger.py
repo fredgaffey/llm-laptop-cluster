@@ -40,6 +40,7 @@ import argparse
 import json
 import os
 import secrets
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -114,6 +115,12 @@ class Store:
             CREATE TABLE IF NOT EXISTS node_samples(
                 name TEXT, ts REAL, data TEXT);
             CREATE INDEX IF NOT EXISTS node_samples_ts ON node_samples(ts);
+            CREATE TABLE IF NOT EXISTS tokens(
+                machine TEXT, ts_from REAL, ts_to REAL, data TEXT);
+            CREATE INDEX IF NOT EXISTS tokens_ts ON tokens(ts_to);
+            CREATE TABLE IF NOT EXISTS tracker(
+                ts REAL PRIMARY KEY, session REAL, weekly REAL, session_resets TEXT,
+                weekly_resets TEXT, note TEXT, data TEXT);
             CREATE TABLE IF NOT EXISTS slots(
                 id TEXT PRIMARY KEY, holder TEXT, project TEXT, account TEXT,
                 acquired REAL, expires REAL);
@@ -190,6 +197,104 @@ class Store:
 
 # ---------------------------------------------------------------- pacing
 def _node_methods():
+    # ------------------------------------------------ tokens and plan size
+    def add_tokens(self, machine: str, body: dict) -> None:
+        with self.lock:
+            self.db.execute("INSERT INTO tokens VALUES (?,?,?,?)",
+                            (machine, float(body["from"]), float(body["to"]), json.dumps(body.get("by_model") or {})))
+            self.db.commit()
+
+    def import_tracker(self, lines: list[str]) -> int:
+        """readings.jsonl of ~/junkcode/usage-tracker (Oct-Dec 2026, Mac-only token counts)."""
+        import datetime as dt
+        n = 0
+        with self.lock:
+            for line in lines:
+                try:
+                    r = json.loads(line)
+                    ts = dt.datetime.fromisoformat(r["at"].replace("Z", "+00:00")).timestamp()
+                except (ValueError, KeyError):
+                    continue
+                cur = self.db.execute(
+                    "INSERT OR IGNORE INTO tracker VALUES (?,?,?,?,?,?,?)",
+                    (ts, r.get("session"), r.get("weekly"), r.get("sessionResets"), r.get("weeklyResets"),
+                     r.get("note"), json.dumps(r.get("tokensSincePrev") or {})))
+                n += cur.rowcount
+            self.db.commit()
+        return n
+
+    @staticmethod
+    def _sum(by_model: dict) -> dict:
+        t = {"total": 0, "output": 0, "messages": 0}
+        for b in by_model.values():
+            t["total"] += sum(b.get(k, 0) for k in ("input", "cacheWrite", "cacheRead", "output"))
+            t["output"] += b.get("output", 0)
+            t["messages"] += b.get("messages", 0)
+        return t
+
+    def plan(self, account: str) -> list[dict]:
+        """Per week: how much of the weekly limit was used and what it cost in tokens,
+        so tokens per 1% (the real size of the plan) can be watched week by week.
+        Old weeks come from the tracker (Mac tokens only); new ones from the ledger
+        readings plus every machine's token reports."""
+        import datetime as dt
+        weeks: dict[str, dict] = {}
+        rows = self.db.execute("SELECT ts, weekly, data FROM tracker ORDER BY ts").fetchall()
+        prev = None
+        for ts, weekly, data in rows:
+            if weekly is None:
+                continue
+            if prev is not None and weekly >= prev and ts - prev_ts < 6 * 3600:
+                wk = dt.datetime.fromtimestamp(ts).strftime("%G-W%V")
+                w = weeks.setdefault(wk, {"week": wk, "pct": 0.0, "total": 0, "output": 0, "machines": "Mac only",
+                                          "start": ts, "end": ts, "source": "tracker"})
+                t = self._sum(json.loads(data or "{}"))
+                w["pct"] += weekly - prev
+                w["total"] += t["total"]
+                w["output"] += t["output"]
+                w["end"] = ts
+            prev, prev_ts = weekly, ts
+        # ledger era: per weekly window
+        for reset, lo, hi, t0, t1 in self.db.execute(
+                "SELECT week_reset, MIN(week_pct), MAX(week_pct), MIN(ts), MAX(ts) FROM readings "
+                "WHERE account=? AND week_pct IS NOT NULL GROUP BY week_reset ORDER BY week_reset", (account,)):
+            toks = {"total": 0, "output": 0}
+            machines = set()
+            for m, data in self.db.execute("SELECT machine, data FROM tokens WHERE ts_to > ? AND ts_to <= ?", (t0, t1)):
+                s_ = self._sum(json.loads(data or "{}"))
+                toks["total"] += s_["total"]
+                toks["output"] += s_["output"]
+                machines.add(m)
+            wk = dt.datetime.fromtimestamp(reset - 86400).strftime("%G-W%V") if reset else "?"
+            weeks["L" + str(reset)] = {"week": wk, "pct": (hi or 0) - (lo or 0), "total": toks["total"],
+                                       "output": toks["output"], "machines": ", ".join(sorted(machines)) or "none yet",
+                                       "start": t0, "end": t1, "source": "ledger", "resets_at": reset}
+        out = []
+        for w in weeks.values():
+            if w["pct"] >= 1:
+                w["tokens_per_pct"] = round(w["total"] / w["pct"]) if w["total"] else None
+                w["output_per_pct"] = round(w["output"] / w["pct"]) if w["output"] else None
+                w["weekly_budget_total"] = w["tokens_per_pct"] * 100 if w["tokens_per_pct"] else None
+                w["weekly_budget_output"] = w["output_per_pct"] * 100 if w["output_per_pct"] else None
+            out.append(w)
+        return sorted(out, key=lambda w: w["start"])
+
+    def usage_log(self, account: str, since: float) -> dict:
+        tr = [list(r) for r in self.db.execute(
+            "SELECT ts, session, weekly, note FROM tracker WHERE ts >= ? ORDER BY ts", (since,))]
+        rd = [list(r) for r in self.db.execute(
+            "SELECT ts, five_pct, week_pct, source, agents FROM readings WHERE account=? AND ts >= ? ORDER BY ts",
+            (account, since))]
+        tk = {}
+        for m, t1, data in self.db.execute("SELECT machine, ts_to, data FROM tokens WHERE ts_to >= ?", (since,)):
+            hour = int(t1 // 3600 * 3600)
+            s_ = self._sum(json.loads(data or "{}"))
+            k = (m, hour)
+            b = tk.setdefault(k, {"machine": m, "hour": hour, "total": 0, "output": 0, "messages": 0})
+            for f in ("total", "output", "messages"):
+                b[f] += s_[f]
+        return {"tracker": tr, "readings": rd, "tokens_hourly": sorted(tk.values(), key=lambda b: b["hour"])}
+
     def add_node(self, snap: dict, now: float) -> None:
         with self.lock, self.db:
             self.db.execute("INSERT INTO node_samples VALUES(?,?,?)",
@@ -461,6 +566,12 @@ def make_handler(ledger: Ledger):
                 return self._send(200, {"claims": ledger.store.claims(now)})
             if u.path == "/slots":
                 return self._send(200, {"slots": ledger.store.live_slots(now)})
+            if u.path == "/plan":
+                return self._send(200, {a["name"]: ledger.store.plan(a["name"]) for a in ledger.accounts})
+            if u.path == "/usage-log":
+                days = float(parse_qs(u.query).get("days", ["120"])[0])
+                return self._send(200, {a["name"]: ledger.store.usage_log(a["name"], now - days * 86400)
+                                        for a in ledger.accounts})
             if u.path == "/history":
                 hours = float(parse_qs(u.query).get("hours", ["6"])[0])
                 return self._send(200, {a["name"]: ledger.store.history(a["name"], now - hours * 3600)
@@ -495,6 +606,13 @@ def make_handler(ledger: Ledger):
                     return self._send(400, {"error": "need name"})
                 ledger.store.add_node(body, now)
                 return self._send(200, {"ok": True})
+            if p == "/tokens":
+                if not isinstance(body.get("machine"), str) or "from" not in body:
+                    return self._send(400, {"error": "need machine, from, to, by_model"})
+                ledger.store.add_tokens(body["machine"][:40], body)
+                return self._send(200, {"ok": True})
+            if p == "/import-tracker":
+                return self._send(200, {"imported": ledger.store.import_tracker(body.get("lines") or [])})
             if p == "/report":
                 r = parse_event(body.get("event", {}))
                 if not r or body.get("account") not in {a["name"] for a in ledger.accounts}:
@@ -524,7 +642,18 @@ def reporter(url: str, every: int, token: str) -> None:
     """Probe here (this machine has a Claude login) and send readings to the hub."""
     import urllib.request
     url = url.rstrip("/")
+    machine = socket.gethostname().split(".")[0]
     while True:
+        try:
+            from lb import tokens as _tok
+            t = _tok.scan()
+            if not t.get("first"):
+                req = urllib.request.Request(f"{url}/tokens", method="POST",
+                                             data=json.dumps(dict(t, machine=machine)).encode(),
+                                             headers={"Content-Type": "application/json", "X-LB-Token": token})
+                urllib.request.urlopen(req, timeout=10).read()
+        except Exception as e:
+            print(f"tokens report failed: {e}", flush=True)
         for a in load_accounts():
             try:
                 with urllib.request.urlopen(f"{url}/usage", timeout=10) as r:

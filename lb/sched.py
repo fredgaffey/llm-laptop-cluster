@@ -1658,7 +1658,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
-        if method == "GET" and parts[:1] in (["usage"], ["slots"], ["claims"]) or \
+        if method == "GET" and parts[:1] in (["usage"], ["slots"], ["claims"], ["plan"], ["usage-log"]) or \
                 (method == "GET" and parts == ["usage-history"]):
             # Claude plan usage, from lb-ledger on this machine (:7480): one address for agents.
             path = "/history" if parts == ["usage-history"] else url.path
