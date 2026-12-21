@@ -21,6 +21,9 @@ STATE = os.path.expanduser("~/.cache/lb/tokens-state.json")
 FIELDS = ("input", "cacheWrite", "cacheRead", "output", "messages")
 
 
+from lb.prices import message_usd
+
+
 def family(model: str) -> str:
     m = (model or "").lower()
     for f in ("opus", "sonnet", "haiku", "fable"):
@@ -43,7 +46,7 @@ def _parse_ts(s: str) -> float | None:
 
 
 def scan(since: float | None = None, dry_run: bool = False) -> dict:
-    """{"from": t0, "to": now, "by_model": {family: {input, cacheWrite, cacheRead, output, messages}}}."""
+    """{"from": t0, "to": now, "by_model": {model id: {input, cacheWrite, cacheRead, output, messages, usd}}}."""
     try:
         st = json.load(open(STATE))
     except (OSError, ValueError):
@@ -96,12 +99,22 @@ def scan(since: float | None = None, dry_run: bool = False) -> dict:
                 continue
             seen_set.add(mid)
             seen.append(mid)
-            b = out.setdefault(family(msg.get("model", "")), dict.fromkeys(FIELDS, 0))
-            b["input"] += u.get("input_tokens") or 0
-            b["cacheWrite"] += u.get("cache_creation_input_tokens") or 0
-            b["cacheRead"] += u.get("cache_read_input_tokens") or 0
-            b["output"] += u.get("output_tokens") or 0
+            model = (msg.get("model") or "other").lower()
+            b = out.setdefault(model, {**dict.fromkeys(FIELDS, 0), "usd": 0.0})
+            inp = u.get("input_tokens") or 0
+            cw = u.get("cache_creation_input_tokens") or 0
+            cc = u.get("cache_creation") or {}
+            cw1h = cc.get("ephemeral_1h_input_tokens") or 0
+            cr = u.get("cache_read_input_tokens") or 0
+            o = u.get("output_tokens") or 0
+            b["input"] += inp
+            b["cacheWrite"] += cw
+            b["cacheRead"] += cr
+            b["output"] += o
             b["messages"] += 1
+            # API-equivalent value, priced per message (model version, 1 h cache
+            # writes, Haiku 5.5's long-prompt rate all depend on the message)
+            b["usd"] = round(b["usd"] + message_usd(model, inp, max(cw - cw1h, 0), cw1h, cr, o), 6)
     if not dry_run:
         os.makedirs(os.path.dirname(STATE), exist_ok=True)
         tmp = STATE + ".tmp"

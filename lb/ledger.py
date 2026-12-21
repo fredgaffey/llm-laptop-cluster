@@ -240,11 +240,16 @@ def _node_methods():
 
     @staticmethod
     def _sum(by_model: dict) -> dict:
-        t = {"total": 0, "output": 0, "messages": 0}
-        for b in by_model.values():
+        """Totals of a {model: bucket} report, including its API-equivalent USD
+        (exact per-message sums when the reporter sent them; else priced here)."""
+        from lb.prices import bucket_usd
+        t = {"total": 0, "output": 0, "messages": 0, "usd": 0.0}
+        for model, b in by_model.items():
             t["total"] += sum(b.get(k, 0) for k in ("input", "cacheWrite", "cacheRead", "output"))
             t["output"] += b.get("output", 0)
             t["messages"] += b.get("messages", 0)
+            t["usd"] += bucket_usd(model, b)
+        t["usd"] = round(t["usd"], 4)
         return t
 
     def plan(self, account: str) -> list[dict]:
@@ -264,28 +269,30 @@ def _node_methods():
             # are skipped rather than summed.)
             if prev is not None and 0 <= weekly - prev <= 5 and ts - prev_ts <= 3600:
                 wk = dt.datetime.fromtimestamp(ts).strftime("%G-W%V")
-                w = weeks.setdefault(wk, {"week": wk, "pct": 0.0, "total": 0, "output": 0, "machines": "Mac only",
+                w = weeks.setdefault(wk, {"week": wk, "pct": 0.0, "total": 0, "output": 0, "usd": 0.0, "machines": "Mac only",
                                           "start": ts, "end": ts, "source": "tracker"})
                 t = self._sum(json.loads(data or "{}"))
                 w["pct"] += weekly - prev
                 w["total"] += t["total"]
                 w["output"] += t["output"]
+                w["usd"] += t["usd"]
                 w["end"] = ts
             prev, prev_ts = weekly, ts
         # ledger era: per weekly window
         for reset, lo, hi, t0, t1 in self.db.execute(
                 "SELECT week_reset, MIN(week_pct), MAX(week_pct), MIN(ts), MAX(ts) FROM readings "
                 "WHERE account=? AND week_pct IS NOT NULL GROUP BY week_reset ORDER BY week_reset", (account,)):
-            toks = {"total": 0, "output": 0}
+            toks = {"total": 0, "output": 0, "usd": 0.0}
             machines = set()
             for m, data in self.db.execute("SELECT machine, data FROM tokens WHERE ts_to > ? AND ts_to <= ?", (t0, t1)):
                 s_ = self._sum(json.loads(data or "{}"))
                 toks["total"] += s_["total"]
                 toks["output"] += s_["output"]
+                toks["usd"] += s_["usd"]
                 machines.add(m)
             wk = dt.datetime.fromtimestamp(reset - 86400).strftime("%G-W%V") if reset else "?"
             weeks["L" + str(reset)] = {"week": wk, "pct": (hi or 0) - (lo or 0), "total": toks["total"],
-                                       "output": toks["output"], "machines": ", ".join(sorted(machines)) or "none yet",
+                                       "output": toks["output"], "usd": toks["usd"], "machines": ", ".join(sorted(machines)) or "none yet",
                                        "start": t0, "end": t1, "source": "ledger", "resets_at": reset}
         out = []
         for w in weeks.values():
@@ -294,6 +301,10 @@ def _node_methods():
                 w["output_per_pct"] = round(w["output"] / w["pct"]) if w["output"] else None
                 w["weekly_budget_total"] = w["tokens_per_pct"] * 100 if w["tokens_per_pct"] else None
                 w["weekly_budget_output"] = w["output_per_pct"] * 100 if w["output_per_pct"] else None
+                # API-equivalent value: comparable across model mixes (the main measure)
+                w["usd"] = round(w.get("usd") or 0, 2)
+                w["usd_per_pct"] = round(w["usd"] / w["pct"], 2) if w["usd"] else None
+                w["weekly_budget_usd"] = round(w["usd_per_pct"] * 100) if w["usd_per_pct"] else None
             out.append(w)
         return sorted(out, key=lambda w: w["start"])
 
@@ -308,9 +319,10 @@ def _node_methods():
             hour = int(t1 // 3600 * 3600)
             s_ = self._sum(json.loads(data or "{}"))
             k = (m, hour)
-            b = tk.setdefault(k, {"machine": m, "hour": hour, "total": 0, "output": 0, "messages": 0})
-            for f in ("total", "output", "messages"):
+            b = tk.setdefault(k, {"machine": m, "hour": hour, "total": 0, "output": 0, "messages": 0, "usd": 0.0})
+            for f in ("total", "output", "messages", "usd"):
                 b[f] += s_[f]
+            b["usd"] = round(b["usd"], 4)
         return {"tracker": tr, "readings": rd, "tokens_hourly": sorted(tk.values(), key=lambda b: b["hour"])}
 
     def add_node(self, snap: dict, now: float) -> None:
