@@ -12,6 +12,9 @@ over HTTP in milliseconds:
     POST /slots/renew            {"slot_id"}   (every minute; leases last LEASE s)
     POST /slots/release          {"slot_id"}
     POST /report                 {"account", "event"}: a rate_limit_event seen elsewhere
+    POST /claims                 {"holder", "agents", "project"}: agent count without
+                                 leases (like claims.json); expires after CLAIM_TTL s
+    GET  /claims                 current claims
 
 Reads are open to the tailnet. Writes need the header X-LB-Token (the token
 is in ~/.config/lb/ledger.token on each machine).
@@ -40,6 +43,8 @@ LEASE = 120
 NO_NEW_AT = 90.0     # % of the 5-hour window: no new agents
 STOP_AT = 97.0       # %: running agents finish their step and stop
 MAX_SLOTS = 8        # hard ceiling whatever the maths says
+CLAIM_TTL = 900      # a claim not refreshed for 15 min no longer counts
+PRIOR_PER_AGENT = 8.0  # %/h per agent until the data says otherwise (hub, 2026-12-21: 6-10)
 
 
 # ---------------------------------------------------------------- readings
@@ -87,23 +92,47 @@ class Store:
                 account TEXT, ts REAL, five_pct REAL, five_reset INTEGER,
                 week_pct REAL, week_reset INTEGER, source TEXT);
             CREATE INDEX IF NOT EXISTS readings_acct_ts ON readings(account, ts);
+            CREATE TABLE IF NOT EXISTS claims(
+                holder TEXT PRIMARY KEY, agents INTEGER, project TEXT, updated REAL);
             CREATE TABLE IF NOT EXISTS slots(
                 id TEXT PRIMARY KEY, holder TEXT, project TEXT, account TEXT,
                 acquired REAL, expires REAL);
         """)
-
-    def add_reading(self, account: str, r: dict, ts: float, source: str) -> None:
-        f, w = r.get("five_hour", {}), r.get("seven_day", {})
-        with self.lock:
-            self.db.execute("INSERT INTO readings VALUES (?,?,?,?,?,?,?)",
-                            (account, ts, f.get("pct"), f.get("resets_at"),
-                             w.get("pct"), w.get("resets_at"), source))
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(readings)")]
+        if "agents" not in cols:
+            self.db.execute("ALTER TABLE readings ADD COLUMN agents INTEGER")
             self.db.commit()
+
+    def add_reading(self, account: str, r: dict, ts: float, source: str, agents: int | None = None) -> None:
+        f, w = r.get("five_hour", {}), r.get("seven_day", {})
+        if agents is None:
+            agents = self.agents(ts)
+        with self.lock:
+            self.db.execute("INSERT INTO readings (account, ts, five_pct, five_reset, week_pct, week_reset, source, agents)"
+                            " VALUES (?,?,?,?,?,?,?,?)",
+                            (account, ts, f.get("pct"), f.get("resets_at"),
+                             w.get("pct"), w.get("resets_at"), source, agents))
+            self.db.commit()
+
+    def set_claim(self, holder: str, agents: int, project: str, now: float) -> None:
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO claims VALUES (?,?,?,?)", (holder, agents, project, now))
+            self.db.commit()
+
+    def claims(self, now: float) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute("SELECT holder, agents, project, updated FROM claims WHERE updated >= ?",
+                                   (now - CLAIM_TTL,)).fetchall()
+        return [dict(zip(("holder", "agents", "project", "updated"), r)) for r in rows]
+
+    def agents(self, now: float) -> int:
+        """Running agents: leased slots plus claimed counts."""
+        return len(self.live_slots(now)) + sum(c["agents"] for c in self.claims(now))
 
     def history(self, account: str, since: float) -> list[tuple]:
         with self.lock:
             return self.db.execute(
-                "SELECT ts, five_pct, five_reset, week_pct, week_reset FROM readings "
+                "SELECT ts, five_pct, five_reset, week_pct, week_reset, agents FROM readings "
                 "WHERE account=? AND ts>=? ORDER BY ts", (account, since)).fetchall()
 
     def latest(self, account: str):
@@ -152,8 +181,43 @@ def recent_rate(hist: list[tuple], now: float, window: float = 1800) -> float | 
     return round((p1 - p0) / ((t1 - t0) / 3600), 1)
 
 
+def fit_rate_model(hist: list[tuple], min_span: float = 300) -> tuple[float, float] | None:
+    """Fit %/h = base + per_agent * agents from consecutive readings.
+
+    base is the fixed cost of parent and interactive sessions (an orchestrator
+    re-reading a huge context every turn); per_agent is what each agent adds.
+    Uses intervals of >= min_span s inside the current 5-hour window. If the
+    agent count hardly varied, per_agent falls back to PRIOR_PER_AGENT.
+    """
+    if not hist:
+        return None
+    cur = hist[-1][2]
+    pts = [(h[0], h[1], h[5] or 0) for h in hist if h[2] == cur and h[1] is not None]
+    xs, ys = [], []
+    i = 0
+    while i < len(pts) - 1:
+        j = i + 1
+        while j < len(pts) and pts[j][0] - pts[i][0] < min_span:
+            j += 1
+        if j >= len(pts):
+            break
+        (t0, p0, a0), (t1, p1, a1) = pts[i], pts[j]
+        xs.append((a0 + a1) / 2)
+        ys.append((p1 - p0) / ((t1 - t0) / 3600))
+        i = j
+    if not xs:
+        return None
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    var = sum((x - mx) ** 2 for x in xs)
+    per = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / var if var >= 0.5 * n and n >= 3 else PRIOR_PER_AGENT
+    per = max(per, 1.0)  # an agent never makes usage go down
+    base = max(my - per * mx, 0.0)
+    return round(base, 1), round(per, 1)
+
+
 def advice(five_pct: float | None, five_reset: int | None, rate: float | None,
-           slots_held: int, now: float) -> dict:
+           slots_held: int, now: float, model: tuple[float, float] | None = None) -> dict:
     """Same rules as the ~/usage-coord protocol, computed once, centrally."""
     if five_pct is None:
         return {"new_agents_ok": False, "stop_now": False, "target_slots": 0, "why": "no reading yet"}
@@ -165,15 +229,23 @@ def advice(five_pct: float | None, five_reset: int | None, rate: float | None,
     if five_pct >= NO_NEW_AT:
         return {"new_agents_ok": False, "stop_now": False, "target_slots": slots_held,
                 "needed_pct_per_h": needed, "recent_pct_per_h": rate, "why": f"at {five_pct}% (no new at {NO_NEW_AT}%)"}
-    if rate and rate > 0 and slots_held > 0 and needed is not None:
+    if model and needed is not None:
+        base, per = model
+        target = int(min(MAX_SLOTS, max(0, (needed - base) / per)))
+        why = (f"need {needed}%/h; base {base}%/h (parent/interactive sessions) "
+               f"+ {per}%/h per agent")
+    elif rate and rate > 0 and slots_held > 0 and needed is not None:
         per_slot = rate / slots_held
         target = int(min(MAX_SLOTS, max(1, needed / per_slot)))
         why = f"need {needed}%/h, running {rate}%/h with {slots_held} slots"
     else:
         target = min(MAX_SLOTS, max(slots_held, 2))
         why = "not enough history to calibrate yet"
-    return {"new_agents_ok": slots_held < target, "stop_now": False, "target_slots": target,
-            "needed_pct_per_h": needed, "recent_pct_per_h": rate, "why": why}
+    out = {"new_agents_ok": slots_held < target, "stop_now": False, "target_slots": target,
+           "agents_now": slots_held, "needed_pct_per_h": needed, "recent_pct_per_h": rate, "why": why}
+    if model:
+        out["model"] = {"base_pct_per_h": model[0], "per_agent_pct_per_h": model[1]}
+    return out
 
 
 # ---------------------------------------------------------------- service
@@ -183,7 +255,7 @@ class Ledger:
 
     def usage(self, now: float) -> dict:
         slots = self.store.live_slots(now)
-        out = {"now": now, "accounts": {}, "slots_held": len(slots)}
+        out = {"now": now, "accounts": {}, "slots_held": len(slots), "claims": self.store.claims(now)}
         for a in self.accounts:
             row = self.store.latest(a["name"])
             if not row:
@@ -191,12 +263,14 @@ class Ledger:
                 continue
             ts, fp, fr, wp, wr, src = row
             rate = recent_rate(self.store.history(a["name"], now - 1800), now)
-            held = sum(1 for s in slots if s["account"] == a["name"])
+            model = fit_rate_model(self.store.history(a["name"], now - 5 * 3600))
+            held = self.store.agents(now) if len(self.accounts) == 1 else \
+                sum(1 for s in slots if s["account"] == a["name"])
             out["accounts"][a["name"]] = {
                 "five_hour": {"pct": fp, "resets_at": fr},
                 "seven_day": {"pct": wp, "resets_at": wr},
                 "read_at": ts, "age_s": round(now - ts), "source": src,
-                "advice": advice(fp, fr, rate, held, now)}
+                "advice": advice(fp, fr, rate, held, now, model)}
         return out
 
     def pick_account(self, now: float) -> str | None:
@@ -211,12 +285,11 @@ class Ledger:
         return best
 
     def acquire(self, holder: str, project: str, now: float) -> dict:
-        slots = self.store.live_slots(now)
         acct = self.pick_account(now)
         if not acct:
             return {"granted": False, "why": "no account below the no-new-agents line"}
         u = self.usage(now)["accounts"][acct]["advice"]
-        held = sum(1 for s in slots if s["account"] == acct)
+        held = u["agents_now"]
         if held >= u["target_slots"]:
             return {"granted": False, "why": f"pool full: {held}/{u['target_slots']} ({u['why']})"}
         s = {"slot_id": secrets.token_hex(6), "holder": holder, "project": project,
@@ -243,6 +316,8 @@ def make_handler(ledger: Ledger):
             now = time.time()
             if u.path == "/usage":
                 return self._send(200, ledger.usage(now))
+            if u.path == "/claims":
+                return self._send(200, {"claims": ledger.store.claims(now)})
             if u.path == "/slots":
                 return self._send(200, {"slots": ledger.store.live_slots(now)})
             if u.path == "/history":
@@ -267,6 +342,13 @@ def make_handler(ledger: Ledger):
                 return self._send(200, {"ok": ledger.store.renew(body.get("slot_id", ""), now + LEASE)})
             if p == "/slots/release":
                 return self._send(200, {"ok": ledger.store.release(body.get("slot_id", ""))})
+            if p == "/claims":
+                try:
+                    agents = int(body["agents"])
+                except (KeyError, TypeError, ValueError):
+                    return self._send(400, {"error": "need holder and integer agents"})
+                ledger.store.set_claim(body.get("holder", "?"), agents, body.get("project", ""), now)
+                return self._send(200, {"ok": True, "agents_total": ledger.store.agents(now)})
             if p == "/report":
                 r = parse_event(body.get("event", {}))
                 if not r or body.get("account") not in {a["name"] for a in ledger.accounts}:

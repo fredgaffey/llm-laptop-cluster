@@ -1,6 +1,6 @@
 import unittest
 
-from lb.ledger import LEASE, Ledger, Store, advice, parse_event, recent_rate
+from lb.ledger import LEASE, PRIOR_PER_AGENT, Ledger, Store, advice, fit_rate_model, parse_event, recent_rate
 
 # Real event captured 2026-12-21 ~11:00 Sydney.
 EVENT = {"type": "rate_limit_event", "rate_limit_info": {
@@ -48,6 +48,46 @@ class PacingTest(unittest.TestCase):
     def test_thresholds(self):
         self.assertFalse(advice(91.0, RESET, 5.0, 2, NOW)["new_agents_ok"])
         self.assertTrue(advice(97.5, RESET, 5.0, 2, NOW)["stop_now"])
+
+
+def h(minute, pct, agents):
+    return (NOW + minute * 60, pct, RESET, 0, 0, agents)
+
+
+class ModelTest(unittest.TestCase):
+    def test_recovers_base_and_per_agent(self):
+        # base 10 %/h, 5 %/h per agent; agent count varies 0..4
+        hist, pct = [], 0.0
+        for k, agents in enumerate([0, 2, 4, 1, 3, 0]):
+            hist.append(h(10 * k, pct, agents))
+            pct += (10 + 5 * agents) / 6  # 10 minutes at that rate
+        hist.append(h(60, pct, 0))
+        base, per = fit_rate_model(hist)
+        self.assertAlmostEqual(base, 10, delta=1.5)
+        self.assertAlmostEqual(per, 5, delta=1)
+
+    def test_constant_agents_uses_prior(self):
+        hist = [h(0, 10, 2), h(10, 13, 2), h(20, 16, 2), h(30, 19, 2)]
+        base, per = fit_rate_model(hist)
+        self.assertEqual(per, PRIOR_PER_AGENT)
+        self.assertEqual(base, 2.0)  # 18 %/h - 2 * 8
+
+    def test_target_subtracts_base(self):
+        # need ~22%/h; base 14; 4%/h per agent -> 2 agents
+        a = advice(34.0, RESET, 40.0, 4, NOW, model=(14.0, 4.0))
+        self.assertEqual(a["target_slots"], 2)
+        self.assertFalse(a["new_agents_ok"])
+
+    def test_base_alone_too_high_means_zero_agents(self):
+        self.assertEqual(advice(34.0, RESET, 40.0, 2, NOW, model=(30.0, 8.0))["target_slots"], 0)
+
+
+class ClaimTest(unittest.TestCase):
+    def test_claims_count_and_expire(self):
+        st = Store(":memory:")
+        st.set_claim("hbc2js", 3, "p", NOW)
+        st.set_claim("me", 1, "q", NOW - 2000)  # stale
+        self.assertEqual(st.agents(NOW), 3)
 
 
 class SlotTest(unittest.TestCase):
