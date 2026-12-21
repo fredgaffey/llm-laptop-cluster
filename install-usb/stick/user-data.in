@@ -52,13 +52,19 @@ autoinstall:
       sizing-policy: all       # use the whole disk for the root volume
       match:
         size: largest          # WIPES the largest internal disk
-  packages: [git-annex, rsync, jq, curl, chrony]
+  # The install must never need the internet: a slow or late network (Wi-Fi
+  # still connecting, as on dingo) makes the installer go offline and any
+  # package it must download fails the whole install. So: no extra packages
+  # here, offline install allowed; firstboot.d/60-packages.sh installs them
+  # once the network is up, retrying, and Ansible installs them too.
+  apt:
+    fallback: offline-install
   # Everything else is in the scripts next to this file (lb/late.d and
   # lb/firstboot.d), so changing it means editing a script on the stick.
   late-commands:
     - |
       mkdir -p /target/opt/lb-install
-      cp -r /run/lb/late.d /run/lb/firstboot.d /run/lb/secrets /target/opt/lb-install/
+      cp -r /run/lb/late.d /run/lb/firstboot.d /run/lb/secrets /run/lb/tailscale.tgz /target/opt/lb-install/
       chmod -R go-rwx /target/opt/lb-install
     - |
       for s in /target/opt/lb-install/late.d/*.sh; do
