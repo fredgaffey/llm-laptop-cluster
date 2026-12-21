@@ -345,3 +345,14 @@ class RatioToEstTest(unittest.TestCase):
         # 25 % weight on the ratio -> ~0.8x, not 0.22x
         got = run_s(job(est_s=27000), node("a", 1.0), h, {})
         self.assertGreater(got, 0.75 * 27000)
+
+
+class NodePinTest(unittest.TestCase):
+    def test_pinned_job_only_goes_to_its_laptop(self):
+        from lb.sched import eligible, plan, History
+        a, b = node("fast", speed=2.0), node("slow", speed=0.5)
+        j = job(est_s=100, only="slow")
+        self.assertFalse(eligible(j, a))
+        self.assertTrue(eligible(j, b))
+        d = plan([j], [a, b], History(), 0.0, {}, None)[0]
+        self.assertEqual(d.node, "slow")

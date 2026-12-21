@@ -88,6 +88,7 @@ class Job:
     os: str = "linux"                      # linux | darwin | any (the Mac only takes opted-in jobs)
     arch: str = "any"                      # amd64 | arm64 | any
     daily: bool = False                    # may run on the idle-only daily laptops (Mac, deb)
+    only: str = ""                         # --node X: run only on this laptop (debugging/repro)
 
 
 def eligible(job: Job, node: Node) -> bool:
@@ -96,6 +97,8 @@ def eligible(job: Job, node: Node) -> bool:
     if job.gpu and not node.gpu:
         return False
     if node.name in job.avoid:
+        return False
+    if job.only and node.name != job.only:
         return False
     if node.role == "daily":
         # GPU jobs: the GPU must be free (they ignore the keyboard; one at a time).
@@ -536,7 +539,8 @@ def job_from_row(r) -> Job:
                owner=(r["owner"] if "owner" in r.keys() else None) or r["submitter"] or "",
                os=(r["os"] if "os" in r.keys() else None) or "linux",
                arch=(r["arch"] if "arch" in r.keys() else None) or "any",
-               daily=bool(r["daily"]) if "daily" in r.keys() else False)
+               daily=bool(r["daily"]) if "daily" in r.keys() else False,
+               only=(r["only"] if "only" in r.keys() else None) or "")
 
 
 def est_dict(e: Estimate | None) -> dict | None:
@@ -612,7 +616,8 @@ class Scheduler:
             for col, decl in (("os", "TEXT DEFAULT 'linux'"), ("arch", "TEXT DEFAULT 'any'"),
                               ("preempted", "INT DEFAULT 0"), ("retries", "INT DEFAULT 0"),
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
-                              ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'")):
+                              ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"),
+                              ("only", "TEXT")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -717,7 +722,8 @@ class Scheduler:
                    cpu_limit="cores" if spec.get("cpu_limit", "cores") == "cores" else "none",
                    owner=str(spec.get("owner") or submitter)[:64], os=os_, arch=arch,
                    retries=num("retries", 0, 0, MAX_RETRIES), daily=int(bool(spec.get("daily"))),
-                   grp=(str(spec["group"])[:64] if spec.get("group") else None))
+                   grp=(str(spec["group"])[:64] if spec.get("group") else None),
+                   only=(str(spec["node"])[:64] if spec.get("node") else None))
         self.db().execute(f"INSERT INTO jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                           list(row.values()))
         log("queued", job_id, "kind", kind, "prio", row["priority"], "by", submitter)
@@ -793,7 +799,7 @@ class Scheduler:
             j = job_from_row(r)
             tried = set(json.loads(r["tried"] or "[]"))
             # Avoid laptops it failed on, unless that leaves nowhere at all.
-            if any(eligible(j, n) for n in nodes if n.name not in tried):
+            if not j.only and any(eligible(j, n) for n in nodes if n.name not in tried):
                 j.avoid = tried
             # Laptops the job said it can't run on (exit 75): never, even if nowhere else is free.
             j.avoid |= set(json.loads((r["cannot"] if "cannot" in r.keys() else None) or "[]"))
@@ -1188,10 +1194,16 @@ class Scheduler:
                                  (node,)).fetchall()
         moved = []
         for r in rows:
+            hist = json.loads((r["attempt_log"] if "attempt_log" in r.keys() else None) or "[]")
+            lost = round(now - r["started"]) if r["started"] else 0
+            hist.append({"attempt": r["attempts"], "node": node, "exit": None, "started": r["started"],
+                         "finished": now, "retried": True, "preempted": True, "lost_s": lost,
+                         "why": f"preempted after {fmt_s(lost)}: {reason}. Restarts from zero unless "
+                                "the command resumes from its own checkpoint (not counted as an attempt)"})
             if self.update(r["id"], ("dispatched", "running"), state="queued", node=None, nomad_id=None,
                            alloc_id=None, started=None, attempts=max((r["attempts"] or 1) - 1, 0),
-                           preempted=(r["preempted"] or 0) + 1, held_for=None,
-                           error=f"preempted on {node}: {reason}"):
+                           preempted=(r["preempted"] or 0) + 1, held_for=None, attempt_log=json.dumps(hist),
+                           error=f"preempted on {node} after {fmt_s(lost)} of run: {reason}"):
                 if r["started"]:
                     self.db().execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                                       (r["id"], r["attempts"], r["kind"], node, r["started"], now,
@@ -1541,6 +1553,16 @@ class Scheduler:
             rep = self.db().execute("SELECT report FROM daily WHERE node=?", (g.name,)).fetchone()
             why = (json.loads(rep["report"] or "{}").get("gpu_why") if rep else None) or "GPU not free"
             return f"waiting for the GPU on {g.name}: {why}"
+        if j.only:
+            n = next((n for n in all_nodes if n.name == j.only), None)
+            if n is None:
+                return f"--node {j.only}: that laptop is offline or unknown"
+            if j.mem > n.mem_total or j.cpu > n.cpu_total:
+                return f"--node {j.only}: --mem/--cpu bigger than it has ({n.mem_total} MB, {n.cpu_total} cpu)"
+            if j.only in j.avoid:
+                return f"--node {j.only}: it exited 75 there (can't run here)"
+            if n not in pool:
+                return f"--node {j.only}: leased, in maintenance, or its user is around"
         fits = [n for n in all_nodes if j.mem <= n.mem_total and j.cpu <= n.cpu_total]
         if not fits:
             return (f"--mem {j.mem} / --cpu {j.cpu} fits no laptop (largest: "

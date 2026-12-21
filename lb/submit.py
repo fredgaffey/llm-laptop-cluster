@@ -288,6 +288,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--needs", action="append", default=[], metavar="KEY:BYTES")
     ap.add_argument("--cpu", type=int, default=1000)
     ap.add_argument("--mem", type=int, default=1024)
+    ap.add_argument("--node", metavar="LAPTOP",
+                    help="run only on this laptop (repro/debugging of a host-specific bug); "
+                         "it waits for that laptop, never runs elsewhere")
     ap.add_argument("--perf", action="store_true",
                     help="timing-sensitive: on hybrid CPUs (possum, dingo, numbat, koala) run only on the "
                          "4 P-core threads; ask --cpu <= 4000. stderr's first line says where it ran")
@@ -356,7 +359,8 @@ def main(argv: list[str] | None = None) -> int:
             "input_nodes": holders, "needs": needs,
             "cpu_limit": None if args.no_cpu_limit else "cores",
             "owner": args.owner or default_owner(), "os": args.os, "arch": args.arch,
-            "retries": args.retries, "daily": args.daily, "group": args.group}
+            "retries": args.retries, "daily": args.daily, "group": args.group,
+            "node": args.node}
     if args.dry_run:
         print(json.dumps(spec, indent=2))
         return 0
