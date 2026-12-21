@@ -260,12 +260,12 @@ tails
       # Over its --mem: freeze it to disk before the hard limit kills it. criu runs in
       # this scope, so lift the limits while it works.
       setlim MemoryHigh=infinity MemoryMax=$(( @LIMIT@ + 1024 ))M
-      rm -rf "$S/img.new"; mkdir -p "$S/img.new"
+      rm -rf "$S/img.new"; mkdir -p "$S/img.new"; : >"$S/dumping"
       if criu dump -t "$(cat "$S/pid")" -D "$S/img.new" --unprivileged --manage-cgroups=ignore -o dump.log 2>/dev/null; then
-        rm -rf "$S/img"; mv "$S/img.new" "$S/img"; date "+%H:%M:%S" >"$S/when"; : >"$S/paused"; exit 0
+        rm -rf "$S/img"; mv "$S/img.new" "$S/img"; date "+%H:%M:%S" >"$S/when"; : >"$S/paused"; rm -f "$S/dumping"; exit 0
       fi
       [ -f "$S/img.new/dump.log" ] && tail -20 "$S/img.new/dump.log" >"$S/../dumpfail-$(basename "$S").log" 2>/dev/null
-      rm -rf "$S/img.new"; : >"$S/nosnap"
+      rm -rf "$S/img.new" "$S/dumping"; : >"$S/nosnap"
       kill -0 "$c" 2>/dev/null && echo "lb: could not snapshot this job (open network connections or similar); the memory limit applies" >&2
       setlim MemoryHigh=infinity MemoryMax=@LIMIT@M
     fi
@@ -283,6 +283,8 @@ if [ "$mode" = resume ] && [ "$rc" -ne 0 ] && [ $(( $(date +%s) - t0 )) -lt 10 ]
       fi; done ) & w=$!
   while :; do wait "$c"; rc=$?; kill -0 "$c" 2>/dev/null || break; done
 fi
+# criu kills the job when its snapshot is written: let the watcher finish recording it.
+[ -n "$S" ] && [ -f "$S/dumping" ] && wait "$w" 2>/dev/null
 kill "$w" 2>/dev/null
 [ -n "$S" ] && { sleep 1.2; wait "$t1" "$t2" 2>/dev/null; }
 for p in $(cat "$C/cgroup.procs" 2>/dev/null); do [ "$p" = $$ ] || kill -KILL "$p" 2>/dev/null; done
