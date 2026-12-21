@@ -40,10 +40,12 @@ if wifi.exists():
     net = ("  network:\n    version: 2\n"
            "    ethernets:\n      any-wired:\n        match: {name: \"en*\"}\n"
            "        dhcp4: true\n        optional: true\n"
+           "    # LB-WIFI-BEGIN\n"
            "    wifis:\n      LB_WIFI_IFACE:\n"
            "        dhcp4: true\n        optional: true\n"
            f"        access-points:\n          {json.dumps(ssid)}:\n"
-           f"            password: {json.dumps(pw)}\n")
+           f"            password: {json.dumps(pw)}\n"
+           "    # LB-WIFI-END\n")
 t = (t.replace("@@NETWORK@@\n", net)
       .replace("@@PASSWORD_HASH@@", os.environ["HASH"])
       .replace("@@SSH_PUBKEY@@", os.environ["PUBKEY"]))

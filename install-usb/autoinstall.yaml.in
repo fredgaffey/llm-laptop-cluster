@@ -11,7 +11,9 @@ autoinstall:
   # put this laptop's Wi-Fi card name (e.g. wlo1) into the config. The
   # installer re-reads /autoinstall.yaml after early-commands.
   early-commands:
-    - IF=$(ls /sys/class/net | grep -m1 '^wl' || echo wlan0); sed -i "s/LB_WIFI_IFACE/$IF/" /autoinstall.yaml
+    # No Wi-Fi card: drop the Wi-Fi block (a missing card makes netplan time out).
+    # Patterns are anchored so they never match this command's own line.
+    - if IF=$(ls /sys/class/net | grep -m1 '^wl'); then sed -i "s/^\( *\)LB_WIFI_IFACE:/\1$IF:/" /autoinstall.yaml; else sed -i '/^ *# LB-WIFI-BEGIN$/,/^ *# LB-WIFI-END$/d' /autoinstall.yaml; fi
 @@NETWORK@@
   identity:
     hostname: lb-node          # renamed below to lb-<serial>
