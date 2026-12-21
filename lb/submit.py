@@ -146,17 +146,23 @@ def local_origin() -> str:
 
 
 # ---------------------------------------------------------------- job
-def default_owner() -> str:
-    """Fair-share owner: $LB_OWNER, else the git repo this runs in, else the host."""
+def default_owner(push_dir: str | None = None) -> str:
+    """Fair-share owner: $LB_OWNER, else the git repo of the pushed folder, else of
+    the folder this runs in, else the host. This tool's own repo never counts: agents
+    `cd ~/random_stuff/load_balancer` to submit, which made every job "load_balancer"."""
     if os.environ.get("LB_OWNER"):
         return os.environ["LB_OWNER"]
-    try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
-                             text=True, timeout=5).stdout.strip()
-        if top:
-            return os.path.basename(top)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    own = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for where in ([push_dir] if push_dir else []) + [None]:
+        try:
+            top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                                 timeout=5, cwd=where).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            top = ""
+        if where and not top:
+            top = os.path.abspath(where)          # a plain folder: its own name
+        if top and os.path.realpath(top) != os.path.realpath(own):
+            return os.path.basename(top.rstrip("/"))
     return socket.gethostname().split(".")[0]
 
 
@@ -537,7 +543,7 @@ def main(argv: list[str] | None = None) -> int:
             "origin": origin, "battery_ok": args.battery_ok, "inputs": sizes,
             "input_nodes": holders, "needs": needs,
             "cpu_limit": None if args.no_cpu_limit else "cores",
-            "owner": args.owner or default_owner(), "os": args.os, "arch": args.arch,
+            "owner": args.owner or default_owner(args.push), "os": args.os, "arch": args.arch,
             "retries": args.retries, "daily": args.daily, "group": args.group,
             "node": args.node, "timeout_s": timeout_s}
     if args.dry_run:

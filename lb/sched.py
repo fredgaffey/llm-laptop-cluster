@@ -2156,7 +2156,7 @@ class Scheduler:
             n.pop("cached", None)
             n.pop("waiting_for_it", None)
         keep = ("id", "state", "kind", "owner", "node", "run_s", "exit_code", "error", "attempts",
-                "started", "finished", "priority", "grp")
+                "started", "finished", "priority", "grp", "resume", "mem", "mem_book", "why", "exclusive")
         def slim(r):
             d = {k: r[k] for k in keep if k in r.keys()}
             e = json.loads(r["estimate"] or "null") or {}

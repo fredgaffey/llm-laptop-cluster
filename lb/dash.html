@@ -164,7 +164,7 @@ function meter(label, used, total, unit) {
 function nodeCard(n) {
   if (n.down) {
     return `<div class="card off"><div class="name"><span>${esc(n.name)}</span><span class="tag bad">DOWN</span></div>
-      <div class="facts"><span class="badv">Not seen for ${dur(Date.now() / 1000 - n.last_seen)}</span>
+      <div class="facts"><span class="badv">Not seen for ${dur(hubNow() - n.last_seen)}</span>
       (since ${new Date(n.last_seen * 1000).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"})}).
       Check its screen and charger; hold power 10 s if frozen.</div></div>`;
   }
@@ -191,26 +191,34 @@ function nodeCard(n) {
   const stale = hw.age_s != null && hw.age_s > 90 ? ` <span class="stale">(no report ${dur(hw.age_s)})</span>` : "";
   return `<div class="card ${n.in_pool === false && n.role !== "daily" ? "off" : ""}">
     <div class="name"><span>${esc(n.name)}</span>${tag}</div>
-    ${hw.load1 != null ? meter("CPU in use (real load)", Math.min(hw.load1, cores).toFixed(1), cores, " cores") : ""}
-    ${hw.mem_avail_gb != null && memTotGb ? meter("memory in use (real)", Math.max(memTotGb - hw.mem_avail_gb, 0).toFixed(1), memTotGb.toFixed(0), " GB") : ""}
-    ${n.role === "daily" && !n.jobs.length ? "" : meter("cores booked by jobs", coresUsed, cores, "")}
-    ${n.role === "daily" && !n.jobs.length ? "" : meter("memory booked by jobs", ((n.mem_total - n.mem_free) / 1024).toFixed(1), (n.mem_total / 1024).toFixed(0), " GB")}
+    ${hw.load1 != null ? meter("CPU used", Math.min(hw.load1, cores).toFixed(1), cores, " cores") : ""}
+    ${hw.mem_avail_gb != null && memTotGb ? meter("memory used", Math.max(memTotGb - hw.mem_avail_gb, 0).toFixed(1), memTotGb.toFixed(0), " GB") : ""}
+    ${n.role === "daily" && !n.jobs.length ? "" : meter("cores booked", coresUsed, cores, "")}
+    ${n.role === "daily" && !n.jobs.length ? "" : meter("memory booked", ((n.mem_total - n.mem_free) / 1024).toFixed(1), (n.mem_total / 1024).toFixed(0), " GB")}
     ${gpu}
     <div class="facts">${facts.join("") ? facts.join(" · ") : "<span>no hardware report</span>"}${stale}</div>
     ${mline}
     <div class="jobs">${n.jobs.length} job${n.jobs.length === 1 ? "" : "s"}${n.jobs.length ? ": " + n.jobs.map(esc).join(", ") : ""}</div>
   </div>`;
 }
+// Times by the hub's clock: this device's clock may be off (a Mac ran an hour slow).
+let SKEW = 0;
+const hubNow = () => Date.now() / 1000 + SKEW;
 function jobTable(rows, finished) {
   if (!rows.length) return `<div class="empty">${finished ? "nothing finished recently" : "nothing running or queued"}</div>`;
-  const now = Date.now() / 1000;
+  const now = hubNow();
   return `<table><tr><th>Job</th><th>State</th><th>Owner</th><th>Kind</th><th>Laptop</th>
     <th style="text-align:right">${finished ? "Ran" : "Time"}</th>${finished ? "<th>Exit / note</th>" : "<th>Note</th>"}</tr>` +
     rows.map(j => {
       const t = finished ? dur(j.run_s) : j.state === "running" && j.started ? dur(now - j.started)
               : j.est_wait != null ? "wait ~" + dur(j.est_wait) : "–";
+      // Running: only what's true now (an old error is history, not news). Queued: why it waits.
+      const live = [j.exclusive ? "whole laptop" : "",
+                    j.resume ? `resumed from a memory snapshot with ${(j.mem / 1024).toFixed(1)} GB` : "",
+                    j.mem_book && j.mem_book < j.mem ? `booked ${(j.mem_book / 1024).toFixed(1)} of ${(j.mem / 1024).toFixed(1)} GB (learned)` : "",
+                    j.attempts > 1 ? "attempt " + j.attempts : ""].filter(Boolean).join(" · ");
       const note = finished ? (j.state === "done" ? "exit 0" : esc(j.error || ("exit " + j.exit_code)))
-                            : esc(j.error || (j.attempts > 1 ? "attempt " + j.attempts : ""));
+                 : j.state === "queued" ? esc(j.why || j.error || "") : esc(live);
       return `<tr><td>${esc(j.id)}</td><td class="st-${j.state}">${j.state}</td><td>${esc(j.owner)}</td>
         <td>${esc(j.kind)}</td><td>${esc(j.node || "")}</td><td class="num">${t}</td><td class="err">${note}</td></tr>`;
     }).join("") + `</table>`;
@@ -219,6 +227,7 @@ async function tick() {
   try {
     const r = await fetch("dash/data", {cache: "no-store"});
     const d = await r.json();
+    if (d.now) SKEW = d.now - Date.now() / 1000;
     const t = d.totals;
     $("alerts").innerHTML = (d.alerts || []).map((a) =>
       `<div class="alert ${a.level}">${a.level === "critical" ? "⚠️ " : ""}${esc(a.text)}` +
