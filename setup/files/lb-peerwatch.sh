@@ -6,8 +6,8 @@
 # hands out 10.77.0.x and NATs it onto its own connection. The stranded laptop's
 # lb-netwatch joins it; Tailscale, Nomad and its jobs carry on through the helper.
 # The hotspot stops once nobody is missing and nobody has used it for 10 min.
-# Everyone unreachable from a helper whose own router answers = home network or
-# Tailscale trouble: nothing to fix from here, lb-sched alerts.
+# Several (even all) missing while my own router answers: host anyway, they may
+# all be stuck on the Wi-Fi. My own router dead: lb-netwatch's job, not mine.
 #   lb-peerwatch            the watch loop (systemd)
 #   lb-peerwatch start|stop by hand
 set -u
@@ -76,9 +76,6 @@ while sleep 15; do
   lead=""; for h in $HELPERS; do
     if [ "$h" = "$ME" ] || printf '%s\n' "${seen[@]}" | grep -qx "$h"; then lead=$h; break; fi
   done
-  if [ ${#missing[@]} -gt 0 ] && [ ${#seen[@]} -eq 0 ]; then
-    continue                                    # nobody reachable: not something a hotspot fixes
-  fi
   if [ ${#missing[@]} -gt 0 ] && [ "$lead" = "$ME" ]; then
     start_ap "${missing[*]}"; idle_since=0
   elif ap_up; then
