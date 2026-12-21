@@ -263,8 +263,9 @@ tails
       if criu dump -t "$(cat "$S/pid")" -D "$S/img.new" --unprivileged --manage-cgroups=ignore -o dump.log 2>/dev/null; then
         rm -rf "$S/img"; mv "$S/img.new" "$S/img"; date "+%H:%M:%S" >"$S/when"; : >"$S/paused"; exit 0
       fi
+      [ -f "$S/img.new/dump.log" ] && tail -20 "$S/img.new/dump.log" >"$S/../dumpfail-$(basename "$S").log" 2>/dev/null
       rm -rf "$S/img.new"; : >"$S/nosnap"
-      echo "lb: could not snapshot this job (open network connections or similar); the memory limit applies" >&2
+      kill -0 "$c" 2>/dev/null && echo "lb: could not snapshot this job (open network connections or similar); the memory limit applies" >&2
       setlim MemoryHigh=@HIGH@M MemoryMax=@LIMIT@M
     fi
     if [ "$(oomn)" -gt 0 ]; then seen=${seen:-$(date +%s)}
