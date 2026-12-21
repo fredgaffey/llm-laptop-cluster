@@ -158,6 +158,15 @@ class EligibleTest(unittest.TestCase):
         self.assertEqual(p.get("g"), "deb")
         self.assertEqual(sum(1 for k, v in p.items() if k != "g" and v == "deb"), 1)
 
+    def test_exclusive_waits_for_an_empty_laptop_and_fills_it(self):
+        busy = node("possum", cores=8, mem=16000, cpu_free=7000, mem_free=15000,
+                    running=[(NOW + 600, 1000, 1000)])
+        free = node("emu", cores=8, mem=16000)
+        d = plan([job(id="x", exclusive=True), job(id="y", submitted=NOW + 1)], [busy, free], History(), NOW)
+        p = placed(d)
+        self.assertEqual(p["x"], "emu")
+        self.assertEqual(p["y"], "possum")       # y can't share emu with x
+
     def test_battery_rule(self):
         on_batt = node("deb", accepts="deb")
         self.assertFalse(eligible(job(origin="freds-mac"), on_batt))

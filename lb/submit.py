@@ -458,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--priority", type=int, default=0)
     ap.add_argument("--needs", action="append", default=[], metavar="KEY:BYTES")
     ap.add_argument("--cpu", type=int, default=1000)
+    ap.add_argument("--exclusive", action="store_true",
+                    help="a whole laptop to itself: no other job beside it (timing/benchmark runs)")
     ap.add_argument("--mem", type=int, default=None,
                     help="MB to book (default: learned from this kind's past peaks, else 1024)")
     ap.add_argument("--node", metavar="LAPTOP",
@@ -527,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     timeout_s = sched.parse_duration(args.timeout) if args.timeout else None
     sizes, holders = input_info(args.input) if args.input else ({}, {})
     spec = {"name": name, "kind": args.kind or name, "command": command, "cpu": args.cpu,
-            "mem": args.mem or 1024, "mem_auto": args.mem is None, "gpu": args.gpu, "priority": args.priority, "est_s": args.est,
+            "mem": args.mem or 1024, "mem_auto": args.mem is None, "exclusive": args.exclusive, "gpu": args.gpu, "priority": args.priority, "est_s": args.est,
             "origin": origin, "battery_ok": args.battery_ok, "inputs": sizes,
             "input_nodes": holders, "needs": needs,
             "cpu_limit": None if args.no_cpu_limit else "cores",

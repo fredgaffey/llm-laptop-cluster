@@ -90,6 +90,7 @@ class Job:
     arch: str = "any"                      # amd64 | arm64 | any
     daily: bool = False                    # may run on the idle-only daily laptops (Mac, deb)
     only: str = ""                         # --node X: run only on this laptop (debugging/repro)
+    exclusive: bool = False                # --exclusive: a whole laptop to itself (timing runs)
 
 
 def eligible(job: Job, node: Node) -> bool:
@@ -241,11 +242,17 @@ def estimates(job: Job, nodes: list[Node], hist: History, now: float,
     out = []
     for n in nodes:
         if eligible(job, n):
-            tr, rn = transfer_s(job, n), run_s(job, n, hist, speeds)
-            out.append(Estimate(n.name, wait_s(job, n, now, tr + rn), tr, rn))
+            jn = whole(job, n)
+            tr, rn = transfer_s(jn, n), run_s(jn, n, hist, speeds)
+            out.append(Estimate(n.name, wait_s(jn, n, now, tr + rn), tr, rn))
     bias = {n.name: DAILY_BIAS_S for n in nodes if n.role == "daily"}
     out.sort(key=lambda e: (e.finish + bias.get(e.node, 0.0), e.node))
     return out
+
+
+def whole(job: Job, n: Node) -> Job:
+    """An --exclusive job, as seen on laptop n: it needs every core and all memory."""
+    return dataclasses.replace(job, cpu=n.cpu_total, mem=n.mem_total) if job.exclusive else job
 
 
 @dataclasses.dataclass
@@ -309,15 +316,16 @@ def plan(queue: list[Job], nodes: list[Node], hist: History, now: float,
         n = by_name[best.node]
         dur = best.transfer + best.run
         used[job.owner] = used.get(job.owner, 0.0) + max(job.cpu / CPU_PER_CORE, 1.0) * dur
+        jn = whole(job, n)
         if best.wait == 0.0:
-            n.cpu_free -= job.cpu
-            n.mem_free -= job.mem
-            n.running.append((now + dur, job.cpu, job.mem))
+            n.cpu_free -= jn.cpu
+            n.mem_free -= jn.mem
+            n.running.append((now + dur, jn.cpu, jn.mem))
             n.cached |= set(job.needs)
             out.append(Decision(job.id, best.node, best, options=ests))
         else:
             start = now + best.wait
-            n.held.append((start, start + dur, job.cpu, job.mem))
+            n.held.append((start, start + dur, jn.cpu, jn.mem))
             out.append(Decision(job.id, None, best, held_for=best.node, options=ests))
     return out
 
@@ -585,6 +593,7 @@ def node_from_nomad(n: dict, detail: dict, allocs: list[dict], stats: dict | Non
 
 def job_from_row(r) -> Job:
     return Job(id=r["id"], kind=r["kind"], cpu=r["cpu"], mem=r["mem"], gpu=bool(r["gpu"]),
+               exclusive=bool(r["exclusive"]) if "exclusive" in r.keys() else False,
                priority=r["priority"], submitted=r["submitted"], est_s=r["est_s"],
                origin=r["origin"] or "", battery_ok=bool(r["battery_ok"]),
                inputs=json.loads(r["inputs"] or "{}"),
@@ -605,7 +614,7 @@ def est_dict(e: Estimate | None) -> dict | None:
 
 
 def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE,
-              daily: bool = False, book_mb: int | None = None) -> dict:
+              daily: bool = False, book_mb: int | None = None, book_cpu: int | None = None) -> dict:
     """The Nomad batch job for one attempt: lb.submit's job, pinned to `node`,
     its CPU converted from core units to that laptop's Nomad MHz.
     Nomad doesn't restart or reschedule it: a failure comes back here, and the
@@ -616,7 +625,7 @@ def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE,
     from lb.submit import build_job
     inputs = list(json.loads(row["inputs"] or "{}"))
     job = build_job(name=row["name"], command=json.loads(row["command"]), origin=row["origin"] or "",
-                    cpu=max(int(row["cpu"] * mhz_per_core / CPU_PER_CORE), 1), mem=row["mem"], book_mb=book_mb, gpu=bool(row["gpu"]), inputs=inputs,
+                    cpu=max(int((book_cpu or row["cpu"]) * mhz_per_core / CPU_PER_CORE), 1), mem=row["mem"], book_mb=book_mb, gpu=bool(row["gpu"]), inputs=inputs,
                     battery_ok=bool(row["battery_ok"]), job_id=nomad_id, cores=row["cpu"] / CPU_PER_CORE,
                     snap=row["id"], resume=bool(row["resume"] if "resume" in row.keys() else 0),
                     os=(row["os"] if "os" in row.keys() else None) or "linux",
@@ -674,7 +683,7 @@ class Scheduler:
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"), ("cannot_at", "TEXT DEFAULT '{}'"),
                               ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
-                              ("peak_mb", "INT"), ("mem_book", "INT")):
+                              ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -798,7 +807,8 @@ class Scheduler:
                    owner=str(spec.get("owner") or submitter)[:64], os=os_, arch=arch,
                    retries=num("retries", 0, 0, MAX_RETRIES), daily=int(bool(spec.get("daily"))),
                    grp=(str(spec["group"])[:64] if spec.get("group") else None),
-                   only=(str(spec["node"])[:64] if spec.get("node") else None))
+                   only=(str(spec["node"])[:64] if spec.get("node") else None),
+                   exclusive=int(bool(spec.get("exclusive"))))
         self.db().execute(f"INSERT INTO jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                           list(row.values()))
         log("queued", job_id, "kind", kind, "prio", row["priority"], "by", submitter)
@@ -940,7 +950,7 @@ class Scheduler:
             if r["kind"] not in fits:
                 n_runs, peak = self.mem_peaks(r["kind"])
                 fits[r["kind"]] = max(256, int(peak * 1.25) + 128) if n_runs >= MEM_LEARN_MIN_RUNS else None
-            if fits[r["kind"]] and fits[r["kind"]] < j.mem:
+            if fits[r["kind"]] and fits[r["kind"]] < j.mem and not j.exclusive:
                 j.mem = fits[r["kind"]]
             self._book[r["id"]] = j.mem
             tried = set(json.loads(r["tried"] or "[]"))
@@ -982,8 +992,12 @@ class Scheduler:
         try:
             n = next((n for n in self.nodes if n.name == d.node), None)
             book = getattr(self, "_book", {}).get(r["id"]) or r["mem"]
+            ex = bool("exclusive" in r.keys() and r["exclusive"] and n)
+            if ex:
+                book = n.mem_total
             res = self.nomad.submit(nomad_job(r, d.node, nomad_id, n.mhz_per_core if n else CPU_PER_CORE,
-                                              daily=bool(n and n.role == "daily"), book_mb=book))
+                                              daily=bool(n and n.role == "daily"), book_mb=book,
+                                              book_cpu=n.cpu_total if ex else None))
         except Exception as e:
             log("dispatch", r["id"], "to", d.node, "failed:", e)
             return
