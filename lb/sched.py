@@ -387,6 +387,8 @@ LOOP_S = 5.0
 FOREIGN_END_S = 600.0          # a Nomad job we didn't place: assume it ends in this long
 PENDING_TIMEOUT_S = 180.0      # sent to Nomad but not placed by then: take it back, try elsewhere
 MAX_ATTEMPTS = 2               # infra failures: first try + one retry on a different laptop
+EXIT_PAUSED = 76                # lb.submit's guard froze the job to disk (CRIU) for memory: resume it
+PAUSE_MARK = "lb: paused for memory"
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
 MAX_CANT_RUN = 4               # ... on at most this many laptops before giving up
 MIN_STEP_GAP_S = 1.0           # a POST /jobs wakes the loop early, but never more often than this
@@ -589,6 +591,7 @@ def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE,
     job = build_job(name=row["name"], command=json.loads(row["command"]), origin=row["origin"] or "",
                     cpu=max(int(row["cpu"] * mhz_per_core / CPU_PER_CORE), 1), mem=row["mem"], gpu=bool(row["gpu"]), inputs=inputs,
                     battery_ok=bool(row["battery_ok"]), job_id=nomad_id, cores=row["cpu"] / CPU_PER_CORE,
+                    snap=row["id"], resume=bool(row["resume"] if "resume" in row.keys() else 0),
                     os=(row["os"] if "os" in row.keys() else None) or "linux",
                     cpu_limit=None if (row["cpu_limit"] if "cpu_limit" in row.keys() else "cores") == "none"
                     else row["cpu"] / CPU_PER_CORE)
@@ -643,7 +646,7 @@ class Scheduler:
                               ("preempted", "INT DEFAULT 0"), ("retries", "INT DEFAULT 0"),
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"),
-                              ("only", "TEXT"), ("timeout_s", "REAL")):
+                              ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -1149,6 +1152,32 @@ class Scheduler:
             return
         tried = sorted(set(json.loads(r["tried"] or "[]")) | {r["node"]})
         keys = r.keys()
+        if code == EXIT_PAUSED and PAUSE_MARK in (err or ""):
+            # Frozen to disk for memory on r["node"]: resume there, with more memory, as
+            # soon as it fits. Not counted as an attempt; the snapshot is on that laptop.
+            hist = json.loads((r["attempt_log"] if "attempt_log" in keys else None) or "[]")
+            node = next((n for n in (self.all_nodes or self.nodes) if n.name == r["node"]), None)
+            room = int(node.mem_total * 0.9) if node else 0
+            new_mem = min(max(int(r["mem"] * 1.5), r["mem"] + 1024), room) if room else int(r["mem"] * 1.5)
+            pauses = sum(1 for h in hist if h.get("paused"))
+            hist.append({"attempt": attempt, "node": r["node"], "exit": code, "started": started,
+                         "finished": finished or now, "paused": True, "lost_s": 0,
+                         "why": f"paused for memory at --mem {r['mem']} MB; resuming on {r['node']} with {new_mem} MB",
+                         "stderr_tail": (err or "")[-500:]})
+            if new_mem > r["mem"] and pauses < 4:
+                self.update(r["id"], ("dispatched", "running"), state="queued", attempts=max(attempt - 1, 0),
+                            mem=new_mem, only=r["node"], resume=1, nomad_id=None, alloc_id=None, started=None,
+                            error=f"paused for memory on {r['node']} (used more than --mem {r['mem']} MB); "
+                                  f"resumes there from its snapshot with --mem {new_mem} MB",
+                            stdout_tail=out, stderr_tail=err, attempt_log=json.dumps(hist))
+                log("paused", r["id"], "on", r["node"], "- resume with --mem", new_mem)
+            else:
+                self.update(r["id"], ("dispatched", "running"), state="failed", exit_code=137, started=started,
+                            finished=finished or now, run_s=wall,
+                            error=f"killed: needs more memory than {r['node']} can give ({r['mem']} MB of "
+                                  f"{node.mem_total if node else '?'} MB); resubmit with a bigger --mem on a bigger laptop",
+                            stdout_tail=out, stderr_tail=err, attempt_log=json.dumps(hist))
+            return
         if code == EXIT_CANT_RUN_HERE:
             cannot = sorted(set(json.loads((r["cannot"] if "cannot" in keys else None) or "[]")) | {r["node"]})
             hist = json.loads((r["attempt_log"] if "attempt_log" in keys else None) or "[]")

@@ -211,38 +211,115 @@ def mem_limit_mb(mem: int) -> int:
     return int(mem + max(MEM_HEADROOM_MB, mem * 0.1))
 
 
-def oom_guard(mem: int) -> str:
-    """Runs inside the job's scope as `bash -c GUARD lb-guard CMD...`."""
-    return (
-        'trap \'kill -TERM "$c" 2>/dev/null\' TERM INT HUP\n'
-        'cg=$(sed -n "s/^0:://p" /proc/self/cgroup 2>/dev/null); ev="/sys/fs/cgroup$cg/memory.events"\n'
-        'oomn() { awk \'$1=="oom_kill"{print $2}\' "$ev" 2>/dev/null || echo 0; }\n'
-        '"$@" & c=$!\n'
-        # A worker killed for memory often leaves its parent waiting forever (Python's
-        # Pool, many test runners): if the job is still running 60 s after a memory
-        # kill, stop it rather than let it hang until its timeout.
-        '( seen=; while kill -0 "$c" 2>/dev/null; do sleep 5\n'
-        '    if [ "$(oomn)" -gt 0 ]; then seen=${seen:-$(date +%s)}\n'
-        '      [ $(( $(date +%s) - seen )) -ge 60 ] && { echo "lb: job still running 60 s after a memory kill: stopping it" >&2; kill -TERM "$c" 2>/dev/null; sleep 10; kill -KILL "$c" 2>/dev/null; }\n'
-        '    fi; done ) & w=$!\n'
-        'while :; do wait "$c"; rc=$?; kill -0 "$c" 2>/dev/null || break; done\n'
-        'kill "$w" 2>/dev/null\n'
-        # Leave nothing behind: whatever the job started is still in this scope.
-        'for p in $(cat "/sys/fs/cgroup$cg/cgroup.procs" 2>/dev/null); do [ "$p" = $$ ] || kill -KILL "$p" 2>/dev/null; done\n'
-        'n=$(oomn)\n'
-        'if [ "${n:-0}" -gt 0 ]; then\n'
-        f'  echo "lb: killed: used more than its --mem {int(mem)} MB (limit {mem_limit_mb(mem)} MB; '
-        '$n process(es) killed by the memory limit). Resubmit with a bigger --mem, or size worker pools '
-        'from \\$LB_CPUS, not nproc/os.cpus()" >&2\n'
-        '  [ "$rc" -eq 0 ] || exit 137\n'
-        'fi\n'
-        'exit "$rc"\n')
+SNAP_ROOT = "~/.cache/lb/snap"     # per-laptop memory snapshots (lb job id per folder)
+SNAP_CAP_MB = 50 * 1024             # all snapshots on one laptop together
+SNAP_MIN_FREE_MB = 30 * 1024        # never snapshot if it would leave less free disk
+SNAP_MAX_AGE_MIN = 24 * 60          # an unresumed snapshot is swept after this
+EXIT_PAUSED = 76                    # snapshotted for memory: lb-sched resumes it
+
+_GUARD = r"""
+trap 'kill -TERM "$c" 2>/dev/null' TERM INT HUP
+cg=$(sed -n "s/^0:://p" /proc/self/cgroup 2>/dev/null); C="/sys/fs/cgroup$cg"
+oomn() { awk '$1=="oom_kill"{print $2}' "$C/memory.events" 2>/dev/null || echo 0; }
+anon() { awk '$1=="anon"{print $2}' "$C/memory.stat" 2>/dev/null || echo 0; }
+S=@SNAP@
+R=$HOME/.cache/lb/snap
+find "$R" -mindepth 1 -maxdepth 1 -mmin +@MAXAGE@ -exec rm -rf {} + 2>/dev/null
+can_snap() {
+  [ -n "$S" ] && [ ! -f "$S/nosnap" ] && command -v criu >/dev/null || return 1
+  getcap "$(command -v criu)" 2>/dev/null | grep -q checkpoint_restore || return 1
+  used=$(du -sm "$R" 2>/dev/null | cut -f1); need=$(( $(anon) / 1048576 + 64 ))
+  free=$(df -Pm "$HOME" | awk 'NR==2{print $4}')
+  [ $(( ${used:-0} + need )) -le @CAP@ ] && [ $(( free - need )) -ge @MINFREE@ ]
+}
+setlim() { systemctl --user set-property --runtime "$(basename "$C")" "$@" 2>/dev/null; }
+mode=fresh
+if [ -n "$S" ] && [ "@RESUME@" = 1 ] && [ -d "$S/img" ] && command -v criu >/dev/null; then
+  echo "lb: resuming from the memory snapshot taken at $(cat "$S/when" 2>/dev/null), now with --mem @MEM@ MB" >&2
+  rm -f "$S/paused"; o=$(stat -c %s "$S/out" 2>/dev/null || echo 0); e=$(stat -c %s "$S/err" 2>/dev/null || echo 0)
+  t0=$(date +%s)
+  criu restore -D "$S/img" --unprivileged --manage-cgroups=ignore -o restore.log & c=$!
+  mode=resume
+else
+  [ -n "$S" ] && { rm -rf "$S"; mkdir -p "$S"; }; o=0; e=0
+fi
+start_fresh() {
+  if [ -n "$S" ]; then mkdir -p "$S"; : >"$S/out"; : >"$S/err"; o=0; e=0
+    setsid "$@" >"$S/out" 2>"$S/err" </dev/null & c=$!; echo "$c" >"$S/pid"
+  else "$@" & c=$!; fi
+}
+[ "$mode" = fresh ] && start_fresh "$@"
+tails() { [ -n "$S" ] || return 0
+  tail -c +$((o + 1)) -F --pid="$c" "$S/out" 2>/dev/null & t1=$!
+  tail -c +$((e + 1)) -F --pid="$c" "$S/err" 2>/dev/null >&2 & t2=$!; }
+tails
+( seen=; while kill -0 "$c" 2>/dev/null; do sleep 1
+    if [ "$(anon)" -gt $(( @MEM@ * 1048576 )) ] && can_snap; then
+      # Over its --mem: freeze it to disk before the hard limit kills it. criu runs in
+      # this scope, so lift the limits while it works.
+      setlim MemoryHigh=infinity MemoryMax=$(( @LIMIT@ + 1024 ))M
+      if criu dump -t "$(cat "$S/pid")" -D "$S/img.new" --unprivileged --manage-cgroups=ignore -o dump.log 2>/dev/null; then
+        rm -rf "$S/img"; mv "$S/img.new" "$S/img"; date "+%H:%M:%S" >"$S/when"; : >"$S/paused"; exit 0
+      fi
+      rm -rf "$S/img.new"; : >"$S/nosnap"
+      echo "lb: could not snapshot this job (open network connections or similar); the memory limit applies" >&2
+      setlim MemoryHigh=@HIGH@M MemoryMax=@LIMIT@M
+    fi
+    if [ "$(oomn)" -gt 0 ]; then seen=${seen:-$(date +%s)}
+      [ $(( $(date +%s) - seen )) -ge 60 ] && { echo "lb: job still running 60 s after a memory kill: stopping it" >&2; kill -TERM "$c" 2>/dev/null; sleep 10; kill -KILL "$c" 2>/dev/null; }
+    fi; done ) & w=$!
+while :; do wait "$c"; rc=$?; kill -0 "$c" 2>/dev/null || break; done
+if [ "$mode" = resume ] && [ "$rc" -ne 0 ] && [ $(( $(date +%s) - t0 )) -lt 10 ] && [ ! -f "$S/paused" ] \
+   && grep -q "Error" "$S/img/restore.log" 2>/dev/null; then
+  echo "lb: could not resume the snapshot ($(grep -m1 Error "$S/img/restore.log" | cut -c1-160)); starting again from the beginning" >&2
+  kill "$w" 2>/dev/null; rm -rf "$S/img"; mode=fresh; start_fresh "$@"; tails
+  ( seen=; while kill -0 "$c" 2>/dev/null; do sleep 5
+      if [ "$(oomn)" -gt 0 ]; then seen=${seen:-$(date +%s)}
+        [ $(( $(date +%s) - seen )) -ge 60 ] && { kill -TERM "$c" 2>/dev/null; sleep 10; kill -KILL "$c" 2>/dev/null; }
+      fi; done ) & w=$!
+  while :; do wait "$c"; rc=$?; kill -0 "$c" 2>/dev/null || break; done
+fi
+kill "$w" 2>/dev/null
+[ -n "$S" ] && { sleep 1.2; wait "$t1" "$t2" 2>/dev/null; }
+for p in $(cat "$C/cgroup.procs" 2>/dev/null); do [ "$p" = $$ ] || kill -KILL "$p" 2>/dev/null; done
+if [ -n "$S" ] && [ -f "$S/paused" ]; then
+  echo "lb: paused for memory: used more than its --mem @MEM@ MB; snapshot of $(du -sh "$S/img" | cut -f1) taken at $(cat "$S/when"), resumes on this laptop with more memory" >&2
+  exit @PAUSED@
+fi
+n=$(oomn)
+[ -n "$S" ] && rm -rf "$S"
+if [ "${n:-0}" -gt 0 ]; then
+  echo "lb: killed: used more than its --mem @MEM@ MB (limit @LIMIT@ MB; $n process(es) killed by the memory limit). Resubmit with a bigger --mem, or size worker pools from \$LB_CPUS, not nproc/os.cpus()" >&2
+  [ "$rc" -eq 0 ] || exit 137
+fi
+exit "$rc"
+"""
+
+
+def mem_high_mb(mem: int) -> int:
+    """Soft limit (kernel throttles, never kills): halfway into the headroom."""
+    return mem + (mem_limit_mb(mem) - mem) // 2
+
+
+def oom_guard(mem: int, snap: str | None = None, resume: bool = False) -> str:
+    """Runs inside the job's scope as `bash -c GUARD lb-guard CMD...`. With `snap`
+    (the lb job id), a job that goes over --mem is frozen to disk with CRIU
+    (exit 76) instead of being killed, and `resume` restores it."""
+    sub = {"@SNAP@": f'"$HOME/.cache/lb/snap/{snap}"' if snap else '""', "@RESUME@": "1" if resume else "0",
+           "@MEM@": str(int(mem)), "@LIMIT@": str(mem_limit_mb(mem)), "@HIGH@": str(mem_high_mb(mem)),
+           "@CAP@": str(SNAP_CAP_MB), "@MINFREE@": str(SNAP_MIN_FREE_MB), "@MAXAGE@": str(SNAP_MAX_AGE_MIN),
+           "@PAUSED@": str(EXIT_PAUSED)}
+    g = _GUARD
+    for k, v in sub.items():
+        g = g.replace(k, v)
+    return g.lstrip("\n")
 
 
 def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, mem: int = 1024,
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
               held: dict[str, int] | None = None, job_id: str | None = None,
-              cpu_limit: float | None = 1.0, os: str = "linux", cores: float | None = None) -> dict:
+              cpu_limit: float | None = 1.0, os: str = "linux", cores: float | None = None,
+              snap: str | None = None, resume: bool = False) -> dict:
     """cpu_limit: hard CPU cap in cores (systemd user scope CPUQuota); None = no cap.
     Callers pass the requested cores; the default 1.0 matches cpu=1000.
     os: linux | darwin | any, a constraint on Nomad's ${attr.kernel.name}.
@@ -287,13 +364,14 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     # shell inside the scope waits for the job, passes on stop signals, and reads the
     # scope's oom_kill counter, so a memory kill is always reported as one (the
     # scheduler then does not retry it: it would fail the same way anywhere).
-    props = [f"-p MemoryMax={mem_limit_mb(mem)}M", "-p MemorySwapMax=0", "-p OOMPolicy=continue"]
+    props = [f"-p MemoryMax={mem_limit_mb(mem)}M", f"-p MemoryHigh={mem_high_mb(mem)}M",
+             "-p MemorySwapMax=0", "-p OOMPolicy=continue"]
     if cpu_limit:
         props.insert(0, f"-p CPUQuota={max(int(round(cpu_limit * 100)), 10)}%")
     script += ("export XDG_RUNTIME_DIR=/run/user/$(id -u)\n"
                "if [ -S \"$XDG_RUNTIME_DIR/systemd/private\" ] && command -v systemd-run >/dev/null; then\n"
                f"  exec nice -n \"$N\" systemd-run --user --scope --quiet --collect {' '.join(props)} -- "
-               + "bash -c " + shlex.quote(oom_guard(mem)) + " lb-guard " + shlex.join(command) + "\nfi\n")
+               + "bash -c " + shlex.quote(oom_guard(mem, None if gpu else snap, resume)) + " lb-guard " + shlex.join(command) + "\nfi\n")
     script += "exec nice -n \"$N\" " + shlex.join(command) + "\n"
     # Nomad expands ${...} anywhere in a job's config, which mangled scripts like
     # `echo ${#HOME}`. Ship the script base64-encoded: base64 never contains "$".
