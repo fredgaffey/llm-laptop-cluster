@@ -187,6 +187,18 @@ def push_command(folder: str, command: list[str]) -> list[str]:
     return ["bash", "-c", unpack, "lb-push", *command]
 
 
+def perf_command(command: list[str]) -> list[str]:
+    """Timing-sensitive job: on a hybrid Intel CPU (P + E cores) run only on the
+    performance-core threads (/sys/devices/cpu_core/cpus), so a perf budget isn't a
+    P/E-core lottery. The first stderr line says where it ran."""
+    pin = ('p=$(cat /sys/devices/cpu_core/cpus 2>/dev/null); '
+           'if [ -n "$p" ] && command -v taskset >/dev/null; then '
+           'echo "lb --perf: $(hostname) is hybrid (P+E cores): pinned to P-core threads $p" >&2; '
+           'exec taskset -c "$p" "$@"; fi; '
+           'echo "lb --perf: $(hostname): all cores alike, not pinned" >&2; exec "$@"')
+    return ["bash", "-c", pin, "lb-perf", *command]
+
+
 def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, mem: int = 1024,
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
               held: dict[str, int] | None = None, job_id: str | None = None,
@@ -276,6 +288,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--needs", action="append", default=[], metavar="KEY:BYTES")
     ap.add_argument("--cpu", type=int, default=1000)
     ap.add_argument("--mem", type=int, default=1024)
+    ap.add_argument("--perf", action="store_true",
+                    help="timing-sensitive: on hybrid CPUs (possum, dingo, numbat, koala) run only on the "
+                         "4 P-core threads; ask --cpu <= 4000. stderr's first line says where it ran")
     ap.add_argument("--push", metavar="DIR",
                     help="send this small folder with the job (<=600 KB packed; skips .git, node_modules, "
                          "venvs); the command runs inside a fresh copy of it")
@@ -311,6 +326,10 @@ def main(argv: list[str] | None = None) -> int:
 
     origin = args.origin or local_origin()
     name = args.name or re.sub(r"[^a-z0-9-]", "-", os.path.basename(command[0]).lower())
+    if args.perf:
+        if args.cpu > 4000:
+            print("lb.submit: --perf pins to 4 P-core threads on hybrid laptops; --cpu above 4000 just waits", file=sys.stderr)
+        command = perf_command(command)
     if args.push:
         command = push_command(args.push, command)
 
