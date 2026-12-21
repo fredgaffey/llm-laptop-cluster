@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import urllib.parse
 import urllib.request
 
 
@@ -33,13 +34,16 @@ class Nomad:
             token = open(path).read().strip() if os.path.exists(path) else ""
         self.token = token
 
-    def _req(self, method: str, path: str, body: dict | None = None):
+    def raw(self, method: str, path: str, body: dict | None = None, timeout: float = 10) -> bytes:
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.addr + path, data=data, method=method)
         if self.token:
             req.add_header("X-Nomad-Token", self.token)
-        with urllib.request.urlopen(req, timeout=10) as r:
-            raw = r.read()
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+
+    def _req(self, method: str, path: str, body: dict | None = None, timeout: float = 10):
+        raw = self.raw(method, path, body, timeout)
         return json.loads(raw) if raw else None
 
     def node_id(self) -> str:
@@ -64,6 +68,9 @@ class Nomad:
 
     def submit(self, job: dict) -> dict:
         return self._req("POST", "/v1/jobs", job)
+
+    def purge(self, job_id: str) -> None:
+        self._req("DELETE", f"/v1/job/{urllib.parse.quote(job_id, safe='')}?purge=true")
 
     def self_name(self) -> str:
         return self.node_name(self.node_id())
