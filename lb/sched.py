@@ -1630,6 +1630,15 @@ class Scheduler:
 
     def note_seen(self, nodes: list[Node], now: float) -> None:
         c = self.db()
+        if not getattr(self, "_seen_seeded", False):
+            # Laptops that ran jobs before this table existed (one down already counts).
+            self._seen_seeded = True
+            daily = {r[0] for r in c.execute("SELECT node FROM daily")}
+            for node, last in c.execute("SELECT node, MAX(COALESCE(finished, started)) FROM jobs "
+                                        "WHERE node IS NOT NULL GROUP BY node").fetchall():
+                if node not in daily and last:
+                    c.execute("INSERT OR IGNORE INTO seen(node, role, last_seen) VALUES (?,?,?)",
+                              (node, "compute", last))
         for n in nodes:
             c.execute("INSERT INTO seen(node, role, last_seen) VALUES (?,?,?) ON CONFLICT(node) "
                       "DO UPDATE SET role=excluded.role, last_seen=excluded.last_seen", (n.name, n.role, now))
