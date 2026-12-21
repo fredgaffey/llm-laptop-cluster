@@ -242,6 +242,21 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.s._book_cpu.get(jid), 1500)
         self.assertEqual(self.row(jid)["cpu"], 4000)                # its cap stays what it asked
 
+    def test_pressure_pause_resumes_same_mem_booked_in_full(self):
+        jid = self.s.enqueue({"command": ["x"], "kind": "k", "mem": 3000, "est_s": 100}, "t")["id"]
+        self.s.step()
+        r = self.row(jid)
+        self.nomad.start(r["nomad_id"])
+        self.nomad.end(r["nomad_id"], code=sched.EXIT_PAUSED)
+        self.nomad.raw = lambda *a, **k: (b"lb: paused for laptop memory: 300 MB left; this job used 2100 MB "
+                                          b"(booked 1500 MB)\nlb: paused for memory: snapshot\n")
+        self.s.step()
+        r = self.row(jid)
+        self.assertEqual(r["resume"], 1)
+        self.assertEqual(r["mem"], 3000)                 # unchanged: it was within its --mem
+        self.assertEqual(r["only"], "fast")              # snapshot is on that laptop
+        self.assertNotIn(jid, [k for k, v in self.s._book.items() if v < 3000])   # no learned discount
+
     def test_peak_recorded_from_guard_line(self):
         self.assertEqual(sched.PEAK_RE.findall("x\nlb: peak memory 812 MB (booked 4000 MB)\n"), ["812"])
 

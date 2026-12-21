@@ -420,9 +420,10 @@ LOAD_EVERY_S = 60              # load history: one sample per laptop a minute ..
 LOAD_KEEP_S = 90 * 86400       # ... kept 90 days (~1M small rows)
 EXIT_PAUSED = 76                # lb.submit's guard froze the job to disk (CRIU) for memory: resume it
 PAUSE_MARK = "lb: paused for memory"
+PRESSURE_MARK = "lb: paused for laptop memory"   # laptop short, not the job over --mem
 PEAK_RE = re.compile(r"^lb: peak memory (\d+) MB", re.M)
 CPU_RE = re.compile(r"^lb: cpu (\d+) core-seconds over (\d+) s", re.M)   # ... and its average cores   # printed by lb.submit's guard at the end
-LEARNED_BOOKING = False         # OFF 22 Dec 00:30: possum, koala, emu hung (likely memory) under it
+LEARNED_BOOKING = True          # book what a kind really uses; the guard freezes a job if the laptop runs short
 REAL_MEM_HEADROOM_MB = 1024    # placement leaves this much of a laptop's measured free RAM untouched
 MEM_LEARN_MIN_RUNS = 3          # past successful runs of a kind before --mem is learned / checked
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
@@ -1037,7 +1038,8 @@ class Scheduler:
             if r["kind"] not in fits:
                 n_runs, peak = self.mem_peaks(r["kind"])
                 fits[r["kind"]] = max(256, int(peak * 1.25) + 128) if n_runs >= MEM_LEARN_MIN_RUNS else None
-            if LEARNED_BOOKING and fits[r["kind"]] and fits[r["kind"]] < j.mem and not j.exclusive:
+            resuming = "resume" in r.keys() and r["resume"]
+            if LEARNED_BOOKING and not resuming and fits[r["kind"]] and fits[r["kind"]] < j.mem and not j.exclusive:
                 j.mem = fits[r["kind"]]
             self._book[r["id"]] = j.mem
             if LEARNED_BOOKING and not j.exclusive and not j.gpu:
@@ -1345,12 +1347,15 @@ class Scheduler:
             # its limit is --mem + 10 %, and must stay 1.5 GB under the laptop's RAM
             room = int((node.mem_total - 1536) / 1.1) if node else 0
             new_mem = min(max(int(r["mem"] * 1.5), r["mem"] + 1024), room) if room else int(r["mem"] * 1.5)
+            pressure = PRESSURE_MARK in (err or "")
+            if pressure:
+                new_mem = r["mem"]           # it was within its --mem; resumes booked in full (no learned discount)
             pauses = sum(1 for h in hist if h.get("paused"))
             hist.append({"attempt": attempt, "node": r["node"], "exit": code, "started": started,
                          "finished": finished or now, "paused": True, "lost_s": 0,
                          "why": f"paused for memory at --mem {r['mem']} MB; resuming on {r['node']} with {new_mem} MB",
                          "stderr_tail": (err or "")[-500:]})
-            if new_mem > r["mem"] and pauses < 4:
+            if (new_mem > r["mem"] or pressure) and pauses < 4:
                 self.update(r["id"], ("dispatched", "running"), state="queued", attempts=max(attempt - 1, 0),
                             mem=new_mem, only=r["node"], resume=1, nomad_id=None, alloc_id=None, started=None,
                             error=f"paused for memory on {r['node']} (used more than --mem {r['mem']} MB); "

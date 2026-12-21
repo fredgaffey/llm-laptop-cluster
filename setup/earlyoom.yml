@@ -1,0 +1,21 @@
+# Last guard against a laptop hanging when memory runs out (possum, koala, emu hung
+# 22 Dec 2026). The job watcher freezes a job first; if memory still runs out,
+# earlyoom kills the process with the highest oom_score - lb jobs set theirs to 800 -
+# before the kernel starts thrashing swap. Compute laptops only: never on deb or the
+# Mac, where it could pick Fred's own programs.
+- hosts: "linux:!deb"
+  become: true
+  tasks:
+    - name: earlyoom
+      ansible.builtin.apt: {name: earlyoom, state: present}
+    - name: act at 4 % memory free whatever the swap, never touch the system's own services
+      ansible.builtin.copy:
+        dest: /etc/default/earlyoom
+        content: |
+          EARLYOOM_ARGS="-m 4 -s 100 -r 0 --avoid '^(nomad|sshd|tailscaled|systemd.*|lb-.*|python3 -m lb.*|criu)$'"
+      notify: restart earlyoom
+    - name: running
+      ansible.builtin.systemd: {name: earlyoom, enabled: true, state: started}
+  handlers:
+    - name: restart earlyoom
+      ansible.builtin.systemd: {name: earlyoom, state: restarted}

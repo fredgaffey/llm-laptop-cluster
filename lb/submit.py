@@ -275,8 +275,16 @@ tails() { [ -n "$S" ] || return 0
   tail -c +$((o + 1)) -F --pid="$c" "$S/out" 2>/dev/null & t1=$!
   tail -c +$((e + 1)) -F --pid="$c" "$S/err" 2>/dev/null >&2 & t2=$!; }
 tails
+# The laptop short of memory (jobs booked at their usual use, several grew at once):
+# the job furthest over its booking that gets the lock freezes, and resumes when
+# there is room. One at a time: freezing one usually frees enough.
+short() { [ "$(anon)" -gt $(( @BOOK@ * 1048576 )) ] || return 1
+  av=$(awk '/^MemAvailable:/{print int($2 / 1024)}' /proc/meminfo)
+  [ "$av" -lt $(( ram / 20 > 768 ? ram / 20 : 768 )) ] || return 1
+  L=$R/.pressure; find "$L" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null
+  mkdir "$L" 2>/dev/null && echo "lb: paused for laptop memory: $av MB left; this job used $(( $(anon) / 1048576 )) MB (booked @BOOK@ MB)" >&2; }
 ( seen=; while kill -0 "$c" 2>/dev/null; do sleep 0.5
-    if [ "$(anon)" -gt $(( @MEM@ * 1048576 )) ] && can_snap; then
+    if { [ "$(anon)" -gt $(( @MEM@ * 1048576 )) ] || short; } && can_snap; then
       # Over its --mem: freeze it to disk before the hard limit kills it. criu runs in
       # this scope, so lift the limits while it works.
       ram=$(awk '/^MemTotal:/{print int($2 / 1024)}' /proc/meminfo); up=$(( @LIMIT@ + 1024 ))
@@ -332,14 +340,14 @@ def mem_high_mb(mem: int) -> int:
     return mem + (mem_limit_mb(mem) - mem) // 2
 
 
-def oom_guard(mem: int, snap: str | None = None, resume: bool = False) -> str:
+def oom_guard(mem: int, snap: str | None = None, resume: bool = False, book: int | None = None) -> str:
     """Runs inside the job's scope as `bash -c GUARD lb-guard CMD...`. With `snap`
     (the lb job id), a job that goes over --mem is frozen to disk with CRIU
     (exit 76) instead of being killed, and `resume` restores it."""
     sub = {"@SNAP@": f'"$HOME/.cache/lb/snap/{snap}"' if snap else '""', "@RESUME@": "1" if resume else "0",
            "@MEM@": str(int(mem)), "@LIMIT@": str(mem_limit_mb(mem)), "@HIGH@": str(mem_high_mb(mem)),
            "@CAP@": str(SNAP_CAP_MB), "@MINFREE@": str(SNAP_MIN_FREE_MB), "@MAXAGE@": str(SNAP_MAX_AGE_MIN),
-           "@PAUSED@": str(EXIT_PAUSED)}
+           "@PAUSED@": str(EXIT_PAUSED), "@BOOK@": str(int(book or mem))}
     g = _GUARD
     for k, v in sub.items():
         g = g.replace(k, v)
@@ -408,7 +416,7 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
                "if [ -S \"$XDG_RUNTIME_DIR/systemd/private\" ] && command -v systemd-run >/dev/null; then\n"
                f"  exec nice -n \"$N\" systemd-run --user --scope --quiet --collect {' '.join(props)} -- "
                + "bash -c " + shlex.quote("echo 800 >/proc/self/oom_score_adj 2>/dev/null\n"
-                                         + oom_guard(mem, None if gpu else snap, resume)) + " lb-guard " + shlex.join(command) + "\nfi\n")
+                                         + oom_guard(mem, None if gpu else snap, resume, book_mb)) + " lb-guard " + shlex.join(command) + "\nfi\n")
     script += "exec nice -n \"$N\" " + shlex.join(command) + "\n"
     # Nomad expands ${...} anywhere in a job's config, which mangled scripts like
     # `echo ${#HOME}`. Ship the script base64-encoded: base64 never contains "$".

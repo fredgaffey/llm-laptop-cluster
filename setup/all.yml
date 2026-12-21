@@ -23,3 +23,4 @@
 - import_playbook: sched.yml         # lb-sched on the Nomad server (wombat)
 - import_playbook: ledger.yml        # usage ledger server + reporters
 - import_playbook: backup.yml        # nightly DB backups (wombat) and pull (deb)
+- import_playbook: earlyoom.yml
