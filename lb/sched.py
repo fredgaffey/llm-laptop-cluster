@@ -874,7 +874,8 @@ class Scheduler:
         scheduler books for it now (the dashboard's 'learned' table)."""
         rows = self.db().execute(
             "SELECT kind, COUNT(*) n, AVG(mem) mem_ask, MAX(peak_mb) peak, AVG(cpu) cpu_ask, MAX(cores_used) cores, "
-            "MAX(finished) last FROM jobs WHERE state='done' AND finished > ? GROUP BY kind "
+            "MAX(finished) last FROM jobs WHERE state='done' AND finished > ? "
+            "AND (peak_mb IS NOT NULL OR cores_used IS NOT NULL) GROUP BY kind "
             "ORDER BY n DESC LIMIT ?", (time.time() - days * 86400, limit)).fetchall()
         out = []
         for r in rows:
