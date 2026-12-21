@@ -325,3 +325,15 @@ class OsAndDailyTest(unittest.TestCase):
             s = load_speeds(d)
             self.assertEqual((s["mac"], s["a"], s["b"]), (1.6, 0.5, 1.0))    # measured beats guess
             self.assertEqual(load_speeds(d, [up])["c"], 2.0)                 # uploaded run is newer
+
+
+class RatioToEstTest(unittest.TestCase):
+    def test_own_est_scaled_by_learned_ratio(self):
+        from lb.sched import run_s, RATIO_SUFFIX
+        h = History()
+        h.add("k" + RATIO_SUFFIX, "a", 2.0)     # this kind takes 2x its --est on a
+        h.add("k", "a", 50.0)                   # blurred absolute average
+        n = node("a", 1.0)
+        self.assertAlmostEqual(run_s(job(est_s=30), n, h, {}), 60.0, delta=1)
+        self.assertAlmostEqual(run_s(job(est_s=600), n, h, {}), 1200.0, delta=1)
+        self.assertAlmostEqual(run_s(job(), n, h, {}), 50.0, delta=1)   # no --est: absolute

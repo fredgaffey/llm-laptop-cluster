@@ -207,6 +207,9 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     else:
         # No inputs: run in the annex if this machine has one, else in ~/work.
         script = "set -e\nif [ -d ~/lb-data ]; then cd ~/lb-data; else mkdir -p ~/work && cd ~/work; fi\n"
+    # Fred's shared libraries on the compute laptops (setup/libs.yml): the venv's
+    # python3 first; Node and Rust only fill gaps (a job's own node wins).
+    script += ("[ -d /opt/lb/venv ] && export PATH=/opt/lb/venv/bin:$PATH:/opt/lb/node/bin:$HOME/.cargo/bin\n")
     script += ("if [ \"$(uname -s)\" = Darwin ]; then\n"
                "  N=$(cat ~/.config/lb/job-nice 2>/dev/null || echo 10)\n"
                "  Q=$(cat ~/.config/lb/job-qos 2>/dev/null || echo utility)\n"

@@ -119,6 +119,9 @@ def transfer_s(job: Job, node: Node) -> float:
     return missing_bytes(job, node) / max(node.bw, 1.0)
 
 
+RATIO_SUFFIX = "#vs-est"        # history rows: actual run / the job's --est, per kind and laptop
+
+
 class History:
     """Run times per (kind, node), as an EWMA of seconds, plus run counts."""
 
@@ -139,7 +142,17 @@ class History:
 def run_s(job: Job, node: Node, hist: History, speeds: dict[str, float]) -> float:
     """Estimated seconds for job on node, before slowdown from other load."""
     own = hist.get(job.kind, node.name)
-    if own is not None:
+    rkind = job.kind + RATIO_SUFFIX
+    if job.est_s is not None and hist.others(rkind):
+        # The job sized itself (--est): scale that by what this kind has really
+        # taken versus its own --est, per laptop. Mixed-size jobs of one kind then
+        # each get their own estimate instead of one blurred average.
+        r = hist.get(rkind, node.name)
+        if r is None:
+            seen = hist.others(rkind)
+            r = sum(x * speeds.get(n, 1.0) for n, x in seen) / len(seen) / node.speed
+        base = job.est_s * r
+    elif own is not None:
         base = own
     else:
         seen = hist.others(job.kind)
@@ -981,6 +994,8 @@ class Scheduler:
                                learned if ok else None, code, est.get("run"), est.get("transfer")))
             if ok:
                 self.learn(r["kind"], r["node"], learned)
+                if r["est_s"]:
+                    self.learn(r["kind"] + RATIO_SUFFIX, r["node"], learned / float(r["est_s"]))
         if ok:
             for key, size in json.loads(r["needs"] or "{}").items():
                 self.db().execute("INSERT OR REPLACE INTO cache VALUES (?,?,?,?)", (r["node"], key, size, now))
@@ -1031,8 +1046,9 @@ class Scheduler:
         else:
             self.update(r["id"], ("dispatched", "running"), state="failed", tried=json.dumps(tried),
                         exit_code=code, started=started, finished=finished or now, run_s=wall,
-                        error=f"{error}: {(err or '')[-500:]}", stdout_tail=out, stderr_tail=err,
-                        attempt_log=json.dumps(hist))
+                        error=(f"{error}: {(err or '').strip()[-500:]}" if (err or "").strip() else
+                               f"{error}, no stderr; last stdout: {((out or '').strip().splitlines() or [''])[-1][:200]}"),
+                        stdout_tail=out, stderr_tail=err, attempt_log=json.dumps(hist))
             log("failed", r["id"], "on", r["node"], error, "- giving up")
 
     def run_forever(self) -> None:
@@ -1501,7 +1517,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 att = (q.get("attempt") or [""])[0]
                 offset = int((q.get("offset") or ["0"])[0] or 0)
                 path = s.log_path(parts[1], kind, int(att) if att else None)
-                if not os.path.exists(path) and not att:
+                if not att:     # a running job: its current attempt, not an earlier one's saved log
                     r = s.db().execute("SELECT state, alloc_id FROM jobs WHERE id=?", (parts[1],)).fetchone()
                     if r and r["state"] == "running" and r["alloc_id"]:
                         try:
@@ -1770,6 +1786,9 @@ def cmd_wait(args) -> int:
 
 def cmd_logs(args) -> int:
     q = f"type={'stderr' if args.stderr else 'stdout'}" + (f"&attempt={args.attempt}" if args.attempt else "")
+    j = api("GET", f"/jobs/{args.id}")
+    print(f"[{j['id']}: attempt {args.attempt or j.get('attempts')} on {j.get('node') or '-'}, {j['state']}]",
+          file=sys.stderr, flush=True)
     if not args.follow:
         api_raw(f"/jobs/{args.id}/logs?{q}", sys.stdout.buffer)
         sys.stdout.flush()

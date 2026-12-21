@@ -1,0 +1,107 @@
+# Libraries and toolchains Fred uses, on every compute laptop, so jobs don't
+# need their own setup. Picked from what the Mac and deb have installed
+# (Dec 2026), minus desktop apps and CUDA (the laptops have no NVIDIA GPU).
+#   ansible-playbook libs.yml [--limit NAME] -e @<become-vars>
+# Jobs see it automatically: lb.submit puts /opt/lb/venv/bin first on PATH (so
+# `python3` has torch, numpy, pandas, ...); Node and Rust go last, filling gaps.
+- hosts: linux
+  become: true
+  vars:
+    node_version: "22.21.0"
+    apt_tools:
+      [build-essential, cmake, ninja-build, meson, ccache, clang, lld, gdb, valgrind, pkg-config,
+       libssl-dev, libffi-dev, libopenblas-dev, liblapack-dev, libsndfile1, libsndfile1-dev,
+       python3-dev, python3-venv, python3-pip, golang-go, openjdk-17-jdk-headless,
+       ffmpeg, imagemagick, tesseract-ocr, tesseract-ocr-eng, espeak-ng, poppler-utils,
+       libimage-exiftool-perl, pandoc, sqlite3, zstd, pv, parallel, ripgrep, fd-find,
+       git-lfs, p7zip-full, unzip, tmux, htop, tree, wget, gawk, hyperfine, qemu-utils]
+    py_libs:
+      # science / data
+      [numpy, scipy, pandas, polars, pyarrow, scikit-learn, lightgbm, numba, sympy, networkx,
+       matplotlib, shapely, joblib, tqdm, rich,
+       # ML (CPU torch comes from its own index below)
+       transformers, datasets, accelerate, tokenizers, safetensors, huggingface_hub, diffusers,
+       onnx, onnxruntime, ultralytics, opencv-python-headless, pillow,
+       # speech / audio (speechwarp, speed-ASR)
+       faster-whisper, ctranslate2, jiwer, soundfile, librosa, audiotsm, rapidfuzz,
+       # drones / ArduPilot
+       pymavlink, pyserial, MAVProxy,
+       # web / apps
+       flask, sqlalchemy, requests, httpx, pydantic, beautifulsoup4, lxml, playwright,
+       # documents
+       pymupdf, pypdf, pikepdf, python-docx, python-pptx, xlsxwriter, pytesseract, genanki,
+       # tooling
+       pytest, pyyaml, python-dotenv, regex, zstandard, typer, click, jupytext, nbformat, kaggle]
+  tasks:
+    - name: Only on compute laptops
+      ansible.builtin.meta: end_host
+      when: role != "compute"
+
+    - name: Toolchains and command-line tools
+      ansible.builtin.apt:
+        name: "{{ apt_tools }}"
+        update_cache: true
+        cache_valid_time: 86400
+
+    - name: /opt/lb
+      ansible.builtin.file:
+        path: /opt/lb
+        state: directory
+        owner: "{{ ansible_user }}"
+        mode: "0755"
+
+    - name: Node {{ node_version }} (LTS) in /opt/lb/node
+      ansible.builtin.shell: |
+        set -e
+        cd /opt/lb
+        curl -fsSL https://nodejs.org/dist/v{{ node_version }}/node-v{{ node_version }}-linux-x64.tar.xz -o node.tar.xz
+        rm -rf node && mkdir node && tar -xJf node.tar.xz -C node --strip-components=1 && rm node.tar.xz
+        PATH=/opt/lb/node/bin:$PATH npm install -g pnpm prettier
+      args:
+        creates: /opt/lb/node/bin/pnpm
+      become_user: "{{ ansible_user }}"
+
+    - name: Shared Python venv (uses the system numpy/scipy too)
+      ansible.builtin.shell: |
+        set -e
+        python3 -m venv --system-site-packages /opt/lb/venv
+        /opt/lb/venv/bin/pip install -q --upgrade pip uv
+      args:
+        creates: /opt/lb/venv/bin/uv
+      become_user: "{{ ansible_user }}"
+
+    - name: CPU torch
+      ansible.builtin.shell: |
+        nice -n 10 /opt/lb/venv/bin/uv pip install -q --python /opt/lb/venv/bin/python \
+          --index-url https://download.pytorch.org/whl/cpu torch torchvision torchaudio
+      args:
+        creates: /opt/lb/venv/lib/python3.12/site-packages/torch
+      become_user: "{{ ansible_user }}"
+
+    - name: Python libraries
+      ansible.builtin.shell: |
+        nice -n 10 /opt/lb/venv/bin/uv pip install -q --python /opt/lb/venv/bin/python \
+          {{ py_libs | join(' ') }}
+      register: pylibs
+      changed_when: "'Installed' in pylibs.stderr or 'Installed' in pylibs.stdout"
+      become_user: "{{ ansible_user }}"
+
+    - name: Playwright's Chromium (and its system libraries)
+      ansible.builtin.shell: |
+        /opt/lb/venv/bin/playwright install-deps chromium
+        sudo -u {{ ansible_user }} /opt/lb/venv/bin/playwright install chromium
+      args:
+        creates: "/home/{{ ansible_user }}/.cache/ms-playwright"
+
+    - name: Rust (rustup, for fred)
+      ansible.builtin.shell: curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+      args:
+        creates: "/home/{{ ansible_user }}/.cargo/bin/cargo"
+      become_user: "{{ ansible_user }}"
+
+    - name: Login shells see it too (ssh fred@laptop)
+      ansible.builtin.copy:
+        dest: /etc/profile.d/lb-libs.sh
+        mode: "0644"
+        content: |
+          export PATH=/opt/lb/venv/bin:$PATH:/opt/lb/node/bin:$HOME/.cargo/bin
