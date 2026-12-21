@@ -14,6 +14,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -47,7 +48,9 @@ def probe(host: str, timeout: float = 40) -> dict:
     script += "; echo \"clock=$(date +%s.%N)\""
     t0 = time.time()
     try:
-        out = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "bash", "-s"],
+        local = host == socket.gethostname().split(".")[0]       # wombat checking itself
+        out = subprocess.run(["bash", "-s"] if local else
+                             ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "bash", "-s"],
                              input=script + "\n", capture_output=True, text=True, timeout=timeout).stdout
     except subprocess.TimeoutExpired:
         return {"host": host, "down": True, "why": "timed out"}
