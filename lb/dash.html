@@ -528,6 +528,8 @@ function drawLoad() {
   g += `<path d="${path(3)}" fill="none" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="2 3"/>`;
   g += `<path d="${path(2)}" fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="6 4"/>`;
   g += `<path d="${path(1)}" fill="none" stroke="var(--accent)" stroke-width="2"/>`;
+  if (rows.length < 3) for (const r of rows) for (const [i, c] of [[1, "--accent"], [2, "--warn"]])
+    g += `<circle cx="${x(r[0])}" cy="${y(r[i] || 0)}" r="4" fill="var(${c})" stroke="var(--card)" stroke-width="2"/>`;
   g += `<line id="lx" y1="${T}" y2="${H - B}" stroke="var(--muted)" visibility="hidden"/><rect id="lsel" y="${T}" height="${H - T - B}" fill="var(--accent)" opacity=".12" visibility="hidden"/>`;
   g += `<rect id="lhit" x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/>`;
   svg.setAttribute("height", H); svg.innerHTML = g;
@@ -551,7 +553,8 @@ function drawLoad() {
   $("loadsum").innerHTML = `Over this range: <b>${avg(1).toFixed(1)}${unit}</b> used on average (${(100 * avg(1) / Math.max(avg(3), 1)).toFixed(0)}% of the cluster), peak <b>${pk.toFixed(1)}${unit}</b>, <b>${avg(2).toFixed(1)}${unit}</b> booked.`;
   // per laptop
   const ni = n => d.cols_node.indexOf(n), lo = LS.view ? LS.view[0] : 0, hi = LS.view ? LS.view[1] : 1e12;
-  const trs = Object.entries(d.nodes).map(([name, rs]) => {
+  const DAILY = new Set(["deb", "freds-macbook-pro", "freds-mac"]);
+  const trs = Object.entries(d.nodes).sort((a, b) => DAILY.has(a[0]) - DAILY.has(b[0]) || a[0].localeCompare(b[0])).map(([name, rs]) => {
     rs = rs.filter(r => r[0] >= lo && r[0] <= hi); if (!rs.length) return "";
     const up = rs.filter(r => r[ni("up")] > 0.5), mean = (a, i) => a.length ? a.reduce((s, r) => s + (r[i] || 0), 0) / a.length : 0;
     const pct = (i, tot) => up.length ? (100 * mean(up, i) / Math.max(mean(up, tot), 1e-9)).toFixed(0) + "%" : "–";
