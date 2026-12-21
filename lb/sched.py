@@ -2146,6 +2146,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-LB-Now", f"{time.time():.3f}")    # clients time things by the hub's clock
         self.end_headers()
         self.wfile.write(raw)
 
@@ -2433,6 +2434,13 @@ def sched_url() -> str:
     return f"http://{host}:{PORT}"
 
 
+CLOCK_SKEW = 0.0   # hub clock - this machine's clock, from the last reply (the Mac ran 1 h slow, Dec 2026)
+
+
+def hub_now() -> float:
+    return time.time() + CLOCK_SKEW
+
+
 def api(method: str, path: str, body: dict | None = None, timeout: float = 15):
     from lb.nomad import Nomad
     token = Nomad().token
@@ -2447,6 +2455,10 @@ def api(method: str, path: str, body: dict | None = None, timeout: float = 15):
     for attempt in range(tries):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
+                hub = r.headers.get("X-LB-Now")
+                if hub:
+                    global CLOCK_SKEW
+                    CLOCK_SKEW = float(hub) - time.time()
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             try:
@@ -2492,7 +2504,7 @@ def cmd_status(args) -> int:
             q[k] = getattr(args, k)
     jobs = api("GET", "/jobs?" + urllib.parse.urlencode(q))
     nodes = api("GET", "/nodes")
-    now = time.time()
+    now = hub_now()
     print(f"{'JOB':<30} {'STATE':<10} {'PRI':>3} {'KIND':<16} {'WHERE':<10} {'EST':>12}  NOTE")
     rank = {"running": 0, "dispatched": 1, "queued": 2, "done": 3, "failed": 4, "cancelled": 5}
     for j in sorted(jobs, key=lambda j: (rank[j["state"]], -j["priority"], j["submitted"])):
