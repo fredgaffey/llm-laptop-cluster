@@ -69,6 +69,33 @@
         state: directory
         mode: "0755"
 
+    - name: Folder for Nomad's systemd overrides
+      ansible.builtin.file:
+        path: /etc/systemd/system/nomad.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Start Nomad only once the network is up, and never stop retrying
+      # At boot Nomad used to start before Wi-Fi had a default route, fail
+      # ("No default interface found") and lean on systemd's retry.
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/nomad.service.d/lb-network.conf
+        content: |
+          [Unit]
+          Wants=network-online.target
+          After=network-online.target tailscaled.service
+          StartLimitIntervalSec=0
+          [Service]
+          Restart=always
+          RestartSec=10
+        mode: "0644"
+      register: nomad_net_dropin
+
+    - name: Reload systemd (takes effect at next start; running jobs untouched)
+      when: nomad_net_dropin.changed
+      ansible.builtin.systemd:
+        daemon_reload: true
+
     - name: Run Nomad as fred (daily; jobs then run as fred, never root)
       when: role == 'daily'
       ansible.builtin.copy:
