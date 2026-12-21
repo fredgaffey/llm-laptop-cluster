@@ -1,6 +1,6 @@
 """lb-agent: report this machine's load to the ledger every 15 s.
 
-    python3 -m lb.agent [--ledger http://100.72.212.111:7480] [--name deb]
+    python3 -m lb.agent [--ledger http://100.79.119.47:7480] [--name deb]
 
 Sends CPU load, memory, disk, GPU, and AC/battery state. Reads the ledger
 token from ~/.config/lb/ledger.token. Stdlib only; macOS and Linux.
@@ -21,7 +21,7 @@ import urllib.request
 from lb.power import on_ac
 
 INTERVAL = 15
-DEFAULT_LEDGER = "http://100.72.212.111:7480"
+DEFAULT_LEDGER = "http://100.79.119.47:7480"
 
 
 def _run(cmd: list[str]) -> str:

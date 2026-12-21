@@ -434,3 +434,21 @@ class CantRunHereAndGroupTest(ServiceTest):
         res = self.s.cancel_group("gc")
         self.assertEqual(sorted(x["id"] for x in res), sorted(ids))
         self.assertEqual(self.row(other)["state"], "queued")
+
+
+class MaintTest(ServiceTest):
+    def test_drain_ready_done_repeat(self):
+        import time as _t
+        self.s.step()                                  # snapshot nodes
+        m = self.s.maint_add({"node": "fast", "task": "bios", "lead_s": 0, "every_s": 86400}, "t")[0]
+        self.assertEqual(m["state"], "ready")          # nothing running there
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        self.s.step()
+        self.assertNotEqual(self.row(jid)["node"], "fast")    # drained laptop gets no new job
+        self.s.maint_set(m["id"], "start")
+        done = self.s.maint_set(m["id"], "done")
+        self.assertEqual(done["state"], "done")
+        nxt = [x for x in self.s.maint_view() if x["node"] == "fast"]
+        self.assertEqual(len(nxt), 1)                  # repeat booked
+        self.assertGreater(nxt[0]["due"], _t.time() + 80000)
+        self.assertEqual(nxt[0]["state"], "scheduled")

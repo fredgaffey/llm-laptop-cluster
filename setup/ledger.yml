@@ -1,0 +1,160 @@
+# Claude usage service (lb.ledger), always on.
+#   wombat   serves it: http://<nomad_server_ip>:7480 (lb-sched on :7490 also
+#            answers GET /usage, /usage-history, /slots, /claims). No Claude login there.
+#   Mac, deb run reporters: probe the plan's limits with a tiny Haiku prompt and
+#            POST the reading to wombat. Either one alone keeps it fresh.
+# The write token (~/.config/lb/ledger.token) is copied from the Mac, never printed.
+#   ansible-playbook ledger.yml -e @<become-vars>
+- name: Ledger server (wombat)
+  hosts: wombat
+  become: true
+  vars:
+    lb_dir: /opt/lb
+  tasks:
+    - name: fred's lb config folder
+      ansible.builtin.file:
+        path: "/home/{{ ansible_user }}/.config/lb"
+        state: directory
+        owner: "{{ ansible_user }}"
+        mode: "0700"
+
+    - name: Ledger write token (from the Mac)
+      ansible.builtin.copy:
+        content: "{{ lookup('file', lookup('env', 'HOME') + '/.config/lb/ledger.token') }}\n"
+        dest: "/home/{{ ansible_user }}/.config/lb/ledger.token"
+        owner: "{{ ansible_user }}"
+        mode: "0600"
+      no_log: true
+      notify: restart lb-ledger
+
+    - name: Ledger code (lb/)
+      ansible.posix.synchronize:
+        src: "{{ playbook_dir }}/../lb/"
+        dest: "{{ lb_dir }}/lb/"
+        delete: true
+        rsync_opts: ["--exclude=__pycache__", "--chmod=D755,F644", "--chown=root:root"]
+      notify: restart lb-ledger
+
+    - name: lb-ledger service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-ledger.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=lb-ledger: Claude plan usage for every agent (readings come from the Mac and deb)
+          After=tailscaled.service network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User={{ ansible_user }}
+          WorkingDirectory={{ lb_dir }}
+          Environment=PYTHONPATH={{ lb_dir }} PYTHONDONTWRITEBYTECODE=1
+          ExecStart=/usr/bin/python3 -m lb.ledger --bind {{ nomad_server_ip }} --port 7480 --poll 0
+          Restart=always
+          RestartSec=5
+          MemoryMax=256M
+          CPUQuota=50%
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart lb-ledger
+
+    - name: lb-ledger on
+      ansible.builtin.systemd:
+        name: lb-ledger
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: restart lb-ledger
+      ansible.builtin.systemd:
+        name: lb-ledger
+        state: restarted
+        daemon_reload: true
+
+- name: Usage reporter (deb)
+  hosts: deb
+  become: false
+  vars:
+    lb_repo: "/home/{{ ansible_user }}/random_stuff/load_balancer"
+  tasks:
+    - name: Ledger write token (from the Mac)
+      ansible.builtin.copy:
+        content: "{{ lookup('file', lookup('env', 'HOME') + '/.config/lb/ledger.token') }}\n"
+        dest: "/home/{{ ansible_user }}/.config/lb/ledger.token"
+        mode: "0600"
+      no_log: true
+
+    - name: Reporter unit
+      ansible.builtin.copy:
+        dest: "/home/{{ ansible_user }}/.config/systemd/user/lb-ledger-report.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=lb-ledger reporter: Claude usage readings to wombat
+
+          [Service]
+          WorkingDirectory={{ lb_repo }}
+          Environment=PYTHONPATH={{ lb_repo }} PYTHONDONTWRITEBYTECODE=1 PATH=/home/{{ ansible_user }}/.local/bin:/usr/local/bin:/usr/bin:/bin
+          ExecStart=/usr/bin/python3 -m lb.ledger --report-to http://{{ nomad_server_ip }}:7480 --poll 60
+          Restart=always
+          RestartSec=30
+          Nice=10
+
+          [Install]
+          WantedBy=default.target
+      register: unit
+
+    - name: Reporter enabled and (re)started
+      ansible.builtin.shell: |
+        export XDG_RUNTIME_DIR=/run/user/$(id -u)
+        systemctl --user daemon-reload
+        systemctl --user enable lb-ledger-report >/dev/null 2>&1
+        systemctl --user {{ 'restart' if unit.changed else 'start' }} lb-ledger-report
+        systemctl --user is-active lb-ledger-report
+      changed_when: unit.changed
+
+- name: Usage reporter (Mac)
+  hosts: mac
+  tasks:
+    - name: Reporter launch agent
+      ansible.builtin.copy:
+        dest: "{{ ansible_env.HOME }}/Library/LaunchAgents/lb.ledger-report.plist"
+        mode: "0644"
+        content: |
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <!-- Managed by load_balancer/setup/ledger.yml: Claude usage readings to wombat. -->
+          <plist version="1.0">
+          <dict>
+            <key>Label</key><string>lb.ledger-report</string>
+            <key>ProgramArguments</key>
+            <array>
+              <string>/usr/bin/python3</string><string>-m</string><string>lb.ledger</string>
+              <string>--report-to</string><string>http://{{ nomad_server_ip }}:7480</string>
+              <string>--poll</string><string>60</string>
+            </array>
+            <key>WorkingDirectory</key><string>{{ ansible_env.HOME }}/random_stuff/load_balancer</string>
+            <key>EnvironmentVariables</key>
+            <dict>
+              <key>PYTHONPATH</key><string>{{ ansible_env.HOME }}/random_stuff/load_balancer</string>
+              <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
+              <key>PATH</key><string>{{ ansible_env.HOME }}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+            </dict>
+            <key>RunAtLoad</key><true/>
+            <key>KeepAlive</key><true/>
+            <key>ThrottleInterval</key><integer>30</integer>
+            <key>ProcessType</key><string>Background</string>
+            <key>StandardOutPath</key><string>{{ ansible_env.HOME }}/Library/Logs/lb-ledger-report.log</string>
+            <key>StandardErrorPath</key><string>{{ ansible_env.HOME }}/Library/Logs/lb-ledger-report.log</string>
+          </dict>
+          </plist>
+      register: plist
+
+    - name: Reporter loaded
+      ansible.builtin.shell: |
+        if [ "{{ plist.changed }}" = "True" ]; then launchctl bootout gui/$(id -u)/lb.ledger-report 2>/dev/null || true; sleep 1; fi
+        launchctl print gui/$(id -u)/lb.ledger-report >/dev/null 2>&1 || { launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/lb.ledger-report.plist && echo loaded; }
+      register: loaded
+      changed_when: "'loaded' in loaded.stdout"

@@ -345,6 +345,31 @@ def disk_free_gb() -> float:
 _gpu_cache: tuple[float, str | None] = (0.0, None)
 
 
+_GPU_STATS = {"at": 0.0, "val": None}
+
+
+def gpu_stats(max_age: float = 10.0):
+    """NVIDIA GPU use for the dashboard: {util, mem_used_gb, mem_total_gb, temp_c,
+    power_w, name}, or None (no NVIDIA GPU, e.g. the Mac). Cached max_age s."""
+    now = time.time()
+    if now - _GPU_STATS["at"] < max_age:
+        return _GPU_STATS["val"]
+    _GPU_STATS["at"] = now
+    val = None
+    if shutil.which("nvidia-smi"):
+        out = _run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,name",
+                    "--format=csv,noheader,nounits"], timeout=15)
+        try:
+            f = [x.strip() for x in out.splitlines()[0].split(",")]
+            val = {"util": int(float(f[0])), "mem_used_gb": round(float(f[1]) / 1024, 1),
+                   "mem_total_gb": round(float(f[2]) / 1024, 1), "temp_c": int(float(f[3])),
+                   "power_w": round(float(f[4])) if f[4] not in ("[N/A]", "N/A") else None, "name": f[5]}
+        except (IndexError, ValueError):
+            val = None
+    _GPU_STATS["val"] = val
+    return val
+
+
 def gpu_busy(cfg: dict, ours: set[int], max_age: float = 10.0) -> str | None:
     """What keeps the NVIDIA GPU busy, if anything: a CUDA process that isn't
     one of our jobs, or utilisation >= gpu_busy_pct with no job of ours on it.
@@ -570,6 +595,7 @@ class Watcher:
                 "idle_s": o.idle_s, "idle_source": src, "cpu_pct": o.cpu_pct,
                 "mem_free_gb": o.mem_free_gb, "disk_free_gb": o.disk_free_gb, "gpu": o.gpu,
                 "on_ac": o.on_ac, "jobs": allocs, "fake": fake, "os": platform.system().lower(),
+                "gpu_stats": gpu_stats(), "load1": round(os.getloadavg()[0], 2),
                 "paused_s": round(now - self.policy.paused_since) if self.policy.paused else None}
         try:
             self.post(f"/daily/{self.node}", body)

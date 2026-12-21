@@ -26,6 +26,13 @@ Reads are open to the tailnet. Writes need the header X-LB-Token (the token
 is in ~/.config/lb/ledger.token on each machine).
 
     python3 -m lb.ledger [--bind 100.x.y.z] [--port 7480] [--poll 60]
+    python3 -m lb.ledger --poll 0 ...              # serve only (wombat: no Claude login there)
+    python3 -m lb.ledger --report-to URL --poll 60  # probe here, POST /report to URL (Mac, deb)
+
+The hub is wombat (http://100.79.119.47:7480; lb-sched also answers GET /usage,
+/history, /slots and /claims on :7490). The Mac and deb run reporters: either one
+keeps the readings fresh. Each skips its probe when the hub's reading is already fresh,
+so two reporters cost no more than one.
 """
 from __future__ import annotations
 
@@ -513,6 +520,43 @@ def poller(ledger: Ledger, every: int) -> None:
         time.sleep(every)
 
 
+def reporter(url: str, every: int, token: str) -> None:
+    """Probe here (this machine has a Claude login) and send readings to the hub."""
+    import urllib.request
+    url = url.rstrip("/")
+    while True:
+        for a in load_accounts():
+            try:
+                with urllib.request.urlopen(f"{url}/usage", timeout=10) as r:
+                    acc = (json.loads(r.read()).get("accounts") or {}).get(a["name"]) or {}
+                if acc.get("age_s") is not None and acc["age_s"] < every * 0.9:
+                    continue        # another reporter just sent one
+            except Exception:
+                pass
+            try:
+                os.makedirs(PROBE_DIR, exist_ok=True)
+                env = dict(os.environ, CLAUDE_CONFIG_DIR=os.path.expanduser(a["config_dir"]))
+                p = subprocess.run(["claude", "-p", "Reply with one word: ok", "--model", "haiku",
+                                    "--output-format", "stream-json", "--verbose"],
+                                   cwd=PROBE_DIR, env=env, capture_output=True, text=True, timeout=120)
+                ev = None
+                for line in p.stdout.splitlines():
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if d.get("type") == "rate_limit_event":
+                        ev = d
+                if ev:
+                    req = urllib.request.Request(f"{url}/report", method="POST",
+                                                 data=json.dumps({"account": a["name"], "event": ev}).encode(),
+                                                 headers={"Content-Type": "application/json", "X-LB-Token": token})
+                    urllib.request.urlopen(req, timeout=10).read()
+            except Exception as e:
+                print(f"report {a['name']} failed: {e}", flush=True)
+        time.sleep(every)
+
+
 def load_token() -> str:
     if not os.path.exists(TOKEN_FILE):
         os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
@@ -525,12 +569,18 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="lb-ledger")
     ap.add_argument("--bind", default=None, help="address (default: this machine's Tailscale IP)")
     ap.add_argument("--port", type=int, default=7480)
-    ap.add_argument("--poll", type=int, default=60)
+    ap.add_argument("--poll", type=int, default=60, help="seconds between probes; 0 = never probe here")
+    ap.add_argument("--report-to", metavar="URL", help="don't serve: probe here and POST readings to this hub")
     args = ap.parse_args(argv)
+    if args.report_to:
+        print(f"lb-ledger reporter -> {args.report_to} (every {args.poll}s)", flush=True)
+        reporter(args.report_to, max(args.poll, 30), load_token())
+        return 0
     bind = args.bind or subprocess.run(["tailscale", "ip", "-4"], capture_output=True,
                                        text=True).stdout.split()[0]
     ledger = Ledger(Store(), load_accounts(), load_token())
-    threading.Thread(target=poller, args=(ledger, args.poll), daemon=True).start()
+    if args.poll > 0:
+        threading.Thread(target=poller, args=(ledger, args.poll), daemon=True).start()
     print(f"lb-ledger on http://{bind}:{args.port}  (poll every {args.poll}s)", flush=True)
     ThreadingHTTPServer((bind, args.port), make_handler(ledger)).serve_forever()
     return 0

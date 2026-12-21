@@ -50,12 +50,47 @@
   .st-failed { color: var(--bad); font-weight: 600; } .st-queued, .st-dispatched { color: var(--warn); }
   .st-cancelled { color: var(--muted); }
   .empty { color: var(--muted); padding: 10px; }
+  .usage { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; gap: 12px; padding: 0 24px; }
+  @media (max-width: 800px) { .usage { grid-template-columns: 1fr; } }
+  .big { font-size: 34px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .row2 { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 8px; font-size: 13px; }
+  .row2 b { font-variant-numeric: tabular-nums; }
+  .verdict { margin-top: 10px; padding: 8px 10px; border-radius: 8px; font-size: 14px; font-weight: 600; }
+  .verdict.good { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+  .verdict.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+  .verdict.bad { background: color-mix(in srgb, var(--bad) 14%, transparent); color: var(--bad); }
+  svg.chart { width: 100%; height: 230px; display: block; }
+  svg.chart text { fill: var(--muted); font-size: 11px; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); margin-top: 4px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 18px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 5px; }
+  details { padding: 10px 24px 0; } summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+  .tip { position: fixed; pointer-events: none; background: var(--card); border: 1px solid var(--line);
+         border-radius: 6px; padding: 5px 8px; font-size: 12px; display: none; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
   footer { color: var(--muted); font-size: 12px; padding: 18px 24px 30px; }
   .stale { color: var(--bad); font-weight: 600; }
 </style>
 </head>
 <body>
 <header><h1>Laptop cluster</h1><div class="sub" id="when">loading…</div></header>
+<section style="padding-top:0"><h2>Claude usage</h2></section>
+<div class="usage">
+  <div class="card" id="ucard"><div class="sub">loading usage…</div></div>
+  <div class="card"><div class="sub" style="margin-bottom:4px">Weekly limit this week</div>
+    <svg class="chart" id="wchart" role="img" aria-label="weekly usage chart"></svg>
+    <div class="legend"><span><i style="border-color:var(--accent)"></i>used</span>
+      <span><i style="border-color:var(--muted);border-top-style:dotted"></i>even pace to 100% at reset</span>
+      <span><i style="border-color:var(--warn);border-top-style:dashed"></i>forecast at your last-6 h rate</span></div>
+  </div>
+</div>
+<details id="umore"><summary>More usage detail</summary>
+  <div class="usage" style="padding:10px 0 0">
+    <div class="card"><div class="sub" style="margin-bottom:4px">5-hour window</div>
+      <svg class="chart" id="fchart" role="img" aria-label="5-hour usage chart"></svg></div>
+    <div class="card"><div class="sub" style="margin-bottom:4px">Weekly % used per day</div><div id="perday"></div></div>
+  </div>
+</details>
+<div class="tip" id="tip"></div>
+<section><h2>Laptops</h2></section>
 <div class="totals" id="totals"></div>
 <div class="grid" id="nodes"></div>
 <section><h2>Running and queued</h2><div id="active"></div></section>
@@ -81,6 +116,9 @@ function nodeCard(n) {
   if (n.role === "daily") {
     const st = (n.daily && n.daily.state) || "no-report";
     tag = `<span class="tag ${st === "idle" ? "good" : "warn"}">daily · ${esc(st)}</span>`;
+  } else if (n.maint && n.maint.state !== "scheduled") {
+    const m = n.maint;
+    tag = `<span class="tag ${m.state === "ready" ? "good" : "warn"}">maintenance · ${m.state === "ready" ? "READY" : esc(m.state)}</span>`;
   } else if (!n.in_pool) tag = `<span class="tag warn">leased</span>`;
   const coresUsed = ((n.cpu_total - n.cpu_free) / 1000).toFixed(1).replace(/\.0$/, "");
   const facts = [];
@@ -88,12 +126,17 @@ function nodeCard(n) {
   if (hw.temp_c != null) facts.push(`<span class="${hw.temp_c >= 95 ? "badv" : hw.temp_c >= 85 ? "warnv" : ""}">${hw.temp_c}°C</span>`);
   if (hw.battery != null) facts.push(`<span class="${hw.on_ac === false ? "badv" : ""}">🔋 ${hw.battery}%${hw.on_ac === false ? " ON BATTERY" : ""}</span>`);
   if (hw.disk_free_gb != null) facts.push(`disk ${hw.disk_free_gb} GB free`);
+  const gpu = hw.gpu ? `${meter("GPU " + esc(hw.gpu.name.replace(/NVIDIA GeForce |Laptop GPU/g, "")) + " · " + hw.gpu.util + "% busy · " + hw.gpu.temp_c + "°C" + (hw.gpu.power_w != null ? " · " + hw.gpu.power_w + " W" : ""),
+                       hw.gpu.mem_used_gb, hw.gpu.mem_total_gb, " GB")}` : "";
+  const mline = n.maint ? `<div class="jobs">🔧 ${esc(n.maint.task)} · ${n.maint.state === "scheduled" ? "due " + new Date(n.maint.due * 1000).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"}) : n.maint.state}</div>` : "";
   const stale = hw.age_s != null && hw.age_s > 90 ? ` <span class="stale">(no report ${dur(hw.age_s)})</span>` : "";
   return `<div class="card ${n.in_pool === false && n.role !== "daily" ? "off" : ""}">
     <div class="name"><span>${esc(n.name)}</span>${tag}</div>
     ${meter("cores booked", coresUsed, n.cores || n.cpu_total / 1000, "")}
     ${meter("memory booked", ((n.mem_total - n.mem_free) / 1024).toFixed(1), (n.mem_total / 1024).toFixed(0), " GB")}
+    ${gpu}
     <div class="facts">${facts.join("") ? facts.join(" · ") : "<span>no hardware report</span>"}${stale}</div>
+    ${mline}
     <div class="jobs">${n.jobs.length} job${n.jobs.length === 1 ? "" : "s"}${n.jobs.length ? ": " + n.jobs.map(esc).join(", ") : ""}</div>
   </div>`;
 }
@@ -131,7 +174,103 @@ async function tick() {
     $("when").innerHTML = `<span class="stale">can't reach the scheduler (${esc(e.message)})</span>`;
   }
 }
+// ------------------------------------------------------------ usage
+const H = 3600;
+function fmtIn(s) { if (s <= 0) return "now"; const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / H), m = Math.floor(s % H / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`; }
+function rate(rows, idx, hours, now) {   // %/h over the last `hours`, from readings in the same window
+  const since = now - hours * H, cur = rows[rows.length - 1];
+  const win = rows.filter(r => r[0] >= since && r[idx + 1] === cur[idx + 1]);
+  if (win.length < 2) return null;
+  const dt = (win[win.length - 1][0] - win[0][0]) / H;
+  return dt > 0.2 ? Math.max(0, (win[win.length - 1][idx] - win[0][idx]) / dt) : null;
+}
+function lineChart(svg, rows, idx, resetIdx, windowS, opts) {
+  const W = svg.clientWidth || 600, Hh = 230, L = 34, R = 12, T = 10, B = 22;
+  if (!rows.length) { svg.innerHTML = `<text x="${L}" y="40">no readings yet</text>`; return; }
+  const cur = rows[rows.length - 1], reset = cur[resetIdx], start = reset - windowS, now = cur[0];
+  const pts = rows.filter(r => r[resetIdx] === reset);
+  const x = t => L + (W - L - R) * (t - start) / windowS;
+  const y = p => T + (Hh - T - B) * (1 - Math.min(p, 110) / 110);
+  let g = "";
+  for (const p of [0, 25, 50, 75, 100]) {
+    g += `<line x1="${L}" x2="${W - R}" y1="${y(p)}" y2="${y(p)}" stroke="var(--line)" ${p === 100 ? 'stroke-width="1.5" stroke="var(--bad)" stroke-opacity=".5"' : ""}/>`;
+    g += `<text x="${L - 6}" y="${y(p) + 4}" text-anchor="end">${p}%</text>`;
+  }
+  const ticks = windowS > 86400 ? 7 : 5;
+  for (let i = 0; i <= ticks; i++) {
+    const t = start + windowS * i / ticks;
+    const lbl = windowS > 86400 ? new Date(t * 1000).toLocaleDateString([], {weekday: "short"})
+                                : new Date(t * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+    g += `<text x="${x(t)}" y="${Hh - 6}" text-anchor="middle">${lbl}</text>`;
+  }
+  g += `<line x1="${x(start)}" y1="${y(0)}" x2="${x(reset)}" y2="${y(100)}" stroke="var(--muted)" stroke-dasharray="2 4" stroke-width="1.5"/>`;
+  if (opts.rate != null) {
+    const end = Math.min(reset, now + Math.max(0, (100 - cur[idx])) / Math.max(opts.rate, 1e-6) * H);
+    const pEnd = cur[idx] + opts.rate * (end - now) / H;
+    g += `<line x1="${x(now)}" y1="${y(cur[idx])}" x2="${x(end)}" y2="${y(pEnd)}" stroke="var(--warn)" stroke-dasharray="6 4" stroke-width="2"/>`;
+    g += `<text x="${Math.min(x(end) + 4, W - R - 30)}" y="${y(pEnd) - 6}" style="fill:var(--warn);font-weight:600">${pEnd.toFixed(0)}%</text>`;
+  }
+  const d = pts.map((r, i) => `${i ? "L" : "M"}${x(r[0]).toFixed(1)},${y(r[idx]).toFixed(1)}`).join("");
+  g += `<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>`;
+  g += `<circle cx="${x(now)}" cy="${y(cur[idx])}" r="4" fill="var(--accent)" stroke="var(--card)" stroke-width="2"/>`;
+  g += `<rect x="${L}" y="${T}" width="${W - L - R}" height="${Hh - T - B}" fill="transparent" class="hit"/>`;
+  svg.setAttribute("viewBox", `0 0 ${W} ${Hh}`);
+  svg.innerHTML = g;
+  const tip = $("tip");
+  svg.querySelector(".hit").onmousemove = ev => {
+    const bx = svg.getBoundingClientRect(), t = start + (ev.clientX - bx.left - L) / (W - L - R) * windowS;
+    let best = pts[0]; for (const r of pts) if (Math.abs(r[0] - t) < Math.abs(best[0] - t)) best = r;
+    tip.style.display = "block"; tip.style.left = ev.clientX + 12 + "px"; tip.style.top = ev.clientY + 12 + "px";
+    tip.innerHTML = `${new Date(best[0] * 1000).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"})}<br><b>${best[idx]}%</b> used`;
+  };
+  svg.querySelector(".hit").onmouseleave = () => tip.style.display = "none";
+}
+async function usageTick() {
+  try {
+    const [u, h] = await Promise.all([fetch("usage", {cache: "no-store"}).then(r => r.json()),
+                                      fetch("usage-history?hours=170", {cache: "no-store"}).then(r => r.json())]);
+    const name = Object.keys(u.accounts || {})[0];
+    if (!name) { $("ucard").innerHTML = `<div class="sub">no usage readings yet</div>`; return; }
+    const a = u.accounts[name], rows = (h[name] || []).filter(r => r[3] != null);
+    const now = u.now, wk = a.seven_day, fv = a.five_hour;
+    const left = wk.resets_at - now, hoursLeft = left / H;
+    const r1 = rate(rows, 3, 1, now), r6 = rate(rows, 3, 6, now), rWeek = rate(rows, 3, 24 * 7, now);
+    const useRate = r6 ?? r1 ?? rWeek;
+    const forecast = useRate != null ? wk.pct + useRate * hoursLeft : null;
+    const even = (100 - wk.pct) / Math.max(hoursLeft, 0.01);
+    let cls = "good", txt;
+    if (forecast == null) { cls = "warn"; txt = "Not enough readings yet for a forecast"; }
+    else if (forecast >= 100) {
+      const hitIn = (100 - wk.pct) / Math.max(useRate, 1e-6) * H;
+      cls = "bad"; txt = `At this rate you hit the weekly limit in ${fmtIn(hitIn)}, ${fmtIn(left - hitIn)} before it resets. Slow to ${even.toFixed(1)}%/h to last.`;
+    } else if (forecast >= 85) { cls = "warn"; txt = `On track for ${forecast.toFixed(0)}% at reset: close. You can afford ${even.toFixed(1)}%/h.`; }
+    else txt = `On track for ${forecast.toFixed(0)}% at reset. Room for ${even.toFixed(1)}%/h (now ${useRate.toFixed(1)}%/h).`;
+    const f = v => v == null ? "–" : v.toFixed(1) + "%/h";
+    $("ucard").innerHTML = `
+      <div class="sub">Weekly limit</div><div class="big">${wk.pct}%</div>
+      <div class="sub">resets in ${fmtIn(left)} (${new Date(wk.resets_at * 1000).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"})})</div>
+      <div class="row2"><span>5-hour <b>${fv.pct}%</b> · resets in ${fmtIn(fv.resets_at - now)}</span></div>
+      <div class="row2"><span>last 1 h <b>${f(r1)}</b></span><span>last 6 h <b>${f(r6)}</b></span><span>this week <b>${f(rWeek)}</b></span></div>
+      <div class="row2"><span>even pace to reset <b>${even.toFixed(1)}%/h</b></span><span>agents now <b>${a.advice?.agents_now ?? "–"}</b></span></div>
+      <div class="verdict ${cls}">${txt}</div>
+      <div class="sub" style="margin-top:6px">reading ${a.age_s}s old · ${esc(a.source)}</div>`;
+    lineChart($("wchart"), rows, 3, 4, 7 * 86400, {rate: useRate});
+    if ($("umore").open) {
+      lineChart($("fchart"), rows.filter(r => r[1] != null), 1, 2, 5 * H, {rate: rate(rows, 1, 1, now)});
+      const byDay = {};
+      for (const r of rows.filter(r => r[4] === wk.resets_at)) {
+        const k = new Date(r[0] * 1000).toLocaleDateString([], {weekday: "short", day: "numeric", month: "short"});
+        (byDay[k] = byDay[k] || []).push(r[3]);
+      }
+      $("perday").innerHTML = `<table><tr><th>Day</th><th style="text-align:right">Used that day</th><th style="text-align:right">End of day</th></tr>` +
+        Object.entries(byDay).map(([k, v]) => `<tr><td>${k}</td><td class="num">${(Math.max(...v) - Math.min(...v)).toFixed(0)}%</td><td class="num">${Math.max(...v)}%</td></tr>`).join("") + `</table>`;
+    }
+  } catch (e) { $("ucard").innerHTML = `<div class="stale">usage not available (${esc(e.message)})</div>`; }
+}
+$("umore").addEventListener("toggle", usageTick);
 tick(); setInterval(tick, 5000);
+usageTick(); setInterval(usageTick, 30000);
 </script>
 </body>
 </html>

@@ -433,6 +433,9 @@ CREATE TABLE IF NOT EXISTS leases(
   owner_state TEXT, decision TEXT, decision_why TEXT, baseline INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS daily(
   node TEXT PRIMARY KEY, state TEXT, available INT, reason TEXT, report TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS maint(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, node TEXT, task TEXT, due REAL, lead_s REAL,
+  every_s REAL, state TEXT, note TEXT, created REAL, updated REAL, done_at REAL);
 """
 
 
@@ -742,7 +745,8 @@ class Scheduler:
         self.track(now)
         all_nodes = self.snapshot(now)
         self.lease_tick(now)
-        held = self.leased_nodes()
+        self.maint_tick(now)
+        held = self.leased_nodes() | set(self.maint_nodes())
         avail = self.daily_available(now)
         # Daily laptops (the Mac, deb) join the pool only while their user is away.
         nodes = [n for n in all_nodes if n.name not in held and (n.role != "daily" or n.name in avail)]
@@ -1159,6 +1163,97 @@ class Scheduler:
             raise NotFound(f"{node} has no lease")
         return r
 
+    # ---------------------------------------------------------------- maintenance
+    # Planned work on a laptop (BIOS change, upgrades, reboot). From due - lead the
+    # laptop takes no new jobs; its running jobs finish. Empty -> "ready". Then
+    # start -> done (a repeating task books its next date) and it rejoins the pool.
+    MAINT_OPEN = ("scheduled", "draining", "ready", "in_progress")
+
+    def maint_add(self, body: dict, who: str) -> list[dict]:
+        nodes = body.get("node")
+        if nodes == "all":
+            with self.lock:
+                nodes = [n.name for n in self.all_nodes if n.role != "daily"]
+        elif isinstance(nodes, str):
+            nodes = [nodes]
+        with self.lock:
+            known = {n.name for n in self.all_nodes}
+        if not nodes or any(n not in known for n in nodes):
+            raise ValueError(f"node must be one of {sorted(known)} or 'all'")
+        task = str(body.get("task") or "").strip()[:200]
+        if not task:
+            raise ValueError("say what the maintenance is (task)")
+        now = time.time()
+        due = float(body.get("due") or now)
+        lead = float(body.get("lead_s") if body.get("lead_s") is not None else 3600)
+        every = float(body.get("every_s") or 0) or None
+        out = []
+        for n in nodes:
+            c = self.db().execute(
+                "INSERT INTO maint(node, task, due, lead_s, every_s, state, note, created, updated) "
+                "VALUES (?,?,?,?,?,?,?,?,?)", (n, task, due, lead, every, "scheduled", f"by {who}", now, now))
+            out.append(self.maint_row(c.lastrowid))
+            log("maintenance", n, task, "due", time.strftime("%d %b %H:%M", time.localtime(due)))
+        self.maint_tick(now)
+        return [self.maint_row(o["id"]) for o in out]
+
+    def maint_row(self, mid: int) -> dict:
+        r = self.db().execute("SELECT * FROM maint WHERE id=?", (mid,)).fetchone()
+        if r is None:
+            raise LookupError(f"no maintenance #{mid}")
+        d = dict(r)
+        d["running_jobs"] = self.db().execute(
+            "SELECT COUNT(*) FROM jobs WHERE node=? AND state IN ('dispatched','running')", (r["node"],)).fetchone()[0]
+        return d
+
+    def maint_tick(self, now: float) -> None:
+        for r in self.db().execute(
+                "SELECT * FROM maint WHERE state IN ('scheduled','draining')").fetchall():
+            busy = self.db().execute("SELECT COUNT(*) FROM jobs WHERE node=? AND state IN ('dispatched','running')",
+                                     (r["node"],)).fetchone()[0]
+            new = r["state"]
+            if r["state"] == "scheduled" and now >= r["due"] - (r["lead_s"] or 0):
+                new = "draining"
+            if new == "draining" and busy == 0:
+                new = "ready"
+            if new != r["state"]:
+                self.db().execute("UPDATE maint SET state=?, updated=? WHERE id=?", (new, now, r["id"]))
+                log("maintenance", r["node"], f"#{r['id']}", r["task"], "->", new)
+
+    def maint_set(self, mid: int, action: str, note: str = "") -> dict:
+        r = self.maint_row(mid)
+        now = time.time()
+        if action == "start":
+            if r["state"] not in ("draining", "ready", "scheduled"):
+                raise ValueError(f"#{mid} is {r['state']}")
+            self.db().execute("UPDATE maint SET state='in_progress', updated=?, note=? WHERE id=?",
+                              (now, note or r["note"], mid))
+        elif action in ("done", "cancel"):
+            if r["state"] not in self.MAINT_OPEN:
+                raise ValueError(f"#{mid} is already {r['state']}")
+            self.db().execute("UPDATE maint SET state=?, updated=?, done_at=?, note=? WHERE id=?",
+                              ("done" if action == "done" else "cancelled", now, now, note or r["note"], mid))
+            if action == "done" and r["every_s"]:
+                due = max(r["due"], now) + r["every_s"]
+                self.db().execute(
+                    "INSERT INTO maint(node, task, due, lead_s, every_s, state, note, created, updated) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (r["node"], r["task"], due, r["lead_s"], r["every_s"], "scheduled", "repeat", now, now))
+        else:
+            raise ValueError("action: start | done | cancel")
+        log("maintenance", r["node"], f"#{mid}", action)
+        return self.maint_row(mid)
+
+    def maint_view(self, all_: bool = False) -> list[dict]:
+        q = "SELECT id FROM maint " + ("" if all_ else
+             f"WHERE state IN ({','.join(repr(x) for x in self.MAINT_OPEN)}) ") + "ORDER BY due"
+        return [self.maint_row(r["id"]) for r in self.db().execute(q)]
+
+    def maint_nodes(self) -> dict[str, str]:
+        """Laptops that take no new jobs because of maintenance: node -> state."""
+        return {r["node"]: r["state"] for r in self.db().execute(
+            "SELECT node, state FROM maint WHERE state IN ('draining','ready','in_progress')")}
+
     def leased_nodes(self) -> set[str]:
         return {r["node"] for r in self.db().execute(
             f"SELECT node FROM leases WHERE state IN ({','.join('?' * len(LEASE_HELD))})", LEASE_HELD)}
@@ -1421,8 +1516,25 @@ class Scheduler:
     def dash_data(self) -> dict:
         now = time.time()
         nodes = self.nodes_view()
+        maint = {}
+        for m in self.maint_view():
+            maint.setdefault(m["node"], m)
+        daily = {r["node"]: r for r in self.db().execute("SELECT * FROM daily")}
         for n in nodes:
+            if n["name"] in maint:
+                m = maint[n["name"]]
+                n["maint"] = {"id": m["id"], "task": m["task"], "state": m["state"], "due": m["due"]}
             hw = dict(self.hw.get(n["name"]) or {})
+            if not hw and n["name"] in daily:
+                # the Mac / deb: from their idle watcher's report
+                try:
+                    rep = json.loads(daily[n["name"]]["report"] or "{}")
+                except ValueError:
+                    rep = {}
+                hw = {"load1": rep.get("load1"), "on_ac": rep.get("on_ac"),
+                      "mem_avail_gb": rep.get("mem_free_gb"), "disk_free_gb": rep.get("disk_free_gb"),
+                      "gpu": rep.get("gpu_stats"), "at": daily[n["name"]]["at"]}
+                hw = {k: v for k, v in hw.items() if v is not None}
             if hw:
                 hw["age_s"] = round(now - hw.pop("at"))
             n["hw"] = hw
@@ -1546,6 +1658,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if method == "GET" and parts[:1] in (["usage"], ["slots"], ["claims"]) or \
+                (method == "GET" and parts == ["usage-history"]):
+            # Claude plan usage, from lb-ledger on this machine (:7480): one address for agents.
+            path = "/history" if parts == ["usage-history"] else url.path
+            try:
+                with urllib.request.urlopen(f"http://{self.server.server_address[0]}:7480{path}"
+                                            + (f"?{url.query}" if url.query else ""), timeout=5) as r:
+                    return self.send(200, json.loads(r.read()))
+            except Exception as e:
+                return self.send(502, {"error": f"lb-ledger not answering: {e}"})
         if method == "GET" and parts == ["dash", "data"]:
             return self.send(200, self.server.sched.dash_data())
         if method == "POST" and len(parts) == 2 and parts[0] == "hw":
@@ -1674,6 +1796,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         return self.send(200, s.ready(node, str(body.get("why", ""))))
                     if act == "needs-reinstall":
                         return self.send(200, s.needs_reinstall(node, str(body.get("why", ""))))
+            if parts[:1] == ["maint"]:
+                if method == "GET" and len(parts) == 1:
+                    return self.send(200, s.maint_view("all" in q))
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}") if method == "POST" and n else {}
+                if method == "POST" and len(parts) == 1:
+                    return self.send(201, s.maint_add(body, who))
+                if method == "POST" and len(parts) == 3:
+                    return self.send(200, s.maint_set(int(parts[1]), parts[2], str(body.get("note", ""))))
             if method == "GET" and parts == ["reclaim"]:
                 return self.send(200, s.reclaim_view())
             if method == "GET" and parts == ["history"]:
@@ -1918,6 +2049,53 @@ def parse_duration(s: str) -> float:
     return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
 
 
+def parse_when(s: str) -> float:
+    """now | +2h | 2026-12-22 09:00 | 09:00 (today, or tomorrow if past)."""
+    s = s.strip()
+    if s in ("now", ""):
+        return time.time()
+    if s.startswith("+"):
+        return time.time() + parse_duration(s[1:])
+    import datetime as _dt
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+        try:
+            return _dt.datetime.strptime(s, fmt).timestamp()
+        except ValueError:
+            pass
+    try:
+        t = _dt.datetime.combine(_dt.date.today(), _dt.datetime.strptime(s, "%H:%M").time())
+        if t.timestamp() < time.time():
+            t += _dt.timedelta(days=1)
+        return t.timestamp()
+    except ValueError:
+        raise SystemExit(f"lb-sched: not a time: {s!r} (now, +2h, 09:00, 2026-12-22 09:00)")
+
+
+def cmd_maint(args) -> int:
+    if args.action in (None, "list"):
+        rows = api("GET", "/maint" + ("?all" if args.all else ""))
+        if not rows:
+            print("(no maintenance planned)")
+        for m in rows:
+            print(f"#{m['id']:<4} {m['node']:<8} {m['state']:<12} due {time.strftime('%a %d %b %H:%M', time.localtime(m['due']))}"
+                  f"  jobs {m['running_jobs']}" + (f"  every {fmt_s(m['every_s'])}" if m.get("every_s") else "")
+                  + f"  {m['task']}")
+        return 0
+    if args.action == "add":
+        if not args.target or not args.task:
+            raise SystemExit("lb-sched: maint add NODE|all --task '...' [--at now|+2h|09:00] [--every 30d] [--lead 1h]")
+        body = {"node": args.target, "task": args.task, "due": parse_when(args.at),
+                "lead_s": parse_duration(args.lead), "every_s": parse_duration(args.every) if args.every else None}
+        for m in api("POST", "/maint", body):
+            print(f"#{m['id']} {m['node']}: {m['state']} ({m['running_jobs']} job(s) still running there)")
+        return 0
+    if not args.target:
+        raise SystemExit(f"lb-sched: maint {args.action} <id>")
+    m = api("POST", f"/maint/{int(args.target)}/{args.action}", {"note": args.note or ""})
+    print(f"#{m['id']} {m['node']}: {m['state']}")
+    return 0
+
+
 def coord_log(line: str) -> None:
     """START/STOP lines in ~/usage-coord/log.md (on the Mac), where sessions announce big work."""
     path = os.path.expanduser("~/usage-coord/log.md")
@@ -1989,6 +2167,15 @@ def main(argv: list[str] | None = None) -> int:
     rc = sub.add_parser("reclaim", help="decide and act on dirty laptops (run on a master: Mac or deb)")
     rc.add_argument("--force", action="store_true", help="restore now even if the pool isn't full")
     rc.add_argument("--loop", type=float, metavar="SECONDS", help="keep going, every SECONDS")
+    mt = sub.add_parser("maint", help="planned maintenance: the laptop drains (no new jobs), then you work on it")
+    mt.add_argument("action", nargs="?", choices=["list", "add", "start", "done", "cancel"])
+    mt.add_argument("target", nargs="?", help="add: a laptop or 'all'; start/done/cancel: the #id")
+    mt.add_argument("--task", help="what the maintenance is")
+    mt.add_argument("--at", default="now", help="when it's due: now, +2h, 09:00, 2026-12-22 09:00")
+    mt.add_argument("--lead", default="1h", help="stop new jobs this long before it's due (default 1h)")
+    mt.add_argument("--every", help="repeat, e.g. 30d")
+    mt.add_argument("--note")
+    mt.add_argument("-a", "--all", action="store_true", help="list finished ones too")
     rs = sub.add_parser("restore", help="restore one dirty laptop now (plays + health check)")
     rs.add_argument("node")
     args = ap.parse_args(argv)
@@ -2014,6 +2201,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_wait(args)
     if args.cmd == "logs":
         return cmd_logs(args)
+    if args.cmd == "maint":
+        return cmd_maint(args)
     if args.cmd == "kinds":
         return cmd_kinds(args)
     if args.cmd == "cancel":
