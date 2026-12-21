@@ -200,3 +200,28 @@ Goal: anyone (e.g. Fred's dad) can fix a compute laptop by power-cycling it.
   it 20 minutes.
 - Also bake into the stick: clear Intel RST/IMSM RAID tags (wombat), and restart
   netplan-wpa-* once wpa_supplicant exists (possum's 203/EXEC race).
+
+## Placement: earliest finish time (Fred, 2026-12-21)
+
+Agents only enqueue jobs on the hub; they never pick machines. For each queued job the
+hub estimates, per eligible node (battery rule, RAM, GPU constraints first):
+
+    finish = queue_wait(node) + transfer(missing_bytes(job, node) / bandwidth(src -> node))
+             + run_time(job, node)
+
+and pins the job to the minimum (Nomad constraint on node name); Nomad still runs,
+restarts and enforces the battery rule. Classic HEFT-style list scheduling.
+
+Inputs and where they come from:
+- missing_bytes: git-annex whereis for inputs (exists in lb/submit.py) + a per-node
+  catalogue of cached dependencies/artifacts (node_modules, built VMs, models,
+  containers), keyed by content hash, which jobs declare ("needs: hbc2js-deps@<hash>").
+- bandwidth: learned from real transfers (bytes/s per src->dst pair, EWMA), seeded by
+  a periodic small probe; Tailscale direct vs relay from `tailscale status`.
+- run_time: job hint (--est) at first; then learned per (job kind, node) from history.
+  Unknown node for a known kind: scale by node speed factor (benchmark, then learned).
+- queue_wait: sum of remaining estimated run time of jobs already pinned to the node.
+Every finished job records (kind, node, bytes moved, transfer s, run s) to refine the
+estimates. Good-enough beats perfect: rough estimates already beat "fastest CPU wins"
+whenever data or caches are involved. Example: 300 GB of deps cached on wombat at
+100 MB/s means ~50 min of transfer, so wombat (40 min run) beats possum (15 min run).
