@@ -283,30 +283,36 @@ def _node_methods():
             if r <= d:
                 r += dt.timedelta(days=7)
             return "to " + r.strftime("%a %d %b"), r.timestamp()
-        prev = None
+        # Old tracker: it sometimes read two or three meters (likely more than one
+        # account) interleaved, so whole weeks can't be trusted. Split the readings into
+        # continuous tracks (each reading joins the track it continues: +0..8 %), and use
+        # only long steady ones. Each is priced exactly from usd_minutes when present.
+        tracks: list[dict] = []
         for ts, weekly, data in rows:
             if weekly is None:
                 continue
-            # Clean intervals only: 0..5 % in at most 1 h. (Some weeks the old tracker
-            # logged two weekly limits alternately, e.g. 33 % and 62 %; those jumps
-            # are skipped rather than summed.)
-            if prev is not None and 0 <= weekly - prev <= 5 and ts - prev_ts <= 3600:
-                wk, reset_ts = window(ts)
-                w = weeks.setdefault(wk, {"week": wk, "pct": 0.0, "total": 0, "output": 0, "usd": 0.0,
-                                          "machines": "Mac only", "start": ts, "end": ts, "source": "tracker",
-                                          "resets_at": reset_ts})
-                t = self._sum(json.loads(data or "{}"))
-                exact = usd_between(prev_ts, ts)
-                w["pct"] += weekly - prev
-                w["total"] += t["total"]
-                w["output"] += t["output"]
-                if exact is not None:
-                    w["usd"] += exact
-                    w["machines"] = "all machines (from logs)"
-                else:
-                    w["usd"] += t["usd"]
-                w["end"] = ts
-            prev, prev_ts = weekly, ts
+            fits = [k for k in tracks if 0 <= weekly - k["last"] <= 8 and ts - k["t1"] < 12 * 3600]
+            if fits:
+                k = min(fits, key=lambda k: weekly - k["last"])
+            else:
+                k = {"t0": ts, "p0": weekly, "n": 0, "tok": {"total": 0, "output": 0, "usd": 0.0}}
+                tracks.append(k)
+            k.update(last=weekly, t1=ts, n=k["n"] + 1)
+            t = self._sum(json.loads(data or "{}"))
+            for f in ("total", "output", "usd"):
+                k["tok"][f] += t[f]
+        for k in tracks:
+            pct = k["last"] - k["p0"]
+            if k["n"] < 60 or pct < 8 or k["t1"] - k["t0"] < 18 * 3600:   # long, steady stretches only
+                continue
+            exact = usd_between(k["t0"], k["t1"])
+            label = (dt.datetime.fromtimestamp(k["t0"]).strftime("%d %b") + "–"
+                     + dt.datetime.fromtimestamp(k["t1"]).strftime("%d %b"))
+            weeks["T" + str(k["t0"])] = {
+                "week": label, "pct": float(pct), "total": k["tok"]["total"], "output": k["tok"]["output"],
+                "usd": exact if exact is not None else k["tok"]["usd"],
+                "machines": "all machines (from logs)" if exact is not None else "Mac only",
+                "start": k["t0"], "end": k["t1"], "source": "tracker"}
         # ledger era: per weekly window
         for reset, lo, hi, t0, t1 in self.db.execute(
                 "SELECT week_reset, MIN(week_pct), MAX(week_pct), MIN(ts), MAX(ts) FROM readings "
