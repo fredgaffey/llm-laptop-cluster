@@ -643,6 +643,12 @@ def make_handler(ledger: Ledger):
                 except (ValueError, sqlite3.Error) as e:
                     return self._send(400, {"error": str(e)})
                 return self._send(404, {"error": "try /msg/breakdown, /msg/sql, /msg/prices"})
+            if u.path in ("/burn/plan", "/burn/tasks"):
+                from lb import burn
+                with ledger.store.lock:
+                    if u.path == "/burn/plan":
+                        return self._send(200, burn.plan(ledger.store, now=now))
+                    return self._send(200, burn.tasks(ledger.store, parse_qs(u.query).get("state", [None])[0]))
             if u.path == "/nodes":
                 return self._send(200, {"nodes": ledger.store.nodes(now)})
             if u.path == "/nodes/history":
@@ -703,6 +709,13 @@ def make_handler(ledger: Ledger):
                     return self._send(400, {"error": "need machine, from, to, by_model"})
                 ledger.store.add_tokens(body["machine"][:40], body)
                 return self._send(200, {"ok": True})
+            if p == "/burn/tasks":
+                from lb import burn
+                try:
+                    with ledger.store.lock:
+                        return self._send(200, burn.task_post(ledger.store, body))
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
             if p == "/messages":
                 from lb import usagedb
                 if not isinstance(body.get("machine"), str) or not isinstance(body.get("rows"), list):
