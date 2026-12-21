@@ -1,0 +1,22 @@
+# The whole fleet, in the order a fresh laptop needs. A freshly installed laptop
+# (install-usb/) comes up with only Ubuntu, Tailscale and its SSH key; this is
+# everything that turns it into the laptop the rest of the fleet is. Re-run any
+# time: every play is idempotent.
+#
+#   ansible-playbook all.yml --limit NAME -e @<become-vars>      one laptop
+#   ansible-playbook all.yml -e @<become-vars>                   the whole fleet
+#
+# setup/onboard.sh and setup/restore.sh run this (plus ssh-mesh.yml, which needs
+# every compute laptop in view and so cannot sit behind --limit: it carries the
+# tag "mesh" here so those scripts can skip it and run it themselves).
+# Not included: install-usb itself, and nothing here reboots anything.
+- import_playbook: site.yml          # base packages, toolchain, Nomad install, sudo, lid, hostname
+- import_playbook: ssh-mesh.yml
+  tags: [mesh]
+- import_playbook: nomad.yml         # Nomad config, network-wait drop-in, idle watcher (wombat = server)
+- import_playbook: wired.yml         # USB Ethernet netplan (serial: 1)
+- import_playbook: libs.yml          # shared libraries / toolchains jobs expect
+- import_playbook: screen.yml        # console info screen on tty1
+- import_playbook: sched.yml         # lb-sched on the Nomad server (wombat)
+- import_playbook: ledger.yml        # usage ledger server + reporters
+- import_playbook: backup.yml        # nightly DB backups (wombat) and pull (deb)

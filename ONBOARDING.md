@@ -8,13 +8,14 @@ Plays live in `setup/`. The laptop must be on Tailscale (appears as `lb-xxxxxx`)
    `numbat ansible_host=<tailscale-ip> role=compute   # model, CPU, RAM`
 3. Put the become password in a temp vars file (never on the command line):
    `printf 'ansible_become_password: password\n' > /tmp/b.yml` (delete after).
-4. Run, from `setup/`, in this order (`-e @/tmp/b.yml` on each):
-   - `ansible-playbook site.yml --limit numbat`   (packages, Nomad, sudo, lid, hostname)
+4. Run, from `setup/` (`-e @/tmp/b.yml` on each):
+   - `ansible-playbook all.yml --skip-tags mesh --limit numbat`   (site, nomad, wired, libs,
+     screen, sched, ledger, backup: everything a freshly installed laptop lacks; the
+     USB installer itself runs no playbooks, so this step is what makes a fresh install
+     match the fleet)
    - `ansible-playbook ssh-mesh.yml --limit <all compute hosts + freds-macbook-pro>`
      (needs every compute host in `--limit` so the key lists are complete; deb is
      left out on purpose, so it won't know the new name)
-   - `ansible-playbook nomad.yml --limit numbat`   (client of wombat's server)
-   - `ansible-playbook wired.yml --limit numbat`   (USB Ethernet netplan; one node at a time)
 5. Check: `ssh wombat` then
    `NOMAD_ADDR=http://100.79.119.47:4646 NOMAD_TOKEN=$(sudo jq -r .SecretID /etc/nomad-acl/bootstrap.json) nomad node status`
 6. Benchmark it for the scheduler's speed table (about 6 min of full CPU; run it while
@@ -44,8 +45,9 @@ and `lb-nomad.log` on the Mac.
 ## Notes
 - The scheduler (lb-sched) runs on the Nomad server laptop; re-run `setup/sched.yml`
   after changing lb/ or bench/. If the server laptop ever moves, run that play for the
-  new one (its sched.db in /var/lib/lb-sched holds the queue, history and leases).
-- After a whole-laptop lease, `setup/restore.sh NAME` re-runs these plays on one laptop
+  new one (its sched.db in /var/lib/lb-sched holds the queue, history and leases). It is backed up nightly (setup/backup.yml);
+  see setup/RESTORE-wombat-db.md.
+- After a whole-laptop lease, `setup/restore.sh NAME` re-runs these plays on one laptop (all.yml + ssh-mesh)
   (`python3 -m lb.sched reclaim` / `restore NAME` do it for you).
 - Nomad server: the node with `nomad_server=true` (wombat). Clients find it via
   `nomad_server_ip` in inventory.ini. ACL token: `/etc/nomad-acl/bootstrap.json` on wombat (root).
