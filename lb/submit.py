@@ -232,6 +232,13 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     else:
         # No inputs: run in the annex if this machine has one, else in ~/work.
         script = "set -e\nif [ -d ~/lb-data ]; then cd ~/lb-data; else mkdir -p ~/work && cd ~/work; fi\n"
+    # What this job booked, for sizing worker pools: use $LB_CPUS, never nproc / os.cpus()
+    # (those report the whole laptop; the CPU quota is invisible to them). Thread-pool
+    # libraries default to it too.
+    ncpu = max(1, -(-int(cpu) // 1000))
+    script += (f"export LB_CPUS={ncpu} LB_MEM_MB={int(mem)}\n"
+               "export OMP_NUM_THREADS=${OMP_NUM_THREADS:-$LB_CPUS} OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-$LB_CPUS} "
+               "MKL_NUM_THREADS=${MKL_NUM_THREADS:-$LB_CPUS}\n")
     # Fred's shared libraries on the compute laptops (setup/libs.yml): the venv's
     # python3 first; Node and Rust only fill gaps (a job's own node wins).
     script += ("[ -d /opt/lb/venv ] && export PATH=/opt/lb/venv/bin:$PATH:/opt/lb/node/bin:$HOME/.cargo/bin\n")
