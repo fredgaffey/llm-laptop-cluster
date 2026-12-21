@@ -1,0 +1,76 @@
+# Rescue hotspot: a laptop that loses the home Wi-Fi gets back online through
+# another one (files/lb-peerwatch.sh: helpers watch each other, the first online
+# helper hosts "lb-rescue"; files/lb-netwatch.sh: the stranded one joins it and
+# keeps retrying home). Compute laptops only. koala is never a helper: its
+# Realtek card does one channel only, and it is the flaky one.
+- hosts: "linux:!deb"
+  become: true
+  vars:
+    helpers: "dingo numbat possum emu wombat"
+    peers: "{% for h in groups['linux'] if h != 'deb' %}{{ h }}={{ hostvars[h].ansible_host }} {% endfor %}"
+  tasks:
+    - name: hostapd (for the hotspot)
+      ansible.builtin.apt: {name: hostapd, state: present}
+    - name: hostapd's own service stays off (lb-peerwatch runs it only when needed)
+      ansible.builtin.systemd: {name: hostapd, enabled: false, state: stopped, masked: true}
+    - name: /etc/lb
+      ansible.builtin.file: {path: /etc/lb, state: directory, mode: "0755"}
+    - name: hotspot password (generated once on the Mac, ~/.config/lb/rescue.psk)
+      ansible.builtin.copy:
+        content: "{{ lookup('file', lookup('env', 'HOME') + '/.config/lb/rescue.psk') }}"
+        dest: /etc/lb/rescue.psk
+        mode: "0600"
+      no_log: true
+    - name: who to watch, who may host
+      ansible.builtin.copy:
+        dest: /etc/lb/peerwatch.conf
+        content: |
+          PEERS="{{ peers | trim }}"
+          HELPERS="{{ helpers }}"
+          PSK_FILE=/etc/lb/rescue.psk
+    - name: hotspot address, DHCP and NAT (systemd-networkd)
+      ansible.builtin.copy:
+        dest: /etc/systemd/network/80-lbap0.network
+        content: |
+          [Match]
+          Name=lbap0
+          [Network]
+          Address=10.77.0.1/24
+          DHCPServer=yes
+          IPMasquerade=ipv4
+          ConfigureWithoutCarrier=yes
+          [DHCPServer]
+          PoolOffset=10
+          PoolSize=40
+          DNS=1.1.1.1 8.8.8.8
+      notify: reload networkd
+    - name: peerwatch program
+      ansible.builtin.copy: {src: files/lb-peerwatch.sh, dest: /usr/local/bin/lb-peerwatch, mode: "0755"}
+      notify: restart lb-peerwatch
+    - name: netwatch program (joins the hotspot)
+      ansible.builtin.copy: {src: files/lb-netwatch.sh, dest: /usr/local/bin/lb-netwatch, mode: "0755"}
+      notify: restart lb-netwatch
+    - name: peerwatch service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-peerwatch.service
+        content: |
+          [Unit]
+          Description=Watch the other laptops; host the lb-rescue hotspot for one that lost the Wi-Fi
+          After=network-online.target tailscaled.service
+          [Service]
+          ExecStart=/usr/local/bin/lb-peerwatch
+          ExecStopPost=/usr/local/bin/lb-peerwatch stop
+          Restart=always
+          RestartSec=10
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart lb-peerwatch
+    - name: running
+      ansible.builtin.systemd: {name: lb-peerwatch, enabled: true, state: started, daemon_reload: true}
+  handlers:
+    - name: reload networkd
+      ansible.builtin.command: networkctl reload
+    - name: restart lb-peerwatch
+      ansible.builtin.systemd: {name: lb-peerwatch, state: restarted, daemon_reload: true}
+    - name: restart lb-netwatch
+      ansible.builtin.systemd: {name: lb-netwatch, state: restarted}

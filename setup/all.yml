@@ -25,3 +25,4 @@
 - import_playbook: backup.yml        # nightly DB backups (wombat) and pull (deb)
 - import_playbook: earlyoom.yml
 - import_playbook: netwatch.yml
+- import_playbook: rescue.yml
