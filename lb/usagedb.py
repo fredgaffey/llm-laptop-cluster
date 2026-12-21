@@ -104,15 +104,15 @@ GROUPS = {
 
 
 def breakdown(db: sqlite3.Connection, by: list[str], since: float, until: float, limit: int = 500) -> dict:
-    cols = [GROUPS[b] for b in by if b in GROUPS] or ["'all'"]
-    names = [b for b in by if b in GROUPS] or ["all"]
-    sel = ", ".join(f"{c} AS {n}" for c, n in zip(cols, names))
-    q = (f"SELECT {sel}, COUNT(*) AS messages, SUM(input) AS input, SUM(cw5 + cw1h) AS cache_write, "
-         f"SUM(cache_read) AS cache_read, SUM(output) AS output, "
+    names = [b for b in by if b in GROUPS]
+    sel = "".join(f"{GROUPS[n]} AS {n}, " for n in names)
+    tail = (f" GROUP BY {', '.join(names)} ORDER BY "
+            + ("usd_then DESC" if names[0] in ('model', 'family', 'machine', 'project', 'session', 'sidechain') else names[0])
+            ) if names else ""          # no groups: one total row
+    q = (f"SELECT {sel}COUNT(*) AS messages, TOTAL(input) AS input, TOTAL(cw5 + cw1h) AS cache_write, "
+         f"TOTAL(cache_read) AS cache_read, TOTAL(output) AS output, "
          f"ROUND(TOTAL(usd_then), 2) AS usd_then, ROUND(TOTAL(usd_now), 2) AS usd_now "
-         f"FROM message_cost WHERE ts >= ? AND ts < ? GROUP BY {', '.join(names)} "
-         f"ORDER BY {'usd_then DESC' if names[0] in ('model', 'family', 'machine', 'project', 'session', 'sidechain') else names[0]} "
-         f"LIMIT ?")
+         f"FROM message_cost WHERE ts >= ? AND ts < ?{tail} LIMIT ?")
     cur = db.execute(q, (since, until, limit))
     return {"columns": [d[0] for d in cur.description], "rows": [list(r) for r in cur.fetchall()]}
 

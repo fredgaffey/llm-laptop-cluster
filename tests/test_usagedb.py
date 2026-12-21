@@ -26,6 +26,7 @@ def test_resend_is_idempotent_and_breakdown():
     usagedb.insert(d, "deb", r)
     out = usagedb.breakdown(d, ["model", "machine"], 0, 1e12)
     assert out["rows"] == [["claude-sonnet-5-5", "deb", 1, 1_000_000, 0, 0, 0, 2.0, 2.0]]
+    assert usagedb.breakdown(d, [], 0, 1e12)["rows"] == [[1, 1_000_000, 0, 0, 0, 2.0, 2.0]]
 
 
 def test_haiku_long_context_and_family_fallback():

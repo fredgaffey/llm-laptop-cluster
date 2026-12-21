@@ -136,7 +136,7 @@ const ucol = () => st.price === "then" ? "usd_then" : "usd_now";
 
 function table(cols, rows, fmt) {
   return "<table><tr>" + cols.map(c => `<th>${esc(c)}</th>`).join("") + "</tr>" +
-    rows.map(r => "<tr>" + r.map((v, i) => `<td>${fmt ? fmt(cols[i], v) : esc(v)}</td>`).join("") + "</tr>").join("") + "</table>";
+    rows.map(r => "<tr>" + r.map((v, i) => `<td${typeof v === "string" ? ' style="text-align:left"' : ""}>${fmt ? fmt(cols[i], v) : esc(v)}</td>`).join("") + "</tr>").join("") + "</table>";
 }
 const cellFmt = (c, v) => c.startsWith("usd") ? money(v) : (typeof v === "number" && !["hour", "day"].includes(c)) ? num(v) : esc(v);
 
@@ -145,7 +145,7 @@ async function loadAll() {
   const bucket = st.range === 1 ? "hour" : "day";
   document.getElementById("ctitle").textContent = `API value per ${bucket}, by model family (${st.price === "then" ? "prices at the time" : "today's prices"})`;
   const [tot, series, brk] = await Promise.all([
-    j(`/msg/breakdown?by=all&since=${a}&until=${b}`),
+    j(`/msg/breakdown?by=&since=${a}&until=${b}`),
     j(`/msg/breakdown?by=${bucket},family&since=${a}&until=${b}`),
     j(`/msg/breakdown?by=${st.group}&since=${a}&until=${b}`)]);
   const T = Object.fromEntries(tot.columns.map((c, i) => [c, (tot.rows[0] || [])[i] || 0]));
