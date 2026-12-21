@@ -286,27 +286,29 @@ class OsAndDailyTest(unittest.TestCase):
         mac = node("freds-macbook-pro", 3.0, os="darwin", arch="arm64", role="daily")
         nodes = [node("wombat", 0.35), mac]
         self.assertEqual(placed(plan([job(est_s=600)], nodes, History(), NOW)), {"j": "wombat"})
-        self.assertEqual(placed(plan([job(est_s=600, os="any")], nodes, History(), NOW)),
+        self.assertEqual(placed(plan([job(est_s=600, os="any", daily=True)], nodes, History(), NOW)),
                          {"j": "freds-macbook-pro"})
-        self.assertEqual(placed(plan([job(est_s=600, os="darwin")], [node("possum", 3.0), mac],
+        self.assertEqual(placed(plan([job(est_s=600, os="darwin", daily=True)], [node("possum", 3.0), mac],
                                      History(), NOW)), {"j": "freds-macbook-pro"})
-        self.assertFalse(eligible(job(os="any", arch="amd64"), mac))
-        self.assertTrue(eligible(job(os="any", arch="arm64"), mac))
+        self.assertFalse(eligible(job(os="any", arch="amd64", daily=True), mac))
+        self.assertTrue(eligible(job(os="any", arch="arm64", daily=True), mac))
 
     def test_daily_ignores_accepts_tag(self):
         # deb's Nomad meta accepts is "idle-only" (no ordinary job matches it in
         # Nomad); lb-sched gates it with the idle watcher instead.
         deb = node("deb", 1.6, role="daily", accepts="idle-only")
-        self.assertTrue(eligible(job(origin="freds-macbook-pro"), deb))
+        self.assertTrue(eligible(job(origin="freds-macbook-pro", daily=True), deb))
         self.assertFalse(eligible(job(origin="x"), node("w", accepts="w")))
 
     def test_daily_loses_near_ties(self):
         # same finish time: the compute laptop wins
         nodes = [node("deb", 1.0, role="daily"), node("possum", 1.0)]
         self.assertEqual(placed(plan([job(est_s=600)], nodes, History(), NOW)), {"j": "possum"})
-        # but a much faster daily laptop still wins
+        # but a much faster daily laptop still wins (for a job that opted in)
         nodes = [node("deb", 2.0, role="daily"), node("possum", 1.0)]
-        self.assertEqual(placed(plan([job(est_s=600)], nodes, History(), NOW)), {"j": "deb"})
+        self.assertEqual(placed(plan([job(est_s=600, daily=True)], nodes, History(), NOW)), {"j": "deb"})
+        # and a job that didn't opt in never goes there
+        self.assertEqual(placed(plan([job(est_s=600)], nodes, History(), NOW)), {"j": "possum"})
 
     def test_estimated_speeds_fill_gaps(self):
         with tempfile.TemporaryDirectory() as d:

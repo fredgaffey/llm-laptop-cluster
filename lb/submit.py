@@ -242,6 +242,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--needs", action="append", default=[], metavar="KEY:BYTES")
     ap.add_argument("--cpu", type=int, default=1000)
     ap.add_argument("--mem", type=int, default=1024)
+    ap.add_argument("--group", help="tag a batch (e.g. gate-b1286a87): lb.sched wait/status/cancel --group")
+    ap.add_argument("--daily", action="store_true",
+                    help="may also run on the Mac/deb while Fred is away (job must bring its own setup)")
     ap.add_argument("--retries", type=int, default=0,
                     help="re-run a non-zero exit on another laptop up to N times (default 0: a non-zero "
                          "exit is the job's result; a lost laptop or a signal kill is always retried once)")
@@ -293,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
             "input_nodes": holders, "needs": needs,
             "cpu_limit": None if args.no_cpu_limit else "cores",
             "owner": args.owner or default_owner(), "os": args.os, "arch": args.arch,
-            "retries": args.retries}
+            "retries": args.retries, "daily": args.daily, "group": args.group}
     if args.dry_run:
         print(json.dumps(spec, indent=2))
         return 0

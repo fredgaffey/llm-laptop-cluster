@@ -260,7 +260,7 @@ class DailyTest(unittest.TestCase):
     def test_idle_deb_takes_linux_job_mac_only_opted_in(self):
         self.s.daily_report("deb", {"state": "idle", "available": True})
         self.s.daily_report("freds-macbook-pro", {"state": "idle", "available": True})
-        lin = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        lin = self.s.enqueue({"command": ["x"], "est_s": 100, "daily": True}, "t")["id"]
         self.s.step()
         r = self.row(lin)
         self.assertEqual(r["node"], "deb")
@@ -268,7 +268,7 @@ class DailyTest(unittest.TestCase):
         targets = {c["LTarget"] for c in j["Constraints"]}
         self.assertNotIn("${meta.accepts}", targets)          # deb's accepts=idle-only would block it
         self.assertIn({"LTarget": "${attr.kernel.name}", "Operand": "=", "RTarget": "linux"}, j["Constraints"])
-        mac = self.s.enqueue({"command": ["x"], "est_s": 100, "os": "darwin"}, "t")["id"]
+        mac = self.s.enqueue({"command": ["x"], "est_s": 100, "os": "darwin", "daily": True}, "t")["id"]
         self.s.step()
         self.assertEqual(self.row(mac)["node"], "freds-macbook-pro")
         with self.assertRaises(ValueError):
@@ -283,7 +283,7 @@ class DailyTest(unittest.TestCase):
 
     def test_preempt_requeues_elsewhere_without_using_an_attempt(self):
         self.s.daily_report("deb", {"state": "idle", "available": True})
-        jid = self.s.enqueue({"command": ["x"], "est_s": 100, "retries": 1}, "t")["id"]
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100, "retries": 1, "daily": True}, "t")["id"]
         self.s.step()
         first = self.row(jid)
         self.assertEqual((first["node"], first["attempts"]), ("deb", 1))
@@ -412,3 +412,25 @@ class NoRetryByDefaultTest(ServiceTest):
         self.assertEqual(len(log), 1)
         self.assertFalse(log[0]["retried"])
         self.assertIn("not retried", log[0]["why"])
+
+
+class CantRunHereAndGroupTest(ServiceTest):
+    def test_exit_75_moves_on_and_never_returns(self):
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100, "group": "g1"}, "t")["id"]
+        self.s.step()
+        first = self.row(jid)
+        self.nomad.start(first["nomad_id"])
+        self.nomad.end(first["nomad_id"], code=75)
+        self.s.step()
+        r = self.row(jid)
+        self.assertEqual(json.loads(r["cannot"]), [first["node"]])
+        self.assertNotEqual(r["node"], first["node"])
+        self.assertEqual(r["attempts"], 1)          # exit 75 didn't use an attempt
+        self.assertEqual(r["grp"], "g1")
+
+    def test_group_cancel(self):
+        ids = [self.s.enqueue({"command": ["x"], "est_s": 100, "group": "gc"}, "t")["id"] for _ in range(3)]
+        other = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        res = self.s.cancel_group("gc")
+        self.assertEqual(sorted(x["id"] for x in res), sorted(ids))
+        self.assertEqual(self.row(other)["state"], "queued")

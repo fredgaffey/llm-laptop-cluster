@@ -85,6 +85,7 @@ class Job:
     owner: str = ""                        # which agent/project: fair share between owners
     os: str = "linux"                      # linux | darwin | any (the Mac only takes opted-in jobs)
     arch: str = "any"                      # amd64 | arm64 | any
+    daily: bool = False                    # may run on the idle-only daily laptops (Mac, deb)
 
 
 def eligible(job: Job, node: Node) -> bool:
@@ -93,6 +94,8 @@ def eligible(job: Job, node: Node) -> bool:
     if job.gpu and not node.gpu:
         return False
     if node.name in job.avoid:
+        return False
+    if node.role == "daily" and not job.daily:   # Mac/deb: opt-in only (they lack the laptops' setup)
         return False
     if job.os != "any" and job.os != node.os:
         return False
@@ -352,6 +355,8 @@ LOOP_S = 5.0
 FOREIGN_END_S = 600.0          # a Nomad job we didn't place: assume it ends in this long
 PENDING_TIMEOUT_S = 180.0      # sent to Nomad but not placed by then: take it back, try elsewhere
 MAX_ATTEMPTS = 2               # infra failures: first try + one retry on a different laptop
+EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
+MAX_CANT_RUN = 4               # ... on at most this many laptops before giving up
 MAX_RETRIES = 5                # --retries cap (retries of the job's own non-zero exits)
 
 
@@ -499,7 +504,8 @@ def job_from_row(r) -> Job:
                needs=json.loads(r["needs"] or "{}"),
                owner=(r["owner"] if "owner" in r.keys() else None) or r["submitter"] or "",
                os=(r["os"] if "os" in r.keys() else None) or "linux",
-               arch=(r["arch"] if "arch" in r.keys() else None) or "any")
+               arch=(r["arch"] if "arch" in r.keys() else None) or "any",
+               daily=bool(r["daily"]) if "daily" in r.keys() else False)
 
 
 def est_dict(e: Estimate | None) -> dict | None:
@@ -566,7 +572,8 @@ class Scheduler:
                 c.execute("ALTER TABLE jobs ADD COLUMN owner TEXT")
             for col, decl in (("os", "TEXT DEFAULT 'linux'"), ("arch", "TEXT DEFAULT 'any'"),
                               ("preempted", "INT DEFAULT 0"), ("retries", "INT DEFAULT 0"),
-                              ("attempt_log", "TEXT DEFAULT '[]'")):
+                              ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
+                              ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -669,7 +676,8 @@ class Scheduler:
                    needs=json.dumps(sizes("needs")), updated=time.time(),
                    cpu_limit="cores" if spec.get("cpu_limit", "cores") == "cores" else "none",
                    owner=str(spec.get("owner") or submitter)[:64], os=os_, arch=arch,
-                   retries=num("retries", 0, 0, MAX_RETRIES))
+                   retries=num("retries", 0, 0, MAX_RETRIES), daily=int(bool(spec.get("daily"))),
+                   grp=(str(spec["group"])[:64] if spec.get("group") else None))
         self.db().execute(f"INSERT INTO jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                           list(row.values()))
         log("queued", job_id, "kind", kind, "prio", row["priority"], "by", submitter)
@@ -688,6 +696,20 @@ class Scheduler:
             self.purge(r["nomad_id"])
         log("cancelled", job_id)
         return {"id": job_id, "state": "cancelled"}
+
+    def cancel_group(self, group: str) -> list[dict]:
+        ids = [r["id"] for r in self.db().execute(
+            f"SELECT id FROM jobs WHERE grp=? AND state IN ({','.join('?' * len(ACTIVE))})", (group, *ACTIVE))]
+        return [self.cancel(i) for i in ids]
+
+    def live_logs(self, alloc_id: str, kind: str, offset: int):
+        """Nomad's log for a still-running allocation, from byte `offset`."""
+        url = (f"{self.nomad.addr}/v1/client/fs/logs/{alloc_id}"
+               f"?task=main&type={kind}&plain=true&origin=start&offset={int(offset)}")
+        req = urllib.request.Request(url)
+        if getattr(self.nomad, "token", None):
+            req.add_header("X-Nomad-Token", self.nomad.token)
+        return urllib.request.urlopen(req, timeout=20)
 
     def purge(self, nomad_id: str) -> None:
         if not nomad_id.startswith(NOMAD_PREFIX):   # never touch other people's jobs
@@ -724,6 +746,8 @@ class Scheduler:
             # Avoid laptops it failed on, unless that leaves nowhere at all.
             if any(eligible(j, n) for n in nodes if n.name not in tried):
                 j.avoid = tried
+            # Laptops the job said it can't run on (exit 75): never, even if nowhere else is free.
+            j.avoid |= set(json.loads((r["cannot"] if "cannot" in r.keys() else None) or "[]"))
             queue.append(j)
         decisions = plan(queue, nodes, self.history(), now, self.speeds, self.usage(now))
         self.note_starved(decisions, rows, now)
@@ -967,6 +991,26 @@ class Scheduler:
             return
         tried = sorted(set(json.loads(r["tried"] or "[]")) | {r["node"]})
         keys = r.keys()
+        if code == EXIT_CANT_RUN_HERE:
+            cannot = sorted(set(json.loads((r["cannot"] if "cannot" in keys else None) or "[]")) | {r["node"]})
+            hist = json.loads((r["attempt_log"] if "attempt_log" in keys else None) or "[]")
+            again = len(cannot) < MAX_CANT_RUN
+            hist.append({"attempt": attempt, "node": r["node"], "exit": code, "started": started,
+                         "finished": finished or now, "retried": again,
+                         "why": f"exit 75: can't run on {r['node']} (not counted as an attempt)",
+                         "stderr_tail": (err or "")[-500:]})
+            if again:
+                self.update(r["id"], ("dispatched", "running"), state="queued", cannot=json.dumps(cannot),
+                            attempts=max(attempt - 1, 0), node=None, nomad_id=None, alloc_id=None,
+                            started=None, error=f"can't run on {', '.join(cannot)} (exit 75)",
+                            stdout_tail=out, stderr_tail=err, attempt_log=json.dumps(hist))
+                log("cant-run-here", r["id"], "on", r["node"], "- rescheduling elsewhere")
+            else:
+                self.update(r["id"], ("dispatched", "running"), state="failed", cannot=json.dumps(cannot),
+                            exit_code=code, started=started, finished=finished or now, run_s=wall,
+                            error=f"exit 75 on {len(cannot)} laptops ({', '.join(cannot)}): giving up",
+                            stdout_tail=out, stderr_tail=err, attempt_log=json.dumps(hist))
+            return
         retries = (r["retries"] if "retries" in keys else 0) or 0
         infra = is_infra_failure(code, client_status)
         if infra:
@@ -1429,14 +1473,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(413, {"error": "too big"})
                 return self.send(201, s.enqueue(json.loads(self.rfile.read(n) or b"{}"), who))
             if method == "GET" and parts == ["jobs"]:
-                states = [x for v in q.get("state", []) for x in v.split(",")] or list(ACTIVE)
+                states = [x for v in q.get("state", []) for x in v.split(",")]
+                if not states:
+                    states = ["all"] if q.get("group") else list(ACTIVE)
                 if states == ["all"]:
                     states = list(ACTIVE + FINAL)
                 limit = int(q.get("limit", ["200"])[0])
-                rows = s.db().execute(
-                    f"SELECT * FROM jobs WHERE state IN ({','.join('?' * len(states))}) "
-                    "ORDER BY submitted DESC LIMIT ?", [*states, limit]).fetchall()
+                where, vals = [f"state IN ({','.join('?' * len(states))})"], list(states)
+                for key, col in (("owner", "owner"), ("kind", "kind"), ("group", "grp")):
+                    if q.get(key):
+                        where.append(f"{col}=?")
+                        vals.append(q[key][0])
+                rows = s.db().execute(f"SELECT * FROM jobs WHERE {' AND '.join(where)} "
+                                      "ORDER BY submitted DESC LIMIT ?", [*vals, limit]).fetchall()
                 return self.send(200, [s.job_view(r) for r in rows])
+            if method == "DELETE" and parts == ["jobs"] and q.get("group"):
+                return self.send(200, s.cancel_group(q["group"][0]))
             if len(parts) == 2 and parts[0] == "jobs":
                 if method == "GET":
                     r = s.db().execute("SELECT * FROM jobs WHERE id=?", (parts[1],)).fetchone()
@@ -1447,15 +1499,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if method == "GET" and len(parts) == 3 and parts[0] == "jobs" and parts[2] == "logs":
                 kind = (q.get("type") or ["stdout"])[0]
                 att = (q.get("attempt") or [""])[0]
+                offset = int((q.get("offset") or ["0"])[0] or 0)
                 path = s.log_path(parts[1], kind, int(att) if att else None)
+                if not os.path.exists(path) and not att:
+                    r = s.db().execute("SELECT state, alloc_id FROM jobs WHERE id=?", (parts[1],)).fetchone()
+                    if r and r["state"] == "running" and r["alloc_id"]:
+                        try:
+                            resp = s.live_logs(r["alloc_id"], kind, offset)
+                        except urllib.error.HTTPError:
+                            return self.send(404, {"error": "no output yet"})
+                        with resp:
+                            data = resp.read(LOG_CAP)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/plain; charset=utf-8")
+                        self.send_header("X-Lb-Job-State", "running")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
                 if not os.path.exists(path):
                     return self.send(404, {"error": f"no saved {kind} for {parts[1]} (still running, "
                                                     "older than 24 h, or the job never started)"})
+                size = os.path.getsize(path)
+                offset = min(max(offset, 0), size)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(os.path.getsize(path)))
+                self.send_header("X-Lb-Job-State", "finished")
+                self.send_header("Content-Length", str(size - offset))
                 self.end_headers()
                 with open(path, "rb") as f:
+                    f.seek(offset)
                     shutil.copyfileobj(f, self.wfile, 1 << 20)
                 return
             if method == "GET" and parts == ["nodes"]:
@@ -1591,7 +1664,12 @@ def fmt_s(s) -> str:
 
 
 def cmd_status(args) -> int:
-    jobs = api("GET", "/jobs?state=" + ("all&limit=50" if args.all else "queued,dispatched,running"))
+    q = {"state": "all" if (args.all or args.group) else "queued,dispatched,running",
+         "limit": str(args.limit or (50 if args.all else 500))}
+    for k in ("owner", "kind", "group"):
+        if getattr(args, k):
+            q[k] = getattr(args, k)
+    jobs = api("GET", "/jobs?" + urllib.parse.urlencode(q))
     nodes = api("GET", "/nodes")
     now = time.time()
     print(f"{'JOB':<30} {'STATE':<10} {'PRI':>3} {'KIND':<16} {'WHERE':<10} {'EST':>12}  NOTE")
@@ -1650,6 +1728,11 @@ def cmd_wait(args) -> int:
     line per job as each finishes. Exit 0 only if every job succeeded."""
     deadline = time.time() + args.timeout if args.timeout else None
     ids = list(args.id)
+    if args.group:
+        ids += [j["id"] for j in api("GET", "/jobs?" + urllib.parse.urlencode(
+            {"group": args.group, "state": "all", "limit": "5000"}))]
+    if not ids:
+        raise SystemExit("lb-sched: no jobs to wait for")
     worst = 0
     pending = set(ids)
     while pending:
@@ -1660,6 +1743,12 @@ def cmd_wait(args) -> int:
             pending.discard(job_id)
             code = int(j.get("exit_code") or 0) if j["state"] == "done" else (int(j.get("exit_code") or 1) or 1)
             worst = worst or code
+            if args.json:
+                print(json.dumps({"id": j["id"], "state": j["state"], "exit": j.get("exit_code"),
+                                  "node": j.get("node"), "run_s": j.get("run_s"),
+                                  "attempts": j.get("attempts"), "group": j.get("grp"),
+                                  "error": j.get("error")}), flush=True)
+                continue
             print(f"{j['id']}: {j['state']} on {j.get('node')} exit {j.get('exit_code')} "
                   f"in {fmt_s(j.get('run_s'))} (estimated {fmt_s((j.get('estimate') or {}).get('run'))})",
                   flush=True)
@@ -1681,8 +1770,46 @@ def cmd_wait(args) -> int:
 
 def cmd_logs(args) -> int:
     q = f"type={'stderr' if args.stderr else 'stdout'}" + (f"&attempt={args.attempt}" if args.attempt else "")
-    api_raw(f"/jobs/{args.id}/logs?{q}", sys.stdout.buffer)
-    sys.stdout.flush()
+    if not args.follow:
+        api_raw(f"/jobs/{args.id}/logs?{q}", sys.stdout.buffer)
+        sys.stdout.flush()
+        return 0
+    # Follow: poll from the byte we have, until the job is over and its saved log is drained.
+    from lb.nomad import Nomad
+    token, offset = Nomad().token, 0
+    while True:
+        state = api("GET", f"/jobs/{args.id}")["state"]
+        req = urllib.request.Request(sched_url() + f"/jobs/{args.id}/logs?{q}&offset={offset}")
+        req.add_header("X-Nomad-Token", token)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                data = r.read()
+        except urllib.error.HTTPError:
+            data = b""
+        except (ConnectionError, urllib.error.URLError, TimeoutError):
+            data = b""
+        if data:
+            sys.stdout.buffer.write(data)
+            sys.stdout.flush()
+            offset += len(data)
+        if state in FINAL and not data:
+            return 0
+        if state == "cancelled":
+            return 0
+        time.sleep(2)
+
+
+def cmd_kinds(args) -> int:
+    rows = api("GET", "/history")
+    if args.kind:
+        rows = [r for r in rows if r["kind"] == args.kind]
+    if not rows:
+        print("(nothing learned yet)")
+        return 0
+    print(f"{'KIND':<24} {'LAPTOP':<18} {'LEARNED RUN':>11} {'RUNS':>5}  UPDATED")
+    for r in sorted(rows, key=lambda r: (r["kind"], r["run_s"])):
+        print(f"{r['kind'][:24]:<24} {r['node']:<18} {fmt_s(r['run_s']):>11} {r['n']:>5}  "
+              f"{time.strftime('%d %b %H:%M', time.localtime(r['updated']))}")
     return 0
 
 
@@ -1729,17 +1856,27 @@ def main(argv: list[str] | None = None) -> int:
     sv.add_argument("--nomad", help="Nomad address (default: from inventory.ini)")
     sv.add_argument("--token-file", help="Nomad token for the service (default: NOMAD_TOKEN or ~/.config/lb/nomad.token)")
     st = sub.add_parser("status", help="queue, running jobs and per-laptop load")
-    st.add_argument("-a", "--all", action="store_true", help="include the last 50 finished jobs")
+    st.add_argument("-a", "--all", action="store_true", help="include finished jobs (last 50, or --limit)")
+    st.add_argument("--owner")
+    st.add_argument("--kind")
+    st.add_argument("--group", help="one batch, finished jobs included")
+    st.add_argument("--limit", type=int)
     w = sub.add_parser("wait", help="block until job(s) finish; print exit and output tail")
-    w.add_argument("id", nargs="+")
+    w.add_argument("id", nargs="*")
+    w.add_argument("--group", help="every job in this batch")
+    w.add_argument("--json", action="store_true", help="one JSON line per job as it finishes")
     w.add_argument("--timeout", type=float, default=0)
     w.add_argument("--stderr", action="store_true", help="also print the stderr tail on success")
-    lg = sub.add_parser("logs", help="a finished job's full stdout (or --stderr), kept 24 h")
+    lg = sub.add_parser("logs", help="a job's full stdout (or --stderr); -f while it runs; kept 24 h")
     lg.add_argument("id")
     lg.add_argument("--stderr", action="store_true")
     lg.add_argument("--attempt", type=int, help="a specific attempt's log (default: the latest)")
-    c = sub.add_parser("cancel", help="cancel a queued or running job")
-    c.add_argument("id")
+    lg.add_argument("-f", "--follow", action="store_true", help="stream while it runs, until it ends")
+    kd = sub.add_parser("kinds", help="learned run time per job kind and laptop")
+    kd.add_argument("--kind")
+    c = sub.add_parser("cancel", help="cancel queued or running job(s)")
+    c.add_argument("id", nargs="?")
+    c.add_argument("--group", help="every unfinished job in this batch")
     sh = sub.add_parser("show", help="one job as JSON (estimates per laptop, logs)")
     sh.add_argument("id")
     ls = sub.add_parser("lease", help="a whole laptop for one owner (sudo, system changes); see lb/lease.py")
@@ -1779,7 +1916,15 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_wait(args)
     if args.cmd == "logs":
         return cmd_logs(args)
+    if args.cmd == "kinds":
+        return cmd_kinds(args)
     if args.cmd == "cancel":
+        if args.group:
+            res = api("DELETE", "/jobs?" + urllib.parse.urlencode({"group": args.group}))
+            print(f"cancelled {len(res)} job(s) in group {args.group}")
+            return 0
+        if not args.id:
+            raise SystemExit("lb-sched: give a job id or --group")
         print(json.dumps(api("DELETE", f"/jobs/{args.id}")))
         return 0
     if args.cmd == "show":
