@@ -259,7 +259,17 @@ start_fresh() {
 # Freezing is possible here: give the job room past its --mem (1.5x) so one fast
 # allocation can't jump from "freeze it" straight to "kill it" between two checks
 # (flex jobs on emu/wombat did, Dec 2026). The freeze still happens at --mem.
-[ -n "$S" ] && setlim MemoryMax=$(( @MEM@ * 3 / 2 + 512 ))M
+# Every job: its hard limit never above the laptop's RAM less 1 GB (a job whose
+# limit is over the RAM can take the whole laptop down instead of being stopped).
+ram=$(awk '/^MemTotal:/{print int($2 / 1024)}' /proc/meminfo)
+[ @LIMIT@ -gt $(( ram - 1024 )) ] && setlim MemoryMax=$(( ram - 1024 ))M
+# NEVER above the laptop's RAM less 1.5 GB: 1.5x --mem on emu (7.3 GB) once let a
+# job eat the whole machine and hang it, with possum and koala (22 Dec 2026).
+if [ -n "$S" ]; then
+  ram=$(awk '/^MemTotal:/{print int($2 / 1024)}' /proc/meminfo); room=$(( @MEM@ * 3 / 2 + 512 ))
+  [ "$room" -gt $(( ram - 1536 )) ] && room=$(( ram - 1536 ))
+  [ "$room" -gt @LIMIT@ ] && setlim MemoryMax=${room}M
+fi
 [ "$mode" = fresh ] && start_fresh "$@"
 tails() { [ -n "$S" ] || return 0
   tail -c +$((o + 1)) -F --pid="$c" "$S/out" 2>/dev/null & t1=$!
@@ -269,7 +279,9 @@ tails
     if [ "$(anon)" -gt $(( @MEM@ * 1048576 )) ] && can_snap; then
       # Over its --mem: freeze it to disk before the hard limit kills it. criu runs in
       # this scope, so lift the limits while it works.
-      setlim MemoryHigh=infinity MemoryMax=$(( @LIMIT@ + 1024 ))M
+      ram=$(awk '/^MemTotal:/{print int($2 / 1024)}' /proc/meminfo); up=$(( @LIMIT@ + 1024 ))
+      [ "$up" -gt $(( ram - 1024 )) ] && up=$(( ram - 1024 ))
+      setlim MemoryHigh=infinity MemoryMax=${up}M
       rm -rf "$S/img.new"; mkdir -p "$S/img.new"; : >"$S/dumping"
       if criu dump -t "$(cat "$S/pid")" -D "$S/img.new" --unprivileged --manage-cgroups=ignore -o dump.log 2>/dev/null; then
         rm -rf "$S/img"; mv "$S/img.new" "$S/img"; date "+%H:%M:%S" >"$S/when"; : >"$S/paused"; rm -f "$S/dumping"; exit 0

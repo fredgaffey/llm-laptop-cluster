@@ -1339,7 +1339,8 @@ class Scheduler:
             # soon as it fits. Not counted as an attempt; the snapshot is on that laptop.
             hist = json.loads((r["attempt_log"] if "attempt_log" in keys else None) or "[]")
             node = next((n for n in (self.all_nodes or self.nodes) if n.name == r["node"]), None)
-            room = int(node.mem_total * 0.9) if node else 0
+            # its limit is --mem + 10 %, and must stay 1.5 GB under the laptop's RAM
+            room = int((node.mem_total - 1536) / 1.1) if node else 0
             new_mem = min(max(int(r["mem"] * 1.5), r["mem"] + 1024), room) if room else int(r["mem"] * 1.5)
             pauses = sum(1 for h in hist if h.get("paused"))
             hist.append({"attempt": attempt, "node": r["node"], "exit": code, "started": started,
