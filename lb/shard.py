@@ -103,6 +103,18 @@ def read_inventory(path: str = INVENTORY) -> dict[str, dict[str, str]]:
     return hosts
 
 
+def leased_hosts() -> dict[str, str]:
+    """Laptops under a whole-laptop lease (or dirty after one), from lb-sched:
+    name -> "state (owner)". Empty if the scheduler can't be reached."""
+    try:
+        from lb import sched
+        return {l["node"]: f"{l['state']} ({l['owner']})"
+                for l in sched.api("GET", "/leases", timeout=5)}
+    except (Exception, SystemExit) as e:
+        print(f"lb-shard: couldn't ask lb-sched about leases ({e}); using every host", file=sys.stderr)
+        return {}
+
+
 def parse_hosts(spec: str | None, inventory: dict[str, dict[str, str]]) -> list[Host]:
     """'wombat,possum:6' -> Hosts. None -> every role=compute host."""
     if not spec:
@@ -420,6 +432,17 @@ def main(argv: list[str] | None = None) -> int:
     if not items:
         ap.error("no items")
     hosts = parse_hosts(args.hosts, read_inventory(args.inventory))
+    leased = leased_hosts()
+    if not args.hosts:      # a leased laptop belongs to its owner: leave it out
+        for h in hosts:
+            if h.name in leased:
+                print(f"lb-shard: skipping {h.name}: {leased[h.name]}", file=sys.stderr)
+        hosts = [h for h in hosts if h.name not in leased]
+    else:
+        for h in hosts:
+            if h.name in leased:
+                print(f"lb-shard: warning: {h.name} is {leased[h.name]}; using it because -H named it",
+                      file=sys.stderr)
     if not hosts:
         ap.error("no hosts (none given, and no role=compute hosts in the inventory)")
     runner = SshRunner(workdir, args.mem)

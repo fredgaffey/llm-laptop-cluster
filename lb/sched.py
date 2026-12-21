@@ -1116,7 +1116,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if who is None:
             return
         s = self.server.sched
-        q = urllib.parse.parse_qs(url.query)
+        q = urllib.parse.parse_qs(url.query, keep_blank_values=True)
         try:
             if method == "POST" and parts == ["jobs"]:
                 n = int(self.headers.get("Content-Length") or 0)

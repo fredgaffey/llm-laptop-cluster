@@ -388,7 +388,7 @@ def reclaim_once(force: bool = False, judge=claude_judge) -> None:
             say(f"{node}: decided {decision}: {why}")
             if decision == "WIPE":
                 continue
-            l = dict(l, decision=decision)
+            l = dict(l, decision=decision, decision_why=why)
         if l["decision"] == "KEEP":
             keep(node, "KEEP: " + (l.get("decision_why") or "")[:200])
         elif l["decision"] == "RESTORE":
