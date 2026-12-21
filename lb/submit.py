@@ -224,6 +224,8 @@ oomn() { awk '$1=="oom_kill"{print $2}' "$C/memory.events" 2>/dev/null || echo 0
 anon() { awk '$1=="anon"{print $2}' "$C/memory.stat" 2>/dev/null || echo 0; }
 S=@SNAP@
 R=$HOME/.cache/lb/snap
+# Snapshots only where CRIU is installed and allowed; elsewhere the plain path.
+{ command -v criu >/dev/null && getcap "$(command -v criu)" 2>/dev/null | grep -q checkpoint_restore; } || S=""
 find "$R" -mindepth 1 -maxdepth 1 -mmin +@MAXAGE@ -exec rm -rf {} + 2>/dev/null
 can_snap() {
   [ -n "$S" ] && [ ! -f "$S/nosnap" ] && command -v criu >/dev/null || return 1
