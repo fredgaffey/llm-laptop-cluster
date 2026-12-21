@@ -1,0 +1,23 @@
+lid closed
+temp_start 69000
+host emu
+nproc 6
+mem_gb 7
+load_before 1.89
+on_ac 1
+cpu1_gbs 1.93
+py1_mops 8.23
+all_w0 gbs=10.93 temp=94 mhz=2510 load=3.68
+all_w1 gbs=11.27 temp=97 mhz=2885 load=4.60
+all_w2 gbs=11.20 temp=99 mhz=1806 load=5.15
+all_w3 gbs=11.19 temp=97 mhz=2984 load=5.49
+all_w4 gbs=10.89 temp=87 mhz=2976 load=5.69
+all_w5 gbs=10.89 temp=86 mhz=2588 load=5.81
+all_w6 gbs=10.95 temp=85 mhz=1764 load=5.89
+all_w7 gbs=10.96 temp=85 mhz=1908 load=5.93
+all_w8 gbs=10.97 temp=85 mhz=2337 load=5.96
+all_w9 gbs=8.68 temp=82 mhz=3061 load=6.78
+disk_write_mbs 2.5
+disk_read_mbs 3.1
+disk_free_gb 434
+done 1
