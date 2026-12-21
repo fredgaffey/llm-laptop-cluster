@@ -260,13 +260,14 @@ tails
       # Over its --mem: freeze it to disk before the hard limit kills it. criu runs in
       # this scope, so lift the limits while it works.
       setlim MemoryHigh=infinity MemoryMax=$(( @LIMIT@ + 1024 ))M
+      rm -rf "$S/img.new"; mkdir -p "$S/img.new"
       if criu dump -t "$(cat "$S/pid")" -D "$S/img.new" --unprivileged --manage-cgroups=ignore -o dump.log 2>/dev/null; then
         rm -rf "$S/img"; mv "$S/img.new" "$S/img"; date "+%H:%M:%S" >"$S/when"; : >"$S/paused"; exit 0
       fi
       [ -f "$S/img.new/dump.log" ] && tail -20 "$S/img.new/dump.log" >"$S/../dumpfail-$(basename "$S").log" 2>/dev/null
       rm -rf "$S/img.new"; : >"$S/nosnap"
       kill -0 "$c" 2>/dev/null && echo "lb: could not snapshot this job (open network connections or similar); the memory limit applies" >&2
-      setlim MemoryHigh=@HIGH@M MemoryMax=@LIMIT@M
+      setlim MemoryHigh=infinity MemoryMax=@LIMIT@M
     fi
     if [ "$(oomn)" -gt 0 ]; then seen=${seen:-$(date +%s)}
       [ $(( $(date +%s) - seen )) -ge 60 ] && { echo "lb: job still running 60 s after a memory kill: stopping it" >&2; kill -TERM "$c" 2>/dev/null; sleep 10; kill -KILL "$c" 2>/dev/null; }
@@ -367,8 +368,10 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     # shell inside the scope waits for the job, passes on stop signals, and reads the
     # scope's oom_kill counter, so a memory kill is always reported as one (the
     # scheduler then does not retry it: it would fail the same way anywhere).
-    props = [f"-p MemoryMax={mem_limit_mb(mem)}M", f"-p MemoryHigh={mem_high_mb(mem)}M",
-             "-p MemorySwapMax=0", "-p OOMPolicy=continue"]
+    # No MemoryHigh: with no swap, a job held just over a soft limit is throttled
+    # forever instead of killed (seen 21 Dec: stuck in D state). The guard polls
+    # anon memory every second and snapshots before the hard limit instead.
+    props = [f"-p MemoryMax={mem_limit_mb(mem)}M", "-p MemorySwapMax=0", "-p OOMPolicy=continue"]
     if cpu_limit:
         props.insert(0, f"-p CPUQuota={max(int(round(cpu_limit * 100)), 10)}%")
     script += ("export XDG_RUNTIME_DIR=/run/user/$(id -u)\n"

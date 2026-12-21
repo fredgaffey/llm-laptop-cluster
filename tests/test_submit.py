@@ -49,7 +49,7 @@ class JobTest(unittest.TestCase):
             j = build_job(name="t", command=["true"], origin="x", cpu=1000, mem=5000, cpu_limit=cpu_limit)
             args = (j.get("Job") or j)["TaskGroups"][0]["Tasks"][0]["Config"]["args"][-1]
             script = base64.b64decode(_re.search(r"printf %s (\S+) ", args).group(1)).decode()
-            self.assertIn("-p MemoryMax=5500M -p MemoryHigh=5250M -p MemorySwapMax=0", script)
+            self.assertIn("-p MemoryMax=5500M -p MemorySwapMax=0", script)
             self.assertIn("exec nice", script)
         self.assertEqual(mem_limit_mb(1024), 1280)
 
