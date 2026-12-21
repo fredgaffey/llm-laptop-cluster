@@ -869,6 +869,23 @@ class Scheduler:
                 return fam
         return vals
 
+    def learned_view(self, days: float = 14, limit: int = 20) -> dict:
+        """Per job kind: what it asks for vs what it really used, and what the
+        scheduler books for it now (the dashboard's 'learned' table)."""
+        rows = self.db().execute(
+            "SELECT kind, COUNT(*) n, AVG(mem) mem_ask, MAX(peak_mb) peak, AVG(cpu) cpu_ask, MAX(cores_used) cores, "
+            "MAX(finished) last FROM jobs WHERE state='done' AND finished > ? GROUP BY kind "
+            "ORDER BY n DESC LIMIT ?", (time.time() - days * 86400, limit)).fetchall()
+        out = []
+        for r in rows:
+            n_mem, peak = self.mem_peaks(r["kind"])
+            fit = max(256, int(peak * 1.25) + 128) if n_mem >= MEM_LEARN_MIN_RUNS else None
+            out.append({"kind": r["kind"], "runs": r["n"], "mem_asked_mb": round(r["mem_ask"] or 0),
+                        "mem_peak_mb": r["peak"], "mem_booked_mb": min(fit, round(r["mem_ask"])) if fit else None,
+                        "cores_asked": round((r["cpu_ask"] or 0) / 1000, 1), "cores_used": r["cores"],
+                        "cores_booked": (self.cpu_fit(r["kind"], 32) or 0) / 1000 or None, "last": r["last"]})
+        return {"days": days, "kinds": out}
+
     def cpu_fit(self, kind: str, max_cores: float) -> int | None:
         """Cores (x1000) to book for this kind from what its runs really used: their
         highest average + 15 %, rounded up to half a core, 0.5 .. max_cores. Can be
@@ -2385,6 +2402,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if method == "GET" and parts == ["learned"]:
+            return self.send(200, self.server.sched.learned_view())
         if method == "GET" and parts == ["load", "history"]:
             q = urllib.parse.parse_qs(url.query)
             hours = min(float(q.get("hours", ["24"])[0]), 24 * 90)

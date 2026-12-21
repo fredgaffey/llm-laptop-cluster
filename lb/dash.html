@@ -69,7 +69,7 @@
           border-radius: 10px; overflow: hidden; font-size: 13px; }
   th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
   th { color: var(--muted); font-weight: 600; font-size: 12px; }
-  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   td.err { white-space: normal; color: var(--muted); max-width: 420px; }
   tr:last-child td { border-bottom: 0; }
   .st-running { color: var(--accent); font-weight: 600; } .st-done { color: var(--good); }
@@ -146,6 +146,12 @@
       the scheduler has reserved for jobs. Used far below booked means jobs ask for more than they use.</div>
   </div>
 </section>
+<details class="sec" id="learnsec" open><summary><h2 style="display:inline">What the scheduler has learned</h2></summary>
+  <div class="sub" style="margin:6px 0">Per job kind over 14 days: what jobs ask for vs what they really used. Once a kind
+    (or its name family) has 3 runs, the scheduler books what it uses (memory: peak + 25 %; cores: highest average
+    + 15 %), so more jobs fit. Jobs keep their asked amounts as limits.</div>
+  <div style="overflow:auto" id="learned"></div>
+</details>
 <section><h2>Running and queued</h2><div id="active"></div></section>
 <section><h2>Recently finished</h2><div id="recent"></div></section>
 <section id="leasesec" hidden><h2>Leased laptops</h2><div id="leases"></div></section>
@@ -586,6 +592,23 @@ $("loadbar").addEventListener("click", e => {
   if (b.dataset.h) { LS.hours = +b.dataset.h; LS.view = null; $("loadbar").querySelectorAll("[data-h]").forEach(x => x.classList.toggle("on", x === b)); loadTick(); }
   if (b.dataset.m) { LS.mode = b.dataset.m; $("loadbar").querySelectorAll("[data-m]").forEach(x => x.classList.toggle("on", x === b)); drawLoad(); }
 });
+async function learnTick() {
+  try {
+    const d = await fetch("learned", {cache: "no-store"}).then(r => r.json());
+    const gb = v => v == null ? "–" : (v / 1024).toFixed(1) + " GB";
+    const c = v => v == null ? "–" : (+v).toFixed(1);
+    $("learned").innerHTML = d.kinds.length ? `<table><tr><th>Kind</th><th class="num">Runs</th>
+      <th class="num">Memory asked</th><th class="num">used (peak)</th><th class="num">booked</th>
+      <th class="num">Cores asked</th><th class="num">used (avg)</th><th class="num">booked</th></tr>` +
+      d.kinds.map(k => `<tr><td>${esc(k.kind)}</td><td class="num">${k.runs}</td>
+        <td class="num">${gb(k.mem_asked_mb)}</td><td class="num">${gb(k.mem_peak_mb)}</td>
+        <td class="num">${k.mem_booked_mb ? gb(k.mem_booked_mb) : "as asked"}</td>
+        <td class="num">${c(k.cores_asked)}</td><td class="num">${c(k.cores_used)}</td>
+        <td class="num">${k.cores_booked ? c(k.cores_booked) : "as asked"}</td></tr>`).join("") + "</table>"
+      : `<div class="empty">nothing learned yet</div>`;
+  } catch (e) { $("learned").textContent = "not available: " + e.message; }
+}
+learnTick(); setInterval(learnTick, 120000);
 loadTick(); setInterval(loadTick, 60000);
 tick(); setInterval(tick, 5000);
 usageTick(); setInterval(usageTick, 30000);
