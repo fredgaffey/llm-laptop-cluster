@@ -1,0 +1,40 @@
+# The family NAS (gaffeynas, Synology, SMB) is cabled straight into deb's
+# enp7s0 (NetworkManager "shared": deb is 10.42.0.1, the NAS gets 10.42.0.210).
+# For now deb relays it to the tailnet, so the laptops can store backups there:
+#   smb://100.114.229.124/GaffeyShared   (deb's tailnet address, port 445)
+#   https://100.114.229.124:5001          (DSM admin page)
+# Only on deb's tailnet address, so only Fred's own machines see it.
+# Later: something better (a Tailscale subnet route, or the NAS on the switch).
+- hosts: deb
+  become: true
+  vars:
+    nas_ip: 10.42.0.210
+    listen_ip: 100.114.229.124
+    ports: [445, 5001]
+  tasks:
+    - name: socat
+      ansible.builtin.apt:
+        name: socat
+        state: present
+    - name: Relay services
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/lb-nas-relay-{{ item }}.service"
+        content: |
+          [Unit]
+          Description=Relay NAS port {{ item }} to the tailnet (deb {{ listen_ip }} -> {{ nas_ip }})
+          After=tailscaled.service network-online.target
+          Wants=network-online.target
+          [Service]
+          ExecStart=/usr/bin/socat TCP-LISTEN:{{ item }},bind={{ listen_ip }},reuseaddr,fork,nodelay TCP:{{ nas_ip }}:{{ item }},nodelay
+          Restart=always
+          RestartSec=5
+          [Install]
+          WantedBy=multi-user.target
+      loop: "{{ ports }}"
+    - name: Start them
+      ansible.builtin.systemd:
+        name: "lb-nas-relay-{{ item }}.service"
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      loop: "{{ ports }}"
