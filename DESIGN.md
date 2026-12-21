@@ -38,8 +38,10 @@ dedicated compute laptop arrives, it becomes the hub (always on, lid ignored).
 Custom code is only the glue between them:
 
 - `lb-power` — runs on each laptop, watches AC/battery, sets Nomad tags.
-- `lb-submit` — wraps `nomad job run`: adds the battery rule and the
-  data-gravity preferences for the job's input files.
+- `lb-submit` — queues a job on `lb-sched` (or, with `--direct`, wraps
+  `nomad job run`, adding the battery rule and data-gravity affinities).
+- `lb-sched` — the hub's queue: earliest-finish placement onto Nomad, learned
+  run times, whole-laptop leases (see "Placement: earliest finish time").
 - `lb-claude` — runs `claude` with account failover.
 
 ## How each requirement is met
@@ -74,6 +76,10 @@ already has. Nomad then prefers those nodes but can still pick another one if
 they are busy or ineligible. At job start, `git annex get` fetches only the
 missing files, from the cheapest copy. Outputs are `git annex add`-ed where
 they were made and stay there until something needs them.
+
+Since lb-sched: the hub turns the same whereis data into transfer time inside
+its finish-time estimate and pins the job; the affinities are only used by
+`lb-submit --direct`.
 
 ### Claude failover
 
@@ -201,7 +207,7 @@ Goal: anyone (e.g. Fred's dad) can fix a compute laptop by power-cycling it.
 - Also bake into the stick: clear Intel RST/IMSM RAID tags (wombat), and restart
   netplan-wpa-* once wpa_supplicant exists (possum's 203/EXEC race).
 
-## Placement: earliest finish time (Fred, 2026-12-21)
+## Placement: earliest finish time (Fred, 2026-12-21; built 2026-12-21)
 
 Agents only enqueue jobs on the hub; they never pick machines. For each queued job the
 hub estimates, per eligible node (battery rule, RAM, GPU constraints first):
@@ -210,21 +216,103 @@ hub estimates, per eligible node (battery rule, RAM, GPU constraints first):
              + run_time(job, node)
 
 and pins the job to the minimum (Nomad constraint on node name); Nomad still runs,
-restarts and enforces the battery rule. Classic HEFT-style list scheduling.
+isolates and enforces the battery rule. Classic HEFT-style list scheduling. Example:
+300 GB of deps cached on wombat at 100 MB/s means ~50 min of transfer, so wombat
+(40 min run) beats possum (15 min run).
 
-Inputs and where they come from:
-- missing_bytes: git-annex whereis for inputs (exists in lb/submit.py) + a per-node
-  catalogue of cached dependencies/artifacts (node_modules, built VMs, models,
-  containers), keyed by content hash, which jobs declare ("needs: hbc2js-deps@<hash>").
-- bandwidth: learned from real transfers (bytes/s per src->dst pair, EWMA), seeded by
-  a periodic small probe; Tailscale direct vs relay from `tailscale status`.
-- run_time: job hint (--est) at first; then learned per (job kind, node) from history.
-  Unknown node for a known kind: scale by node speed factor (benchmark, then learned).
-- queue_wait: sum of remaining estimated run time of jobs already pinned to the node.
-Every finished job records (kind, node, bytes moved, transfer s, run s) to refine the
-estimates. Good-enough beats perfect: rough estimates already beat "fastest CPU wins"
-whenever data or caches are involved. Example: 300 GB of deps cached on wombat at
-100 MB/s means ~50 min of transfer, so wombat (40 min run) beats possum (15 min run).
+### How it works now: `lb-sched` (lb/sched.py) on wombat
+
+- **Service.** `python3 -m lb.sched serve`, systemd unit `lb-sched` on the Nomad server
+  laptop (wombat), user `lb-sched`, code in /opt/lb, state in /var/lib/lb-sched/sched.db
+  (SQLite: jobs, history, runs, cache catalogue, leases) and lease baselines in
+  /var/lib/lb-sched/leases/. HTTP on wombat's Tailscale IP, port 7490. Deployed by
+  `setup/sched.yml`. Its Nomad token (policy `lb-sched`: default-namespace write, node
+  write for lease drains) is made on wombat by that play and readable only by the service.
+- **Auth.** Every API call sends a Nomad ACL token in `X-Nomad-Token`; the hub checks it
+  with Nomad (`/v1/acl/token/self`, cached a minute by hash). No new secrets.
+- **API.** `POST /jobs`, `GET /jobs[?state=queued,running|all]`, `GET /jobs/<id>`
+  (estimates per laptop, stdout/stderr tails once finished, live log URLs while running),
+  `DELETE /jobs/<id>`, `GET /nodes`, `GET /history`, `GET /health` (no auth), plus the
+  lease endpoints below.
+- **Loop (every 5 s).** (1) Track dispatched jobs through Nomad. Complete: record the real
+  run time (task StartedAt..FinishedAt) in `runs` and the EWMA `history` for
+  (kind, laptop), mark the laptop as holding the job's `needs` keys in `cache`, keep the
+  output tails, purge the Nomad job. Failed: retry once on a different laptop, then mark
+  failed with the stderr tail. Stopped by Nomad (drain, lost node): requeue without using
+  up an attempt. Sent but never placed in 3 min: requeue elsewhere. (2) Build the laptops
+  from Nomad: free CPU/RAM = node resources - reserved - live allocs (any job, ours or
+  not), and `idle_frac` from `/v1/client/stats` minus what Nomad allocs account for, i.e.
+  load Nomad can't see (SSH jobs, other agents). (3) `plan()`: highest priority first,
+  then oldest; each job goes to its earliest finish. If that laptop is busy the job waits
+  for it and books the slot, and later jobs may use the laptop only if they finish before
+  the booking or fit beside it (backfill). (4) Dispatch: `lb.submit.build_job` + a
+  `${node.unique.name}` constraint, no Nomad restarts/reschedules (a retry should go to a
+  different laptop, which only the hub can do). Nomad job IDs start `lbs-`; the hub only
+  ever purges those.
+- **Run-time estimate.** Own history for (kind, laptop) > other laptops' history for the
+  kind, scaled by speed > the job's `--est` hint scaled by speed > 10 min default. Then
+  slowed down if the laptop's free cores (after outside load) are fewer than the job's
+  (at most 4x). History learns wall time minus the estimated transfer (never less than
+  half the wall time), EWMA weight 0.3.
+- **Speeds.** `bench/bench.sh` on each laptop writes `bench/results-<date>/<host>.txt`;
+  `load_speeds` takes each laptop's newest finished run (sustained all-core per core
+  blended with single-core), fleet median = 1.0. Copied to the hub on deploy.
+- **Data.** Inputs (`-i`, git-annex) count where git-annex says they are; `--needs
+  KEY:BYTES` keys count where the cache catalogue says they are (set after a job with that
+  key finishes on a laptop). Bandwidth is a flat 30 MB/s for now.
+- **Clients.** `lb.submit` enqueues by default (`--kind --est --priority --needs --wait`;
+  `--direct` = old raw Nomad submit). `python3 -m lb.sched status | wait ID | show ID |
+  cancel ID`.
+
+Not yet: learned bandwidth per src->dst pair (the `runs` table has what's needed),
+moving a queued job's data ahead of time, nightly backup of sched.db (it's small: copy it
+to the NAS with `sqlite3 .backup` once it matters), deb and the Mac as Nomad clients.
+
+### Whole-laptop leases (Fred, 2026-12-21)
+
+Sometimes an agent needs a laptop to itself: sudo, packages, services, system config,
+things that may break other work. Any laptop can be leased, no cap. wombat too, with a
+loud warning recorded in the lease: never stop or reconfigure Nomad, lb-sched or
+Tailscale there, or the cluster stops scheduling.
+
+    python3 -m lb.sched lease NODE --for 6h --reason "..." [--owner NAME]
+    python3 -m lb.sched lease --extend NODE --for 4h
+    python3 -m lb.sched lease --release NODE --state clean|dirty|wipe
+
+States: ready -> draining -> leased -> dirty -> restoring -> ready (or needs-reinstall).
+
+- **Lease.** The hub drains the laptop in Nomad (running jobs get 1 h to finish, ours
+  that are stopped go back in the queue), sets node meta `lb_lease=<owner>`, and plan()
+  skips it. Every lease has an expiry (max 7 days per grant; extend as often as needed).
+  The client snapshots a **baseline** over SSH (installed packages, enabled/running
+  units, `sysctl -a`, a hash list of /etc, users, crontabs, listening ports, apt sources,
+  disk use) and stores it on the hub. START/STOP lines go to ~/usage-coord/log.md.
+- **Release or expiry -> dirty.** No shared jobs go there; the same owner can lease it
+  again with its setup intact. What happens next is decided, deterministic first, by
+  `python3 -m lb.sched reclaim` (lb/lease.py) on a master (needs SSH, Ansible, Claude):
+  1. The owner's word: clean -> KEEP, dirty -> RESTORE, wipe -> WIPE.
+  2. No word (expired, agent gone): a usage-coord line names the owner, then diff against
+     the baseline. Nothing -> KEEP. Only what Ansible undoes (added packages and their new
+     /etc files, the plays' own files, disk use) -> RESTORE. Kernel, sysctl, apt sources,
+     users, cron, new services or ports, removed packages, other /etc edits -> 3.
+  3. A small `claude -p --model haiku` call on deb (no Claude logins on compute laptops)
+     with the diff, the owner's log lines and the journal tail answers
+     `KEEP|RESTORE|WIPE: reason`. No Claude -> RESTORE. Every decision is logged on the
+     lease row and in usage-coord.
+- **Acting.** KEEP: health check -> ready (failing that, RESTORE now). WIPE:
+  needs-reinstall at once. RESTORE is **lazy**: only when the pool is full, i.e. a job has
+  been queued over 2 min and can't start now on any clean laptop (`GET /reclaim`
+  `pool_full`); a quiet pool leaves dirty laptops alone. Restore = purge packages added
+  during the lease, `setup/restore.sh` (site, ssh-mesh, nomad, wired plays), health check
+  -> ready, else needs-reinstall.
+- **Health check.** Tailscale up, > 20 GB free on /, no process over 50% CPU (SSH); Nomad
+  client ready and a tiny pinned probe job passes (hub). Never reboots.
+- **TODO(reinstall).** needs-reinstall laptops wait for a person. The plan: a one-time
+  `efibootmgr --bootnext <USB stick>` + reboot, the stick reinstalls (see "Self-healing
+  compute laptops"), then onboard again (ONBOARDING.md). Not built.
+- **TODO(runner).** `reclaim --loop 60` has to run somewhere with SSH + Ansible + Claude
+  (deb, as a user service) for expiry to be handled unattended; until then expired leases
+  stay dirty (safe: no shared jobs go there) until someone runs `reclaim`.
 
 ## Next: self-hosting (Fred, 2026-12-21; after the cluster works)
 
