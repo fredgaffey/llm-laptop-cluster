@@ -56,4 +56,6 @@ bilby, platypus, kangaroo, galah. Skip hard spellings (quokka, echidna).
 
 | Name | Model | CPU | RAM | Disk | Notes |
 |---|---|---|---|---|---|
+| possum | HP Envy x360 14-fc0xxx | Core Ultra 7 155U 12c/14t | 16 GB LPDDR5-6400, soldered | 512 GB | Tailscale 100.111.23.3; ~4x wombat (sha256 multi) |
+| dingo | HP Pavilion Plus 14-ew0xxx | i7-1355U 10c/12t | 16 GB | Samsung 512 GB | Tailscale 100.66.184.53; first install from the CIDATA stick |
 | wombat | HP Pavilion x360 14-dw0xxx | i5-1035G1 4c/8t, 15 W (PL1 17 W, PL2 40 W) | 8 GB DDR4-3200, 1 slot free (max 32) | 512 GB SSD + 27 GB Optane (free) | Tailscale 100.79.119.47; 98 °C at full load |
