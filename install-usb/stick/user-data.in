@@ -1,0 +1,59 @@
+#cloud-config
+# Ubuntu 24.04 autoinstall for load-balancer laptops. Lives on the stick's
+# CIDATA partition: edit it on any computer, no rebuild or re-flash needed.
+# make-config.sh fills in the @@...@@ values. The installer still asks
+# "Continue with autoinstall?" once, so a stray boot never wipes a laptop.
+autoinstall:
+  version: 1
+  locale: en_AU.UTF-8
+  keyboard:
+    layout: us
+  timezone: Australia/Sydney
+  # netplan on Server cannot match Wi-Fi by pattern, only by exact name, so
+  # put this laptop's Wi-Fi card name (e.g. wlo1) into the config; with no
+  # Wi-Fi card, drop the block (a missing card makes netplan time out).
+  # The installer re-reads /autoinstall.yaml after early-commands. Patterns
+  # are anchored so they never match this command's own line.
+  early-commands:
+    - if IF=$(ls /sys/class/net | grep -m1 '^wl'); then sed -i "s/^\( *\)LB_WIFI_IFACE:/\1$IF:/" /autoinstall.yaml; else sed -i '/^ *# LB-WIFI-BEGIN$/,/^ *# LB-WIFI-END$/d' /autoinstall.yaml; fi
+@@NETWORK@@
+  identity:
+    hostname: lb-node          # late.d/10-hostname.sh renames it to lb-<serial>
+    username: fred
+    password: "@@PASSWORD_HASH@@"
+  ssh:
+    install-server: true
+    allow-pw: false
+    authorized-keys:
+      - "@@SSH_PUBKEY@@"
+  storage:
+    layout:
+      name: lvm
+      sizing-policy: all       # use the whole disk for the root volume
+      match:
+        size: largest          # WIPES the largest internal disk
+  packages: [git-annex, rsync, jq, curl, chrony]
+  # Everything else is in the scripts next to this file (lb/late.d and
+  # lb/firstboot.d), so changing it means editing a script on the stick.
+  late-commands:
+    - |
+      mkdir -p /run/lbcfg
+      mount -o ro LABEL=CIDATA /run/lbcfg
+      mkdir -p /target/opt/lb-install
+      cp -r /run/lbcfg/lb/. /target/opt/lb-install/
+      chmod -R go-rwx /target/opt/lb-install
+      umount /run/lbcfg
+    - |
+      for s in /target/opt/lb-install/late.d/*.sh; do
+        [ -f "$s" ] || continue
+        echo "running $s"
+        TARGET=/target sh "$s" || exit 1
+      done
+  user-data:
+    runcmd:
+      - |
+        for s in /opt/lb-install/firstboot.d/*.sh; do
+          [ -f "$s" ] || continue
+          echo "running $s"
+          sh "$s"
+        done
