@@ -27,10 +27,14 @@ if [ -f secrets/tailscale.key ]; then cp secrets/tailscale.key out/stage/lb/tail
 HASH="$HASH" PUBKEY="$(cat ~/.ssh/id_ed25519.pub)" python3 - <<'EOF'
 import os, json, pathlib
 t = pathlib.Path("autoinstall.yaml.in").read_text()
-net = ""
+# No Wi-Fi details: stop once on the network screen so Wi-Fi can be chosen
+# and typed at the laptop. With them: fully automatic.
+net = ("  interactive-sections:\n    - network\n")
 wifi = pathlib.Path("secrets/wifi.txt")
 if wifi.exists():
-    ssid, pw = wifi.read_text().splitlines()[:2]
+    ssid, pw = [l.strip() for l in wifi.read_text().splitlines()[:2]]
+    if "WIFI-NAME-HERE" in ssid or "WIFI-PASSWORD-HERE" in pw:
+        raise SystemExit("secrets/wifi.txt still has the placeholder lines")
     net = ("  network:\n    version: 2\n    wifis:\n      all-wlan:\n"
            "        match: {name: \"wl*\"}\n        dhcp4: true\n"
            f"        access-points:\n          {json.dumps(ssid)}:\n"

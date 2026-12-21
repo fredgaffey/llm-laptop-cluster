@@ -7,10 +7,6 @@ autoinstall:
   keyboard:
     layout: us
   timezone: Australia/Sydney
-  # Stop once on the network screen so Wi-Fi can be chosen and its password
-  # typed at the laptop. Everything else is automatic.
-  interactive-sections:
-    - network
 @@NETWORK@@
   identity:
     hostname: lb-node          # renamed below to lb-<serial>
