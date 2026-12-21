@@ -21,7 +21,9 @@ read -rsp "Again: " PW2; echo
 HASH=$(printf '%s' "$PW" | openssl passwd -6 -stdin); unset PW PW2
 
 mkdir -p out/stage/lb
-if [ -f secrets/tailscale.key ]; then cp secrets/tailscale.key out/stage/lb/tailscale.key; fi
+OUT=${OUT:-out/lb-ubuntu.iso}
+HAS_TS=""
+if [ -z "${NO_TAILSCALE:-}" ] && [ -f secrets/tailscale.key ]; then cp secrets/tailscale.key out/stage/lb/tailscale.key; HAS_TS=1; fi
 
 # Fill the template. Python keeps quoting safe for any SSID or password.
 HASH="$HASH" PUBKEY="$(cat ~/.ssh/id_ed25519.pub)" python3 - <<'EOF'
@@ -35,7 +37,10 @@ if wifi.exists():
     ssid, pw = [l.strip() for l in wifi.read_text().splitlines()[:2]]
     if "WIFI-NAME-HERE" in ssid or "WIFI-PASSWORD-HERE" in pw:
         raise SystemExit("secrets/wifi.txt still has the placeholder lines")
-    net = ("  network:\n    version: 2\n    wifis:\n      all-wlan:\n"
+    net = ("  network:\n    version: 2\n"
+           "    ethernets:\n      any-wired:\n        match: {name: \"en*\"}\n"
+           "        dhcp4: true\n        optional: true\n"
+           "    wifis:\n      all-wlan:\n"
            "        match: {name: \"wl*\"}\n        dhcp4: true\n"
            f"        access-points:\n          {json.dumps(ssid)}:\n"
            f"            password: {json.dumps(pw)}\n")
@@ -46,13 +51,13 @@ pathlib.Path("out/stage/autoinstall.yaml").write_text(t)
 EOF
 
 # Add our two files to the ISO and keep it bootable (BIOS and UEFI).
-rm -f out/lb-ubuntu.iso
-xorriso -indev "$SRC" -outdev out/lb-ubuntu.iso \
+rm -f "$OUT"
+xorriso -indev "$SRC" -outdev "$OUT" \
   -map out/stage/autoinstall.yaml /autoinstall.yaml \
   -map out/stage/lb /lb \
   -boot_image any replay
 rm -rf out/stage
 echo
-echo "Built out/lb-ubuntu.iso."
-[ -f secrets/tailscale.key ] && echo "It contains your Tailscale key: keep the stick safe."
+echo "Built $OUT."
+if [ -n "$HAS_TS" ]; then echo "It contains your Tailscale key: keep the stick safe."; fi
 echo "Flash it with ./flash-usb.sh"
