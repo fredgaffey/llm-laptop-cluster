@@ -215,10 +215,21 @@ def oom_guard(mem: int) -> str:
     """Runs inside the job's scope as `bash -c GUARD lb-guard CMD...`."""
     return (
         'trap \'kill -TERM "$c" 2>/dev/null\' TERM INT HUP\n'
+        'cg=$(sed -n "s/^0:://p" /proc/self/cgroup 2>/dev/null); ev="/sys/fs/cgroup$cg/memory.events"\n'
+        'oomn() { awk \'$1=="oom_kill"{print $2}\' "$ev" 2>/dev/null || echo 0; }\n'
         '"$@" & c=$!\n'
+        # A worker killed for memory often leaves its parent waiting forever (Python's
+        # Pool, many test runners): if the job is still running 60 s after a memory
+        # kill, stop it rather than let it hang until its timeout.
+        '( seen=; while kill -0 "$c" 2>/dev/null; do sleep 5\n'
+        '    if [ "$(oomn)" -gt 0 ]; then seen=${seen:-$(date +%s)}\n'
+        '      [ $(( $(date +%s) - seen )) -ge 60 ] && { echo "lb: job still running 60 s after a memory kill: stopping it" >&2; kill -TERM "$c" 2>/dev/null; sleep 10; kill -KILL "$c" 2>/dev/null; }\n'
+        '    fi; done ) & w=$!\n'
         'while :; do wait "$c"; rc=$?; kill -0 "$c" 2>/dev/null || break; done\n'
-        'cg=$(sed -n "s/^0:://p" /proc/self/cgroup 2>/dev/null)\n'
-        'n=$(awk \'$1=="oom_kill"{print $2}\' "/sys/fs/cgroup$cg/memory.events" 2>/dev/null)\n'
+        'kill "$w" 2>/dev/null\n'
+        # Leave nothing behind: whatever the job started is still in this scope.
+        'for p in $(cat "/sys/fs/cgroup$cg/cgroup.procs" 2>/dev/null); do [ "$p" = $$ ] || kill -KILL "$p" 2>/dev/null; done\n'
+        'n=$(oomn)\n'
         'if [ "${n:-0}" -gt 0 ]; then\n'
         f'  echo "lb: killed: used more than its --mem {int(mem)} MB (limit {mem_limit_mb(mem)} MB; '
         '$n process(es) killed by the memory limit). Resubmit with a bigger --mem, or size worker pools '
