@@ -70,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--fix", action="store_true", help="run the playbooks for what failed (asks sudo via the become file)")
     ap.add_argument("--become", default=os.environ.get("LB_BECOME"), help="Ansible vars file with the sudo password")
+    ap.add_argument("--report", metavar="SCHED_URL",
+                    help="send each laptop's result to lb-sched (dashboard cards, /cluster): wombat's cron does this")
     args = ap.parse_args(argv)
     with concurrent.futures.ThreadPoolExecutor(len(args.hosts)) as ex:
         results = list(ex.map(probe, args.hosts))
@@ -80,6 +82,18 @@ def main(argv: list[str] | None = None) -> int:
         if "clock_skew_s" in r:
             r["clock_skew_s"] = round(r["clock_skew_s"] - mid, 1)
     bad = [r for r in results if r["down"] or r["failed"] or abs(r.get("clock_skew_s", 0)) > 30]
+    if args.report:
+        import urllib.request
+        for r in results:
+            if r["down"]:
+                continue        # lb-sched has its own down alert
+            req = urllib.request.Request(f"{args.report}/inspect/{r['host']}/health", method="POST",
+                                         data=json.dumps({**r, "fix": {n: CHECKS[n][1] for n in r["failed"]}}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            try:
+                urllib.request.urlopen(req, timeout=10).read()
+            except Exception as e:
+                print("report failed:", r["host"], e, file=sys.stderr)
     if args.json:
         print(json.dumps(results, indent=1))
     else:

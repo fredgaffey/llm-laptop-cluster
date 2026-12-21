@@ -2153,6 +2153,14 @@ class Scheduler:
             if hw:
                 hw["age_s"] = round(now - hw.pop("at"))
             n["hw"] = hw
+            try:
+                from lb import clusterview
+                he, hts = clusterview._get(self, n["name"], "health")
+                if he and now - hts < 7200:
+                    n["setup_problems"] = [x for x in he.get("failed") or [] if x != "no reboot pending"]
+                    n["reboot_pending"] = "no reboot pending" in (he.get("failed") or [])
+            except Exception:
+                pass
             n.pop("cached", None)
             n.pop("waiting_for_it", None)
         keep = ("id", "state", "kind", "owner", "node", "run_s", "exit_code", "error", "attempts",

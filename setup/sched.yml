@@ -175,6 +175,13 @@
       register: ts_serve
       changed_when: "'same' not in ts_serve.stdout"
 
+    - name: lb.doctor every 30 min as fred (who can SSH to the laptops); results on the dashboard cards
+      ansible.builtin.cron:
+        name: lb-doctor
+        user: fred
+        minute: "*/30"
+        job: "cd /opt/lb && PYTHONPATH=/opt/lb timeout 300 python3 -m lb.doctor --report http://{{ ansible_host }}:7490 >/dev/null 2>&1"
+
   handlers:
     - name: restart lb-sched
       ansible.builtin.systemd:

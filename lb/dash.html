@@ -200,6 +200,8 @@ function nodeCard(n) {
     ${gpu}
     <div class="facts">${facts.length ? facts.map(f => f.startsWith("<span") ? f : `<span>${f}</span>`).join("") : "<span>no hardware report</span>"}${stale}</div>
     ${mline}
+    ${(n.setup_problems || []).length ? `<div class="jobs"><span class="warnv">⚠ setup: ${n.setup_problems.map(esc).join(", ")}</span> <span class="muted">(python3 -m lb.doctor --fix ${esc(n.name)})</span></div>` : ""}
+    ${n.reboot_pending ? `<div class="jobs">↻ reboot pending (updates): python3 -m lb.rollreboot</div>` : ""}
     <div class="jobs">${n.jobs.length} job${n.jobs.length === 1 ? "" : "s"}${n.jobs.length ? `<ul>${n.jobs.map(j => `<li title="${esc(j)}">${esc(j)}</li>`).join("")}</ul>` : ""}</div>
   </div>`;
 }
