@@ -43,6 +43,7 @@ import secrets
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -196,6 +197,20 @@ class Store:
 
 
 # ---------------------------------------------------------------- pacing
+def machine_name() -> str:
+    """A stable name. On a Mac, gethostname() can be the ISP's reverse DNS
+    (e.g. 60-241-170-18), so prefer the Mac's own LocalHostName."""
+    if os.environ.get("LB_NODE"):
+        return os.environ["LB_NODE"]
+    if sys.platform == "darwin":
+        try:
+            return subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True,
+                                  text=True, timeout=5).stdout.strip().lower() or socket.gethostname()
+        except OSError:
+            pass
+    return socket.gethostname().split(".")[0].lower()
+
+
 def _node_methods():
     # ------------------------------------------------ tokens and plan size
     def add_tokens(self, machine: str, body: dict) -> None:
@@ -646,7 +661,7 @@ def reporter(url: str, every: int, token: str) -> None:
     """Probe here (this machine has a Claude login) and send readings to the hub."""
     import urllib.request
     url = url.rstrip("/")
-    machine = socket.gethostname().split(".")[0]
+    machine = machine_name()
     while True:
         try:
             from lb import tokens as _tok
