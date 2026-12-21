@@ -161,3 +161,23 @@ daily), OS, and what each machine is good for.
     work. Fred's Mac covers that.
   - Windows only if a job truly needs it. It is the weakest node: git-annex
     and power handling are poor there, and WSL2 is usually enough.
+
+## Reboots and health (decided 2026-12-21)
+
+- Compute laptops reboot weekly (staggered, e.g. Sun 04:00 / 04:30 / ...), never all at
+  once. deb and the Mac never reboot on their own; their health problems go to the dashboard.
+- **Ask, don't kill.** A due reboot drains the node (no new jobs), then asks every running
+  agent: "reboot pending: checkpoint and say ready, or say not now and why". Ready = it
+  saves/commits, exits, and its job is requeued elsewhere. Not now = re-ask in 1 h.
+- Override: after 24 h of "not now", or when the health check finds the node truly stuck
+  (D-state processes > 1 h, disk full, Tailscale or Nomad down), the reboot goes ahead.
+- Health check every 5 min on every node; on compute laptops it drains + reboots, on daily
+  machines it only alerts. Motivating case: deb's USB/NTFS stack hung for 2 days.
+- Security updates are automatic everywhere; reboots for them wait for the weekly slot.
+
+## Where Claude Code runs
+
+- Installed on every node that runs agent jobs (it's a small CLI).
+- Account logins live only on the masters (deb, Mac). Compute laptops get short-lived
+  credentials per job, not a standing copy, so a lost laptop leaks no logins.
+- Orchestrators run only on the masters.
