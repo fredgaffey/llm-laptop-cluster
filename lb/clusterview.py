@@ -88,11 +88,22 @@ def overview(sched) -> dict:
             "top_procs": sorted((p or {}).get("procs") or [], key=lambda q: -(q.get("cpu_pct") or 0))[:5],
             "report_age_s": hw.get("age_s"),
         })
-    active = [j for j in dd.get("active", []) if isinstance(j, dict)]
+    active = [_short(j) for j in dd.get("active", []) if isinstance(j, dict)]
     return {"now": now, "machines": machines, "active_jobs": active,
             "recent_jobs": dd.get("recent", [])[:20], "alerts": dd.get("alerts", []),
             "how": "details: /cluster/procs?node=X, /cluster/disk?node=X, /load/history?hours=24, "
                    "/dash/data, /usage; MCP at /mcp"}
+
+
+def _short(v, n: int = 300):
+    """Pushed folders ride inside the command as base64: show their size, not their bytes."""
+    if isinstance(v, str) and len(v) > n:
+        return v[:n] + f"…[{len(v) // 1024} KB more]"
+    if isinstance(v, list):
+        return [_short(x, n) for x in v]
+    if isinstance(v, dict):
+        return {k: _short(x, n) for k, x in v.items()}
+    return v
 
 
 def jobs(sched, state: str | None = None, group: str | None = None, owner: str | None = None,
@@ -104,7 +115,7 @@ def jobs(sched, state: str | None = None, group: str | None = None, owner: str |
             args.append(v)
     q += " ORDER BY COALESCE(updated, 0) DESC LIMIT ?"
     args.append(max(1, min(int(limit), 500)))
-    return [sched.job_view(r) for r in sched.db().execute(q, args)]
+    return [_short(sched.job_view(r)) for r in sched.db().execute(q, args)]
 
 
 def job_logs(sched, job_id: str, stream: str = "stdout", tail_lines: int = 200) -> str:
@@ -180,7 +191,7 @@ def call_tool(sched, name: str, a: dict):
         return jobs(sched, a.get("state"), a.get("group"), a.get("owner"), int(a.get("limit") or 50))
     if name == "job_detail":
         r = sched.db().execute("SELECT * FROM jobs WHERE id=?", (a["id"],)).fetchone()
-        return sched.job_view(r, full=True) if r else {"error": f"no such job {a['id']}"}
+        return _short(sched.job_view(r, full=True), 2000) if r else {"error": f"no such job {a['id']}"}
     if name == "job_logs":
         return job_logs(sched, a["id"], a.get("stream") or "stdout", int(a.get("tail_lines") or 200))
     if name == "load_history":

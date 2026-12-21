@@ -91,7 +91,7 @@ def report(name, load, temps, cap, ac, avail, free_disk):
 SECRETISH = re.compile(r"((?:token|key|secret|password|passwd|auth)[=:]\s*)\S+|[A-Za-z0-9_\-]{40,}", re.I)
 
 
-def procs(limit=25):
+def procs_report(limit=25):
     """Top processes by CPU and by memory, each tagged with its lb job (from the
     Nomad environment it inherited). Command lines are cut short and masked."""
     out = []
@@ -119,7 +119,7 @@ def procs(limit=25):
     return out
 
 
-def disk():
+def disk_report():
     """Free space per filesystem, and what takes the space (folders >= 50 MB, two
     levels under home, plus /opt /var /tmp). Run at low priority, every 30 min."""
     dfs = []
@@ -159,12 +159,15 @@ def main():
         addrs, load, temp, cap, ac, avail, free_disk, jobs, up, temps = live()
         report(name, load, temps, cap, ac, avail, free_disk)
         now = time.time()
-        if now - last_procs >= 60:
-            last_procs = now
-            inspect_report(name, "procs", {"procs": procs()})
-        if now - last_disk >= 1800:
-            last_disk = now
-            inspect_report(name, "disk", disk())
+        try:            # best effort: never let a report take the console screen down
+            if now - last_procs >= 60:
+                last_procs = now
+                inspect_report(name, "procs", {"procs": procs_report()})
+            if now - last_disk >= 1800:
+                last_disk = now
+                inspect_report(name, "disk", disk_report())
+        except Exception:
+            pass
         try:
             cols = os.get_terminal_size().columns
         except OSError:
