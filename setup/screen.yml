@@ -28,6 +28,7 @@
 
           [Service]
           ExecStart=/usr/bin/python3 /usr/local/bin/lb-screen
+          Environment=LB_SCHED_URL=http://{{ nomad_server_ip }}:7490
           StandardInput=tty
           StandardOutput=tty
           TTYPath=/dev/tty1

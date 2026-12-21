@@ -567,6 +567,7 @@ class Scheduler:
         self.speeds = load_speeds(bench_dir, [self.uploaded_bench])
         self._local = threading.local()
         self.lock = threading.Lock()        # guards the snapshot below
+        self.hw: dict[str, dict] = {}        # per-laptop hardware report (lb-screen), for the dashboard
         self.nodes: list[Node] = []           # the pool plan() uses now
         self.all_nodes: list[Node] = []       # every ready node, daily ones too (for status)
         self.node_info: dict[str, dict] = {}   # name -> {"id", "detail", "detail_at"}
@@ -1396,6 +1397,65 @@ class Scheduler:
                          "note": "live while running (send X-Nomad-Token); tails kept here once finished"}
         return d
 
+    HW_FIELDS = {"load1": float, "temp_c": int, "battery": int, "on_ac": bool,
+                 "mem_avail_gb": float, "disk_free_gb": float}
+
+    def put_hw(self, node: str, body: dict) -> dict:
+        """A laptop's own report (load, temperature, battery, charger). Unauthenticated
+        (laptops hold no tokens), so: known node names only, numbers only."""
+        with self.lock:
+            known = {n.name for n in self.all_nodes}
+        if node not in known:
+            raise LookupError("unknown laptop")
+        rec = {}
+        for k, t in self.HW_FIELDS.items():
+            if body.get(k) is not None:
+                try:
+                    rec[k] = t(body[k])
+                except (TypeError, ValueError):
+                    pass
+        rec["at"] = time.time()
+        self.hw[node] = rec
+        return {"ok": True}
+
+    def dash_data(self) -> dict:
+        now = time.time()
+        nodes = self.nodes_view()
+        for n in nodes:
+            hw = dict(self.hw.get(n["name"]) or {})
+            if hw:
+                hw["age_s"] = round(now - hw.pop("at"))
+            n["hw"] = hw
+            n.pop("cached", None)
+            n.pop("waiting_for_it", None)
+        keep = ("id", "state", "kind", "owner", "node", "run_s", "exit_code", "error", "attempts",
+                "started", "finished", "priority", "grp")
+        def slim(r):
+            d = {k: r[k] for k in keep if k in r.keys()}
+            e = json.loads(r["estimate"] or "null") or {}
+            d["est_wait"] = e.get("wait")
+            if d.get("error"):
+                d["error"] = d["error"][:160]
+            return d
+        db = self.db()
+        active = [slim(r) for r in db.execute(
+            "SELECT * FROM jobs WHERE state IN ('running','dispatched','queued') "
+            "ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'dispatched' THEN 1 ELSE 2 END, submitted LIMIT 300")]
+        recent = [slim(r) for r in db.execute(
+            "SELECT * FROM jobs WHERE state IN ('done','failed','cancelled') ORDER BY finished DESC LIMIT 40")]
+        hour = db.execute("SELECT state, COUNT(*) c FROM jobs WHERE finished > ? GROUP BY state",
+                          (now - 3600,)).fetchall()
+        by = {r["state"]: r["c"] for r in hour}
+        compute = [n for n in nodes if n.get("role") != "daily"]
+        return {"now": now, "nodes": nodes, "active": active, "recent": recent,
+                "leases": self.leases_view(),
+                "totals": {"running": sum(1 for j in active if j["state"] == "running"),
+                           "queued": sum(1 for j in active if j["state"] != "running"),
+                           "laptops": len(compute), "laptops_ready": sum(1 for n in compute if n.get("in_pool")),
+                           "cores": sum(n.get("cores") or 0 for n in compute),
+                           "cores_booked": round(sum((n["cpu_total"] - n["cpu_free"]) / 1000 for n in compute)),
+                           "done_1h": by.get("done", 0), "failed_1h": by.get("failed", 0)}}
+
     def nodes_view(self) -> list[dict]:
         with self.lock:
             nodes = list(self.all_nodes or self.nodes)
@@ -1477,6 +1537,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parts = [p for p in url.path.split("/") if p]
         if parts == ["health"]:
             return self.send(200, {"ok": True})
+        # Read-only dashboard and laptops' hardware reports: no token (Tailscale-only listener).
+        if method == "GET" and parts in (["dash"], []):
+            raw = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash.html"), "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if method == "GET" and parts == ["dash", "data"]:
+            return self.send(200, self.server.sched.dash_data())
+        if method == "POST" and len(parts) == 2 and parts[0] == "hw":
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 4000:
+                return self.send(413, {"error": "too big"})
+            try:
+                return self.send(200, self.server.sched.put_hw(parts[1], json.loads(self.rfile.read(n) or b"{}")))
+            except (LookupError, ValueError) as e:
+                return self.send(400, {"error": str(e)})
         who = self.authed()
         if who is None:
             return

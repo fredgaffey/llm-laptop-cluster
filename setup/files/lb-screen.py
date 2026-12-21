@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Info screen for a compute laptop's console (tty1): its name in big letters,
 what it is, and live status. Run by lb-screen.service; refreshes every 15 s."""
-import glob, os, re, socket, subprocess, time
+import glob, json, os, re, socket, subprocess, time, urllib.request
 
 FONT = {  # 5-row block letters
     "A": [" ### ", "#   #", "#####", "#   #", "#   #"], "B": ["#### ", "#   #", "#### ", "#   #", "#### "],
@@ -67,14 +67,32 @@ def live():
     free_disk = sh("df -h / | awk 'NR==2{print $4}'")
     jobs = sh("pgrep -c -f 'nomad.*executor' || true") or "0"
     up = sh("uptime -p").replace("up ", "")
-    return addrs, load, temp, cap, ac, avail, free_disk, jobs, up
+    return addrs, load, temp, cap, ac, avail, free_disk, jobs, up, temps
+
+
+def report(name, load, temps, cap, ac, avail, free_disk):
+    """Tell lb-sched (dashboard) how this laptop is: numbers only, best effort."""
+    url = os.environ.get("LB_SCHED_URL")
+    if not url:
+        return
+    try:
+        free_gb = float(sh("df -BG --output=avail / | tail -1").strip().rstrip("G") or 0)
+        body = {"load1": float(load[0]), "temp_c": max(temps) // 1000 if temps else None,
+                "battery": int(cap) if cap.isdigit() else None, "on_ac": ac == "on charger",
+                "mem_avail_gb": round(avail, 1), "disk_free_gb": free_gb}
+        req = urllib.request.Request(f"{url}/hw/{name}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req, timeout=3).read()
+    except Exception:
+        pass
 
 
 def main():
     name = socket.gethostname().split(".")[0]
     model, cpu, threads, mem, disk, serial = static()
     while True:
-        addrs, load, temp, cap, ac, avail, free_disk, jobs, up = live()
+        addrs, load, temp, cap, ac, avail, free_disk, jobs, up, temps = live()
+        report(name, load, temps, cap, ac, avail, free_disk)
         try:
             cols = os.get_terminal_size().columns
         except OSError:

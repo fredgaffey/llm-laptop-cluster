@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Laptop cluster</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --card: #ffffff; --ink: #1d1d1b; --muted: #6b6a66; --line: #e4e2dc;
+    --good: #2f7d4f; --warn: #b7791f; --bad: #c0392b; --accent: #2b59c3; --bar: #dfe6f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151515; --card: #1f1f1f; --ink: #ecebe7; --muted: #9a9892; --line: #2e2e2c;
+            --good: #5cbf83; --warn: #e0a84a; --bad: #ef6b5b; --accent: #7ea2ff; --bar: #2a3350; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 18px 24px 6px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; font-weight: 650; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .totals { display: flex; gap: 22px; padding: 4px 24px 14px; flex-wrap: wrap; }
+  .tot b { font-size: 22px; display: block; font-variant-numeric: tabular-nums; }
+  .tot span { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; padding: 0 24px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .card.off { opacity: .55; }
+  .name { font-size: 17px; font-weight: 650; display: flex; justify-content: space-between; align-items: baseline; }
+  .tag { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+  .tag.good { color: var(--good); border-color: var(--good); }
+  .tag.warn { color: var(--warn); border-color: var(--warn); }
+  .tag.bad { color: var(--bad); border-color: var(--bad); }
+  .meter { margin: 8px 0 2px; }
+  .meter .lbl { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .meter .track { height: 6px; background: var(--bar); border-radius: 3px; overflow: hidden; margin-top: 3px; }
+  .meter .fill { height: 100%; background: var(--accent); border-radius: 3px; }
+  .facts { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .facts .warnv { color: var(--warn); font-weight: 600; } .facts .badv { color: var(--bad); font-weight: 600; }
+  .jobs { font-size: 12px; color: var(--muted); margin-top: 6px; word-break: break-all; }
+  section { padding: 18px 24px 0; }
+  h2 { font-size: 15px; margin: 0 0 8px; font-weight: 650; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line);
+          border-radius: 10px; overflow: hidden; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.err { white-space: normal; color: var(--muted); max-width: 420px; }
+  tr:last-child td { border-bottom: 0; }
+  .st-running { color: var(--accent); font-weight: 600; } .st-done { color: var(--good); }
+  .st-failed { color: var(--bad); font-weight: 600; } .st-queued, .st-dispatched { color: var(--warn); }
+  .st-cancelled { color: var(--muted); }
+  .empty { color: var(--muted); padding: 10px; }
+  footer { color: var(--muted); font-size: 12px; padding: 18px 24px 30px; }
+  .stale { color: var(--bad); font-weight: 600; }
+</style>
+</head>
+<body>
+<header><h1>Laptop cluster</h1><div class="sub" id="when">loading…</div></header>
+<div class="totals" id="totals"></div>
+<div class="grid" id="nodes"></div>
+<section><h2>Running and queued</h2><div id="active"></div></section>
+<section><h2>Recently finished</h2><div id="recent"></div></section>
+<section id="leasesec" hidden><h2>Leased laptops</h2><div id="leases"></div></section>
+<footer>Served by lb-sched on wombat · refreshes every 5 s · read-only</footer>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function dur(s) {
+  if (s == null) return "–"; s = Math.round(s);
+  if (s < 60) return s + "s"; if (s < 3600) return Math.floor(s/60) + "m " + (s%60) + "s";
+  return Math.floor(s/3600) + "h " + Math.floor((s%3600)/60) + "m";
+}
+function meter(label, used, total, unit) {
+  const pct = total ? Math.min(100, Math.max(0, 100 * used / total)) : 0;
+  return `<div class="meter"><div class="lbl"><span>${label}</span><span>${used}${unit} / ${total}${unit}</span></div>
+          <div class="track"><div class="fill" style="width:${pct.toFixed(0)}%"></div></div></div>`;
+}
+function nodeCard(n) {
+  const hw = n.hw || {};
+  let tag = `<span class="tag good">ready</span>`;
+  if (n.role === "daily") {
+    const st = (n.daily && n.daily.state) || "no-report";
+    tag = `<span class="tag ${st === "idle" ? "good" : "warn"}">daily · ${esc(st)}</span>`;
+  } else if (!n.in_pool) tag = `<span class="tag warn">leased</span>`;
+  const coresUsed = ((n.cpu_total - n.cpu_free) / 1000).toFixed(1).replace(/\.0$/, "");
+  const facts = [];
+  if (hw.load1 != null) facts.push(`load ${hw.load1.toFixed(1)}`);
+  if (hw.temp_c != null) facts.push(`<span class="${hw.temp_c >= 95 ? "badv" : hw.temp_c >= 85 ? "warnv" : ""}">${hw.temp_c}°C</span>`);
+  if (hw.battery != null) facts.push(`<span class="${hw.on_ac === false ? "badv" : ""}">🔋 ${hw.battery}%${hw.on_ac === false ? " ON BATTERY" : ""}</span>`);
+  if (hw.disk_free_gb != null) facts.push(`disk ${hw.disk_free_gb} GB free`);
+  const stale = hw.age_s != null && hw.age_s > 90 ? ` <span class="stale">(no report ${dur(hw.age_s)})</span>` : "";
+  return `<div class="card ${n.in_pool === false && n.role !== "daily" ? "off" : ""}">
+    <div class="name"><span>${esc(n.name)}</span>${tag}</div>
+    ${meter("cores booked", coresUsed, n.cores || n.cpu_total / 1000, "")}
+    ${meter("memory booked", ((n.mem_total - n.mem_free) / 1024).toFixed(1), (n.mem_total / 1024).toFixed(0), " GB")}
+    <div class="facts">${facts.join("") ? facts.join(" · ") : "<span>no hardware report</span>"}${stale}</div>
+    <div class="jobs">${n.jobs.length} job${n.jobs.length === 1 ? "" : "s"}${n.jobs.length ? ": " + n.jobs.map(esc).join(", ") : ""}</div>
+  </div>`;
+}
+function jobTable(rows, finished) {
+  if (!rows.length) return `<div class="empty">${finished ? "nothing finished recently" : "nothing running or queued"}</div>`;
+  const now = Date.now() / 1000;
+  return `<table><tr><th>Job</th><th>State</th><th>Owner</th><th>Kind</th><th>Laptop</th>
+    <th style="text-align:right">${finished ? "Ran" : "Time"}</th>${finished ? "<th>Exit / note</th>" : "<th>Note</th>"}</tr>` +
+    rows.map(j => {
+      const t = finished ? dur(j.run_s) : j.state === "running" && j.started ? dur(now - j.started)
+              : j.est_wait != null ? "wait ~" + dur(j.est_wait) : "–";
+      const note = finished ? (j.state === "done" ? "exit 0" : esc(j.error || ("exit " + j.exit_code)))
+                            : esc(j.error || (j.attempts > 1 ? "attempt " + j.attempts : ""));
+      return `<tr><td>${esc(j.id)}</td><td class="st-${j.state}">${j.state}</td><td>${esc(j.owner)}</td>
+        <td>${esc(j.kind)}</td><td>${esc(j.node || "")}</td><td class="num">${t}</td><td class="err">${note}</td></tr>`;
+    }).join("") + `</table>`;
+}
+async function tick() {
+  try {
+    const r = await fetch("dash/data", {cache: "no-store"});
+    const d = await r.json();
+    const t = d.totals;
+    $("totals").innerHTML = [
+      [t.running, "running"], [t.queued, "queued"], [t.laptops_ready + " / " + t.laptops, "laptops ready"],
+      [t.cores_booked + " / " + t.cores, "cores booked"], [t.done_1h, "done (1 h)"], [t.failed_1h, "failed (1 h)"]
+    ].map(([v, l]) => `<div class="tot"><b>${v}</b><span>${l}</span></div>`).join("");
+    $("nodes").innerHTML = d.nodes.map(nodeCard).join("");
+    $("active").innerHTML = jobTable(d.active, false);
+    $("recent").innerHTML = jobTable(d.recent, true);
+    $("leasesec").hidden = !d.leases.length;
+    $("leases").innerHTML = d.leases.length ? `<table><tr><th>Laptop</th><th>State</th><th>Owner</th><th>Left</th><th>Reason</th></tr>` +
+      d.leases.map(l => `<tr><td>${esc(l.node)}</td><td>${esc(l.state)}</td><td>${esc(l.owner)}</td><td class="num">${dur(l.left_s)}</td><td class="err">${esc(l.reason)}</td></tr>`).join("") + `</table>` : "";
+    $("when").textContent = "updated " + new Date().toLocaleTimeString();
+  } catch (e) {
+    $("when").innerHTML = `<span class="stale">can't reach the scheduler (${esc(e.message)})</span>`;
+  }
+}
+tick(); setInterval(tick, 5000);
+</script>
+</body>
+</html>
