@@ -29,6 +29,15 @@ def needs_reboot(host: str) -> bool:
     return r.stdout.strip() == "yes"
 
 
+def busy_for(host: str) -> float:
+    """Seconds until the laptop's running jobs should all be done (by their estimates)."""
+    jobs = sched.api("GET", "/jobs?" + "state=running,dispatched")
+    now = sched.hub_now()
+    left = [max((j.get("started") or now) + ((j.get("estimate") or {}).get("run") or 3600) - now, 60)
+            for j in jobs if j.get("node") == host]
+    return max(left, default=0.0)
+
+
 def say(*a) -> None:
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
@@ -83,7 +92,17 @@ def main(argv: list[str] | None = None) -> int:
         say("no laptop needs a reboot")
         return 0
     say("will reboot, one at a time:", ", ".join(hosts))
-    ok = [h for h in hosts if one(h, args.become, sched.parse_duration(args.drain))]
+    # Each round, the laptop that empties soonest: draining one with a long job
+    # would leave its free cores idle for hours (dingo, Dec 2026).
+    ok, todo = [], list(hosts)
+    while todo:
+        waits = {h: busy_for(h) for h in todo}
+        h = min(todo, key=lambda x: waits[x])
+        say("next:", h, f"(its jobs end in ~{sched.fmt_s(waits[h])}; others: " +
+            ", ".join(f"{x} {sched.fmt_s(waits[x])}" for x in todo if x != h) + ")")
+        todo.remove(h)
+        if one(h, args.become, sched.parse_duration(args.drain)):
+            ok.append(h)
     say("done:", f"{len(ok)}/{len(hosts)} rebooted", ("skipped " + ", ".join(set(hosts) - set(ok))) if len(ok) < len(hosts) else "")
     return 0 if len(ok) == len(hosts) else 1
 
