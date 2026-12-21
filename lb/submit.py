@@ -156,6 +156,36 @@ def default_owner() -> str:
     return socket.gethostname().split(".")[0]
 
 
+PUSH_MAX = 600_000      # bytes of .tar.gz: rides inside the job (the hub takes <= 1 MB per job)
+PUSH_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+
+
+def push_command(folder: str, command: list[str]) -> list[str]:
+    """Wrap `command` so it runs inside a fresh copy of `folder` on whichever laptop
+    the job lands: the folder travels in the job itself as a base64 tar.gz, is
+    unpacked into ~/work/push-XXXX, and is deleted when the command ends (print
+    results to stdout, fetch them with `lb.sched logs <id>`)."""
+    import io, tarfile
+    folder = os.path.abspath(os.path.expanduser(folder))
+    if not os.path.isdir(folder):
+        raise SystemExit(f"--push: {folder} is not a folder")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        def keep(ti):
+            parts = set(ti.name.split("/"))
+            return None if parts & PUSH_SKIP else ti
+        tar.add(folder, arcname=".", filter=keep)
+    data = buf.getvalue()
+    if len(data) > PUSH_MAX:
+        raise SystemExit(f"--push: {folder} is {len(data) // 1000} KB packed (limit {PUSH_MAX // 1000} KB). "
+                         "Push only the source (move data and build output out of it), or use a git repo.")
+    b64 = base64.b64encode(data).decode()
+    unpack = ('mkdir -p ~/work && d=$(mktemp -d ~/work/push-XXXXXX) && cd "$d" && '
+              f'printf %s {b64} | base64 -d | tar xzf - && '
+              '"$@"; rc=$?; cd ~/work; rm -rf "$d"; exit $rc')
+    return ["bash", "-c", unpack, "lb-push", *command]
+
+
 def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, mem: int = 1024,
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
               held: dict[str, int] | None = None, job_id: str | None = None,
@@ -242,6 +272,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--needs", action="append", default=[], metavar="KEY:BYTES")
     ap.add_argument("--cpu", type=int, default=1000)
     ap.add_argument("--mem", type=int, default=1024)
+    ap.add_argument("--push", metavar="DIR",
+                    help="send this small folder with the job (<=600 KB packed; skips .git, node_modules, "
+                         "venvs); the command runs inside a fresh copy of it")
     ap.add_argument("--group", help="tag a batch (e.g. gate-b1286a87): lb.sched wait/status/cancel --group")
     ap.add_argument("--daily", action="store_true",
                     help="may also run on the Mac/deb while Fred is away (job must bring its own setup)")
@@ -274,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
 
     origin = args.origin or local_origin()
     name = args.name or re.sub(r"[^a-z0-9-]", "-", os.path.basename(command[0]).lower())
+    if args.push:
+        command = push_command(args.push, command)
 
     if args.direct:
         nomad = Nomad()

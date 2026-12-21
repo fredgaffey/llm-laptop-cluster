@@ -30,6 +30,11 @@
         update_cache: true
         cache_valid_time: 86400
 
+    - name: Toolchains for jobs (agents reach for C and numpy; a job shouldn't need its own setup for these)
+      when: role == "compute"
+      ansible.builtin.apt:
+        name: [build-essential, pkg-config, libssl-dev, python3-numpy, python3-scipy, python3-pip, python3-venv]
+
     - name: HashiCorp apt repo
       ansible.builtin.deb822_repository:
         name: hashicorp
