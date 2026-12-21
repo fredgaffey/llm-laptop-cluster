@@ -225,3 +225,17 @@ Every finished job records (kind, node, bytes moved, transfer s, run s) to refin
 estimates. Good-enough beats perfect: rough estimates already beat "fastest CPU wins"
 whenever data or caches are involved. Example: 300 GB of deps cached on wombat at
 100 MB/s means ~50 min of transfer, so wombat (40 min run) beats possum (15 min run).
+
+## Next: self-hosting (Fred, 2026-12-21; after the cluster works)
+
+- Migrate off DigitalOcean onto the compute laptops, served via Cloudflare Tunnel on
+  pebnum.com, run as Nomad service jobs, backed up to the NAS: first **lflip-flask**
+  (Flip) and the **offline wiki**. Run home + DO side by side for a week, then retire DO.
+- Then review paid Cloudflare services for anything cheaper to host at home (check the
+  bill first: Workers/Pages/Tunnel are largely free tier and very reliable, so only
+  move what actually costs money or needs more RAM/disk).
+- Keep in the cloud: email, anything needing 99.9% uptime or survival of a home
+  power/internet outage.
+- Paid compute markets (Salad, Vast, Golem, Akash): not worth it on CPU laptops at
+  ~30c/kWh, and they run strangers' code on the home network. Only conceivable for
+  deb's GPU when idle, isolated; check current payouts first.
