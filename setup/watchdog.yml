@@ -35,17 +35,30 @@
         esac
       register: wd
       changed_when: false
-    - name: Load it at every boot (Ubuntu blacklists watchdog drivers by default)
+    - name: No modules-load.d entry (systemd-modules-load refuses deny-listed modules)
+      ansible.builtin.file:
+        path: /etc/modules-load.d/lb-watchdog.conf
+        state: absent
+    - name: Load it at every boot, early, with modprobe (which allows a deny-listed module by name)
       ansible.builtin.copy:
-        dest: /etc/modules-load.d/lb-watchdog.conf
-        content: "{{ wd.stdout }}\n"
-    - name: Undo the blacklist for that driver
-      ansible.builtin.copy:
-        dest: /etc/modprobe.d/lb-watchdog.conf
+        dest: /etc/systemd/system/lb-watchdog-load.service
         content: |
-          # loaded on purpose by lb (setup/watchdog.yml)
-          install {{ wd.stdout }} /sbin/modprobe --ignore-install {{ wd.stdout }}
-
+          [Unit]
+          Description=Load the hardware watchdog driver ({{ wd.stdout }})
+          DefaultDependencies=no
+          After=systemd-modules-load.service
+          Before=sysinit.target
+          [Service]
+          Type=oneshot
+          ExecStart=/sbin/modprobe {{ wd.stdout }}
+          RemainAfterExit=yes
+          [Install]
+          WantedBy=sysinit.target
+    - name: Enable the watchdog loader
+      ansible.builtin.systemd:
+        name: lb-watchdog-load.service
+        enabled: true
+        daemon_reload: true
     - name: systemd config folder
       ansible.builtin.file:
         path: /etc/systemd/system.conf.d
@@ -110,11 +123,29 @@
       ansible.builtin.stat:
         path: /etc/NetworkManager/conf.d
       register: nmdir
-    - name: Wi-Fi power saving off whenever a Wi-Fi interface appears (udev; no NetworkManager here)
+    - name: Old udev rule (ran before the interface rename, so it failed)
+      ansible.builtin.file:
+        path: /etc/udev/rules.d/81-lb-wifi-powersave-off.rules
+        state: absent
+    - name: Wi-Fi power saving off at every boot, once the network is up
       ansible.builtin.copy:
-        dest: /etc/udev/rules.d/81-lb-wifi-powersave-off.rules
+        dest: /etc/systemd/system/lb-wifi-ps-off.service
         content: |
-          ACTION=="add", SUBSYSTEM=="net", KERNEL=="wl*", RUN+="/usr/sbin/iw dev %k set power_save off"
+          [Unit]
+          Description=Wi-Fi power saving off on every Wi-Fi interface
+          After=network-online.target
+          Wants=network-online.target
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/sh -c 'for i in $(ls /sys/class/net | grep "^wl"); do /usr/sbin/iw dev "$i" set power_save off; done'
+          RemainAfterExit=yes
+          [Install]
+          WantedBy=multi-user.target
+    - name: Enable it
+      ansible.builtin.systemd:
+        name: lb-wifi-ps-off.service
+        enabled: true
+        daemon_reload: true
     - name: Also in NetworkManager, where it is used
       ansible.builtin.copy:
         dest: /etc/NetworkManager/conf.d/lb-wifi-powersave-off.conf
