@@ -58,6 +58,15 @@ def check(st: dict, now: float) -> dict:
                    "Is wombat on? Is Tailscale on?")
         st.setdefault("last_ok", now)
         return st
+    # The NAS copy of the backups (lb.nas-backup) needs the Mac docked: nag after 3 days.
+    try:
+        last = os.path.getmtime(os.path.expanduser("~/.cache/lb/nas-backup-day"))
+    except OSError:
+        last = st.setdefault("nas_since", now)
+    if now - last > 3 * 86400:
+        alerts.append({"node": "NAS", "kind": "backup", "level": "warning",
+                       "text": f"No NAS backup of the cluster/usage databases for {int((now - last) // 86400)} days: "
+                               "dock the Mac so /Volumes/GaffeyShared mounts."})
     cur = {f"{a['node']}:{a['kind']}": a for a in alerts}
     for k, a in cur.items():
         last = open_.get(k)

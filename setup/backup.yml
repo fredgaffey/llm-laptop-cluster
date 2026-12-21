@@ -55,6 +55,8 @@
             local user=$1 src=$2 name=$3 tmp
             tmp=$(runuser -u "$user" -- mktemp "${4:-/tmp}/.$name.XXXXXX")
             runuser -u "$user" -- sqlite3 "$src" ".backup $tmp"
+            # one self-contained file: fold any WAL back in, no -wal/-shm beside it
+            runuser -u "$user" -- sqlite3 "$tmp" 'pragma journal_mode=DELETE' >/dev/null
             [ "$(runuser -u "$user" -- sqlite3 "$tmp" 'pragma integrity_check')" = ok ]
             install -m 0600 -o {{ ansible_user }} -g {{ ansible_user }} "$tmp" "$dir/$name-$stamp.db"
             rm -f "$tmp"
