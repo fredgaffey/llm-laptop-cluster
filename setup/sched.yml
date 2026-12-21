@@ -167,6 +167,14 @@
         state: started
         daemon_reload: true
 
+    - name: https://wombat.<tailnet>.ts.net/ (Tailscale Serve, tailnet only) for the phone PWA + push
+      # Needs "HTTPS Certificates" on in the Tailscale admin DNS page (done 2026-12-21).
+      ansible.builtin.shell: |
+        tailscale serve status 2>/dev/null | grep -q "proxy http://{{ ansible_host }}:7490" && echo same && exit 0
+        tailscale serve --bg --https=443 http://{{ ansible_host }}:7490
+      register: ts_serve
+      changed_when: "'same' not in ts_serve.stdout"
+
   handlers:
     - name: restart lb-sched
       ansible.builtin.systemd:
