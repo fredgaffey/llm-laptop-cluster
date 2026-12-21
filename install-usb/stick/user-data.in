@@ -32,10 +32,30 @@ autoinstall:
       done
     # 3. netplan on Server cannot match Wi-Fi by pattern, only by exact name:
     #    put this laptop's Wi-Fi card name in; with no Wi-Fi card, drop the block
-    #    (a missing card makes netplan time out). The installer re-reads
-    #    /autoinstall.yaml after early-commands. Patterns are anchored so they
-    #    never match this command's own line.
-    - if IF=$(ls /sys/class/net | grep -m1 '^wl'); then sed -i "s/^\( *\)LB_WIFI_IFACE:/\1$IF:/" /autoinstall.yaml; else sed -i '/^ *# LB-WIFI-BEGIN$/,/^ *# LB-WIFI-END$/d' /autoinstall.yaml; fi
+    #    (a missing card makes netplan apply fail and the install stop). The
+    #    installer re-reads /autoinstall.yaml after early-commands. It has
+    #    already rewritten that file WITHOUT comments, so the LB-WIFI markers
+    #    are gone there: drop the block with python (cloud-init's, always in
+    #    the live system), markers only as a fallback. Patterns are anchored
+    #    so they never match this command's own line.
+    - |
+      IF=$(ls /sys/class/net | grep -m1 '^wl')
+      if [ -n "$IF" ]; then
+        sed -i "s/^\( *\)LB_WIFI_IFACE:/\1$IF:/" /autoinstall.yaml
+      else
+        echo "no Wi-Fi card: dropping the wifis block"
+        python3 -c '
+      import yaml
+      p = "/autoinstall.yaml"
+      d = yaml.safe_load(open(p))
+      def drop(x):
+          if isinstance(x, dict):
+              x.pop("wifis", None)
+              for v in x.values(): drop(v)
+      drop(d.get("autoinstall", d).get("network"))
+      yaml.safe_dump(d, open(p, "w"), sort_keys=False)
+      ' || sed -i '/^ *# LB-WIFI-BEGIN$/,/^ *# LB-WIFI-END$/d' /autoinstall.yaml
+      fi
 @@NETWORK@@
   identity:
     hostname: lb-node          # late.d/10-hostname.sh renames it to lb-<serial>
