@@ -90,6 +90,18 @@ class JobTest(unittest.TestCase):
         self.assertIn("CPUQuota=400%", capped)
         self.assertNotIn("CPUQuota", decoded(self.job(cpu_limit=None)["TaskGroups"][0]["Tasks"][0]))
 
+    def test_mem_limit_and_cleanup_in_scope(self):
+        from lb.submit import mem_limit_mb
+        self.assertEqual(mem_limit_mb(5000), 5500)      # +10%
+        self.assertEqual(mem_limit_mb(1024), 1280)      # at least +256 MB
+        for cpu_limit in (2.0, None):                   # memory cap holds even with --no-cpu-limit
+            s = decoded(self.job(mem=5000, cpu_limit=cpu_limit)["TaskGroups"][0]["Tasks"][0])
+            self.assertIn("-p MemoryMax=5500M -p MemorySwapMax=0", s)
+            self.assertIn("reap", s)                    # scope is SIGKILLed when the job ends
+            self.assertIn("trap stop TERM INT HUP", s)
+            self.assertIn("lb: killed: used more than its --mem 5000 MB", s)
+        self.assertNotIn("CPUQuota", s)
+
     def test_gpu_device(self):
         res = self.job(gpu=True)["TaskGroups"][0]["Tasks"][0]["Resources"]
         self.assertEqual(res["Devices"], [{"Name": "nvidia/gpu", "Count": 1}])

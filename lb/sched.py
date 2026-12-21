@@ -399,6 +399,9 @@ TIMEOUT_MAX_S = 7 * 86400      # hard cap, also for explicit --timeout
 MAX_RETRIES = 5                # --retries cap (retries of the job's own non-zero exits)
 
 
+OOM_MARK = "lb: killed: used more than its --mem"   # printed by lb.submit's wrapper
+
+
 def default_timeout(est_s: float | None, gpu: bool) -> float:
     """Run-time limit (per attempt) when --timeout isn't given."""
     t = max(4 * est_s, TIMEOUT_MIN_S) if est_s else TIMEOUT_NO_EST_S
@@ -1164,7 +1167,13 @@ class Scheduler:
             return
         retries = (r["retries"] if "retries" in keys else 0) or 0
         infra = is_infra_failure(code, client_status)
-        if infra:
+        oom = next((ln.strip() for ln in (err or "").splitlines() if ln.startswith(OOM_MARK)), None)
+        if oom:
+            # Over its --mem: the same job would be killed on any laptop, so no retry.
+            error = oom[len("lb: "):]
+            retry = False
+            why = f"exit {code}: {error}"
+        elif infra:
             retry = attempt < max(MAX_ATTEMPTS, 1 + retries)
             why = f"infrastructure failure ({error})"
         else:
@@ -1182,7 +1191,8 @@ class Scheduler:
         else:
             self.update(r["id"], ("dispatched", "running"), state="failed", tried=json.dumps(tried),
                         exit_code=code, started=started, finished=finished or now, run_s=wall,
-                        error=(f"{error}: {(err or '').strip()[-500:]}" if (err or "").strip() else
+                        error=(error if oom else
+                               f"{error}: {(err or '').strip()[-500:]}" if (err or "").strip() else
                                f"{error}, no stderr; last stdout: {((out or '').strip().splitlines() or [''])[-1][:200]}"),
                         stdout_tail=out, stderr_tail=err, attempt_log=json.dumps(hist))
             log("failed", r["id"], "on", r["node"], error, "- giving up")
