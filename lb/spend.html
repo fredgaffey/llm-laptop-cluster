@@ -163,14 +163,16 @@ function table(cols, rows, fmt) {
 }
 const cellFmt = (c, v) => c.startsWith("usd") ? money(v) : (typeof v === "number" && !["hour", "day"].includes(c)) ? num(v) : esc(v);
 
+let allSeq = 0;
 async function loadAll() {
-  const [a, b] = span();
+  const [a, b] = span(), my = ++allSeq;
   const bucket = st.range === 1 ? "hour" : "day";
   document.getElementById("ctitle").textContent = `API value per ${bucket}, by model family (${st.price === "then" ? "prices at the time" : "today's prices"})`;
   const [tot, series, brk] = await Promise.all([
     j(`/msg/breakdown?by=total&since=${a}&until=${b}`),
     j(`/msg/breakdown?by=${bucket},family&since=${a}&until=${b}`),
     j(`/msg/breakdown?by=${st.group}&since=${a}&until=${b}`)]);
+  if (my !== allSeq) return;
   const T = Object.fromEntries(tot.columns.map((c, i) => [c, (tot.rows[0] || [])[i] || 0]));
   const usd = T[ucol()];
   document.getElementById("t-usd").textContent = money(usd);
@@ -253,9 +255,11 @@ function planPerDay() {
   const usd = +(localStorage.planUsd ?? 100), n = +(localStorage.planCount ?? 1);
   return usd * n * 12 / 365;
 }
+let saveSeq = 0;
 async function loadSavings() {
-  const [a, b] = span();
+  const [a, b] = span(), my = ++saveSeq;
   const months = await j(`/msg/breakdown?by=month&since=${a}&until=${b}`);
+  if (my !== saveSeq) return;              // a newer range was chosen meanwhile
   const ci = n => months.columns.indexOf(n);
   const now = Date.now() / 1000;
   let api = 0, plan = 0;
