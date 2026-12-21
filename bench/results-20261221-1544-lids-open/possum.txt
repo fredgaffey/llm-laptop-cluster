@@ -1,0 +1,23 @@
+lid open
+temp_start 46000
+host possum
+nproc 14
+mem_gb 15
+load_before 1.93
+on_ac 1
+cpu1_gbs 2.29
+py1_mops 12.7
+all_w0 gbs=21.78 temp=73 mhz=1808 load=6.71
+all_w1 gbs=17.97 temp=72 mhz=1955 load=9.58
+all_w2 gbs=18.10 temp=70 mhz=1873 load=11.32
+all_w3 gbs=18.31 temp=67 mhz=1823 load=12.38
+all_w4 gbs=18.43 temp=67 mhz=1864 load=13.13
+all_w5 gbs=18.48 temp=68 mhz=1932 load=13.48
+all_w6 gbs=18.49 temp=67 mhz=1826 load=13.68
+all_w7 gbs=18.38 temp=67 mhz=1770 load=13.81
+all_w8 gbs=18.38 temp=66 mhz=1861 load=13.89
+all_w9 gbs=18.33 temp=67 mhz=1839 load=13.93
+disk_write_mbs 3.0
+disk_read_mbs 4.0
+disk_free_gb 434
+done 1

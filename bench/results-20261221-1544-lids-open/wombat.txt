@@ -1,0 +1,23 @@
+lid open
+temp_start 73000
+host wombat
+nproc 8
+mem_gb 7
+load_before 4.14
+on_ac 1
+cpu1_gbs 0.73
+py1_mops 4.98
+all_w0 gbs=2.93 temp=73 mhz=1713 load=7.09
+all_w1 gbs=2.88 temp=73 mhz=2000 load=9.07
+all_w2 gbs=2.90 temp=73 mhz=1841 load=10.49
+all_w3 gbs=2.88 temp=72 mhz=1832 load=10.79
+all_w4 gbs=3.03 temp=72 mhz=1522 load=11.46
+all_w5 gbs=3.24 temp=72 mhz=1482 load=11.27
+all_w6 gbs=3.51 temp=72 mhz=1332 load=10.77
+all_w7 gbs=3.64 temp=72 mhz=1390 load=10.20
+all_w8 gbs=3.70 temp=72 mhz=1241 load=9.83
+all_w9 gbs=4.46 temp=72 mhz=1555 load=9.11
+disk_write_mbs 900
+disk_read_mbs 1.5
+disk_free_gb 434
+done 1

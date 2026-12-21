@@ -1,0 +1,23 @@
+lid open
+temp_start 50000
+host numbat
+nproc 12
+mem_gb 15
+load_before 1.65
+on_ac 1
+cpu1_gbs 2.11
+py1_mops 15.84
+all_w0 gbs=16.27 temp=74 mhz=1580 load=5.67
+all_w1 gbs=15.61 temp=72 mhz=1337 load=8.16
+all_w2 gbs=13.58 temp=68 mhz=1047 load=9.80
+all_w3 gbs=13.70 temp=68 mhz=1006 load=10.67
+all_w4 gbs=13.72 temp=67 mhz=1097 load=11.19
+all_w5 gbs=13.72 temp=67 mhz=1276 load=11.51
+all_w6 gbs=13.71 temp=68 mhz=1179 load=11.71
+all_w7 gbs=13.71 temp=68 mhz=1073 load=11.82
+all_w8 gbs=13.70 temp=67 mhz=1443 load=11.89
+all_w9 gbs=13.69 temp=68 mhz=1204 load=11.94
+disk_write_mbs 2.9
+disk_read_mbs 3.5
+disk_free_gb 434
+done 1

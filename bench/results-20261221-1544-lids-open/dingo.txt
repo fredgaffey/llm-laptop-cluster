@@ -1,0 +1,23 @@
+lid open
+temp_start 44050
+host dingo
+nproc 12
+mem_gb 15
+load_before 1.61
+on_ac 1
+cpu1_gbs 1.82
+py1_mops 13.65
+all_w0 gbs=18.07 temp=75 mhz=1229 load=5.67
+all_w1 gbs=18.07 temp=81 mhz=1309 load=8.17
+all_w2 gbs=16.80 temp=81 mhz=1115 load=9.68
+all_w3 gbs=14.96 temp=72 mhz=1133 load=10.59
+all_w4 gbs=15.57 temp=75 mhz=1157 load=11.15
+all_w5 gbs=16.14 temp=73 mhz=1532 load=11.60
+all_w6 gbs=15.89 temp=76 mhz=1132 load=11.82
+all_w7 gbs=15.85 temp=72 mhz=1291 load=11.89
+all_w8 gbs=16.08 temp=76 mhz=1101 load=11.93
+all_w9 gbs=15.62 temp=72 mhz=1315 load=12.02
+disk_write_mbs 1.6
+disk_read_mbs 1.9
+disk_free_gb 434
+done 1
