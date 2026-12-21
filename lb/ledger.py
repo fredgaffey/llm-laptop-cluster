@@ -244,7 +244,10 @@ def _node_methods():
         for ts, weekly, data in rows:
             if weekly is None:
                 continue
-            if prev is not None and weekly >= prev and ts - prev_ts < 6 * 3600:
+            # Clean intervals only: 0..5 % in at most 1 h. (Some weeks the old tracker
+            # logged two weekly limits alternately, e.g. 33 % and 62 %; those jumps
+            # are skipped rather than summed.)
+            if prev is not None and 0 <= weekly - prev <= 5 and ts - prev_ts <= 3600:
                 wk = dt.datetime.fromtimestamp(ts).strftime("%G-W%V")
                 w = weeks.setdefault(wk, {"week": wk, "pct": 0.0, "total": 0, "output": 0, "machines": "Mac only",
                                           "start": ts, "end": ts, "source": "tracker"})
@@ -327,10 +330,11 @@ def _node_methods():
             step = max(1, len(rows) // points)
             by[name] = rows[::step]
         return {"columns": ["ts", "cpu_pct", "mem_pct", "gpu_pct"], "nodes": by}
-    return add_node, nodes, node_history
+    return add_node, nodes, node_history, add_tokens, import_tracker, _sum, plan, usage_log
 
 
-Store.add_node, Store.nodes, Store.node_history = _node_methods()
+(Store.add_node, Store.nodes, Store.node_history, Store.add_tokens, Store.import_tracker,
+ Store._sum, Store.plan, Store.usage_log) = _node_methods()
 
 
 class Network:
