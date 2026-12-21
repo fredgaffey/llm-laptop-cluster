@@ -409,6 +409,7 @@ LOAD_KEEP_S = 90 * 86400       # ... kept 90 days (~1M small rows)
 EXIT_PAUSED = 76                # lb.submit's guard froze the job to disk (CRIU) for memory: resume it
 PAUSE_MARK = "lb: paused for memory"
 PEAK_RE = re.compile(r"^lb: peak memory (\d+) MB", re.M)   # printed by lb.submit's guard at the end
+REAL_MEM_HEADROOM_MB = 1024    # placement leaves this much of a laptop's measured free RAM untouched
 MEM_LEARN_MIN_RUNS = 3          # past successful runs of a kind before --mem is learned / checked
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
 CANT_RUN_TTL_S = 6 * 3600       # an exit-75 "can't run on X" mark lapses after this, or when X is re-set-up
@@ -604,7 +605,7 @@ def est_dict(e: Estimate | None) -> dict | None:
 
 
 def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE,
-              daily: bool = False) -> dict:
+              daily: bool = False, book_mb: int | None = None) -> dict:
     """The Nomad batch job for one attempt: lb.submit's job, pinned to `node`,
     its CPU converted from core units to that laptop's Nomad MHz.
     Nomad doesn't restart or reschedule it: a failure comes back here, and the
@@ -615,7 +616,7 @@ def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE,
     from lb.submit import build_job
     inputs = list(json.loads(row["inputs"] or "{}"))
     job = build_job(name=row["name"], command=json.loads(row["command"]), origin=row["origin"] or "",
-                    cpu=max(int(row["cpu"] * mhz_per_core / CPU_PER_CORE), 1), mem=row["mem"], gpu=bool(row["gpu"]), inputs=inputs,
+                    cpu=max(int(row["cpu"] * mhz_per_core / CPU_PER_CORE), 1), mem=row["mem"], book_mb=book_mb, gpu=bool(row["gpu"]), inputs=inputs,
                     battery_ok=bool(row["battery_ok"]), job_id=nomad_id, cores=row["cpu"] / CPU_PER_CORE,
                     snap=row["id"], resume=bool(row["resume"] if "resume" in row.keys() else 0),
                     os=(row["os"] if "os" in row.keys() else None) or "linux",
@@ -673,7 +674,7 @@ class Scheduler:
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"), ("cannot_at", "TEXT DEFAULT '{}'"),
                               ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
-                              ("peak_mb", "INT")):
+                              ("peak_mb", "INT"), ("mem_book", "INT")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -922,9 +923,26 @@ class Scheduler:
         if not rows:
             self.starved = []
             return
+        # Real memory: a laptop can't take more than it has free right now, measured
+        # (booked figures can be off either way; this is the safety net for booking
+        # learned peaks below instead of what jobs ask for).
+        for n in nodes:
+            hw = self.hw.get(n.name) or {}
+            if n.role != "daily" and hw.get("mem_avail_gb") is not None and now - (hw.get("at") or 0) < 180:
+                n.mem_free = min(n.mem_free, int(hw["mem_avail_gb"] * 1024) - REAL_MEM_HEADROOM_MB)
+        fits: dict[str, int | None] = {}
+        self._book: dict[str, int] = {}
         queue = []
         for r in rows.values():
             j = job_from_row(r)
+            # Book what this kind really uses (Google Autopilot style): recent peak
+            # + 25 %, when that's under its --mem. Its limit stays its --mem.
+            if r["kind"] not in fits:
+                n_runs, peak = self.mem_peaks(r["kind"])
+                fits[r["kind"]] = max(256, int(peak * 1.25) + 128) if n_runs >= MEM_LEARN_MIN_RUNS else None
+            if fits[r["kind"]] and fits[r["kind"]] < j.mem:
+                j.mem = fits[r["kind"]]
+            self._book[r["id"]] = j.mem
             tried = set(json.loads(r["tried"] or "[]"))
             # Avoid laptops it failed on, unless that leaves nowhere at all.
             if not j.only and any(eligible(j, n) for n in nodes if n.name not in tried):
@@ -963,13 +981,14 @@ class Scheduler:
         nomad_id = f"{NOMAD_PREFIX}{'gpu-' if r['gpu'] else ''}{r['id']}-{attempt}"
         try:
             n = next((n for n in self.nodes if n.name == d.node), None)
+            book = getattr(self, "_book", {}).get(r["id"]) or r["mem"]
             res = self.nomad.submit(nomad_job(r, d.node, nomad_id, n.mhz_per_core if n else CPU_PER_CORE,
-                                              daily=bool(n and n.role == "daily")))
+                                              daily=bool(n and n.role == "daily"), book_mb=book))
         except Exception as e:
             log("dispatch", r["id"], "to", d.node, "failed:", e)
             return
         ok = self.update(r["id"], ("queued",), state="dispatched", node=d.node, nomad_id=nomad_id,
-                         alloc_id=None, attempts=attempt, dispatched=time.time(), held_for=None,
+                         alloc_id=None, attempts=attempt, dispatched=time.time(), held_for=None, mem_book=book,
                          estimate=json.dumps(est_dict(d.est)), estimates=opts)
         if not ok:      # cancelled while we were sending it
             self.purge(nomad_id)

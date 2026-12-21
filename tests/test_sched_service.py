@@ -197,6 +197,17 @@ class ServiceTest(unittest.TestCase):
             self.s.forgive("fast")                                                  # fast re-set-up
         self.assertEqual(self.s.cannot_now(self.row(jid), now), set())
 
+    def test_learned_peak_is_booked_but_limit_kept(self):
+        for peak in (900, 1000, 1100):
+            jid = self.s.enqueue({"command": ["x"], "kind": "fea", "mem": 8000}, "t")["id"]
+            self.s.db().execute("UPDATE jobs SET state='done', peak_mb=?, finished=? WHERE id=?", (peak, 1.0, jid))
+        self.s.db().commit()
+        jid = self.s.enqueue({"command": ["x"], "kind": "fea", "mem": 8000}, "t")["id"]
+        self.s.step()
+        r = self.row(jid)
+        self.assertEqual(r["state"], "dispatched")
+        self.assertEqual((r["mem"], r["mem_book"]), (8000, int(1100 * 1.25) + 128))
+
     def test_peak_recorded_from_guard_line(self):
         self.assertEqual(sched.PEAK_RE.findall("x\nlb: peak memory 812 MB (booked 4000 MB)\n"), ["812"])
 

@@ -326,7 +326,7 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
               held: dict[str, int] | None = None, job_id: str | None = None,
               cpu_limit: float | None = 1.0, os: str = "linux", cores: float | None = None,
-              snap: str | None = None, resume: bool = False) -> dict:
+              snap: str | None = None, resume: bool = False, book_mb: int | None = None) -> dict:
     """cpu_limit: hard CPU cap in cores (systemd user scope CPUQuota); None = no cap.
     Callers pass the requested cores; the default 1.0 matches cpu=1000.
     os: linux | darwin | any, a constraint on Nomad's ${attr.kernel.name}.
@@ -374,13 +374,17 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     # No MemoryHigh: with no swap, a job held just over a soft limit is throttled
     # forever instead of killed (seen 21 Dec: stuck in D state). The guard polls
     # anon memory every second and snapshots before the hard limit instead.
+    # oom_score_adj 800 (set inside, inherited): if the laptop as a whole runs short
+    # (the scheduler books learned peaks, not --mem), the kernel kills a job, never
+    # Nomad, lb-screen or sshd. (systemd won't set OOMScoreAdjust on a scope.)
     props = [f"-p MemoryMax={mem_limit_mb(mem)}M", "-p MemorySwapMax=0", "-p OOMPolicy=continue"]
     if cpu_limit:
         props.insert(0, f"-p CPUQuota={max(int(round(cpu_limit * 100)), 10)}%")
     script += ("export XDG_RUNTIME_DIR=/run/user/$(id -u)\n"
                "if [ -S \"$XDG_RUNTIME_DIR/systemd/private\" ] && command -v systemd-run >/dev/null; then\n"
                f"  exec nice -n \"$N\" systemd-run --user --scope --quiet --collect {' '.join(props)} -- "
-               + "bash -c " + shlex.quote(oom_guard(mem, None if gpu else snap, resume)) + " lb-guard " + shlex.join(command) + "\nfi\n")
+               + "bash -c " + shlex.quote("echo 800 >/proc/self/oom_score_adj 2>/dev/null\n"
+                                         + oom_guard(mem, None if gpu else snap, resume)) + " lb-guard " + shlex.join(command) + "\nfi\n")
     script += "exec nice -n \"$N\" " + shlex.join(command) + "\n"
     # Nomad expands ${...} anywhere in a job's config, which mangled scripts like
     # `echo ${#HOME}`. Ship the script base64-encoded: base64 never contains "$".
@@ -405,7 +409,9 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     b64 = base64.b64encode(script.encode()).decode()
     launcher = 'eval "$(base64 -d < "$NOMAD_TASK_DIR/lb-job.b64")"'
 
-    resources: dict = {"CPU": cpu, "MemoryMB": mem}
+    # Nomad books book_mb (the scheduler's learned peak, when smaller); the job's
+    # own limit (MemoryMax, the guard) stays its --mem.
+    resources: dict = {"CPU": cpu, "MemoryMB": int(book_mb or mem)}
     if gpu:
         resources["Devices"] = [{"Name": "nvidia/gpu", "Count": 1}]
     constraints = [{"LTarget": "${meta.accepts}", "Operand": "regexp",
