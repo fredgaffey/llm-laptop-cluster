@@ -66,3 +66,31 @@ class JobTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SchedClientTest(unittest.TestCase):
+    def test_parse_needs(self):
+        from lb.submit import parse_needs
+        self.assertEqual(parse_needs(["deps@1:2G", "a:b:500", "m:1.5M"]),
+                         {"deps@1": 2_000_000_000, "a:b": 500, "m": 1_500_000})
+        with self.assertRaises(ValueError):
+            parse_needs(["nosize"])
+
+    def test_input_info_from_whereis(self):
+        from lb.submit import input_info
+        sizes, holders = input_info(["audio/a.wav", "audio/b.wav"], WHEREIS)
+        self.assertEqual(sizes, {"audio/a.wav": 3000000, "audio/b.wav": 1000000})
+        self.assertEqual(holders["audio/a.wav"], ["deb", "freds-macbook-pro"])
+
+    def test_dry_run_spec(self):
+        import contextlib
+        import io
+        import json
+        from lb.submit import main
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            main(["--dry-run", "--kind", "unit", "--est", "30", "--priority", "5",
+                  "--needs", "deps@1:1G", "--origin", "mac", "--", "pytest", "-q"])
+        spec = json.loads(out.getvalue())
+        self.assertEqual((spec["kind"], spec["est_s"], spec["priority"], spec["needs"], spec["command"]),
+                         ("unit", 30.0, 5, {"deps@1": 1_000_000_000}, ["pytest", "-q"]))

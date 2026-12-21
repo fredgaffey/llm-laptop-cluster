@@ -1,8 +1,19 @@
-"""lb-submit: send a command to the pool as a Nomad batch job.
+"""lb-submit: queue a command on the hub scheduler (lb.sched), which runs it as
+a Nomad batch job on the laptop where it should finish first.
 
     lb-submit [options] -- <command ...>
 
     -n NAME          job name (default: first word of the command)
+    --kind KIND      what sort of job this is, for learned run times
+                     (default: the name). Same kind = same sort of work.
+    --est SECONDS    rough run time on an average laptop (first runs only;
+                     after that the scheduler uses what it has learned)
+    --priority N     -100..100, higher runs first (default 0)
+    --needs KEY:BYTES  a dependency/cache the job uses (e.g.
+                     hbc2js-deps@3f2a:2G). Laptops that already hold KEY
+                     skip the transfer; after a run there, they hold it.
+                     Repeatable. BYTES takes K/M/G/T suffixes.
+    --wait           block until the job finishes; print exit + output tail
     --cpu MHZ        CPU to reserve (default 1000)
     --mem MB         memory to reserve (default 1024)
     --gpu            needs one NVIDIA GPU
@@ -10,7 +21,9 @@
                      prefers machines that already hold the most input bytes,
                      and fetches only what is missing before it starts.
     --battery-ok     may keep running on a laptop that goes onto battery
-    --dry-run        print the job instead of sending it
+    --dry-run        print the request instead of sending it
+    --direct         skip the scheduler: send straight to Nomad (spread
+                     placement, input-byte affinities)
 
 Every job gets the battery rule (it only lands on machines whose
 meta.accepts is "any" or this machine's name) and lb_origin = this machine.
@@ -21,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import re
 import secrets
 import shlex
@@ -78,6 +92,51 @@ def whereis(paths: list[str]) -> list[dict]:
     return [json.loads(line) for line in out.splitlines() if line.strip()]
 
 
+def input_info(paths: list[str], records: list[dict] | None = None) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """Sizes and holders of each input for the scheduler: from git-annex
+    whereis when the annex is here, else the local file size (holders unknown)."""
+    if records is None:
+        try:
+            records = whereis(paths)
+        except (OSError, subprocess.CalledProcessError):
+            records = []
+    sizes: dict[str, int] = {}
+    holders: dict[str, list[str]] = {}
+    for rec in records:
+        f = rec.get("file", "")
+        sizes[f] = key_size(rec.get("key", ""))
+        holders[f] = sorted({loc.get("description", "").strip("[] ") for loc in rec.get("whereis", [])} - {""})
+    for p in paths:
+        if p not in sizes:
+            full = p if os.path.isabs(p) else os.path.join(ANNEX, p)
+            sizes[p] = os.path.getsize(full) if os.path.isfile(full) else 0
+    return sizes, holders
+
+
+def parse_bytes(s: str) -> int:
+    m = re.fullmatch(r"\s*([\d.]+)\s*([KMGT]?)i?B?\s*", s, re.I)
+    if not m:
+        raise ValueError(f"not a size: {s!r}")
+    return int(float(m.group(1)) * 1000 ** " KMGT".index(m.group(2).upper() or " "))
+
+
+def parse_needs(items: list[str]) -> dict[str, int]:
+    """KEY:BYTES -> {KEY: bytes}. The key may itself contain colons."""
+    out = {}
+    for it in items:
+        key, sep, size = it.rpartition(":")
+        if not sep or not key:
+            raise ValueError(f"--needs wants KEY:BYTES, got {it!r}")
+        out[key] = parse_bytes(size)
+    return out
+
+
+def local_origin() -> str:
+    """This machine's name for the battery rule (its inventory name on the
+    compute laptops; short hostname elsewhere)."""
+    return socket.gethostname().split(".")[0].lower()
+
+
 # ---------------------------------------------------------------- job
 def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, mem: int = 1024,
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
@@ -126,31 +185,61 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="lb-submit", usage="lb-submit [options] -- command ...")
     ap.add_argument("-n", "--name")
+    ap.add_argument("--kind")
+    ap.add_argument("--est", type=float, help="seconds on an average laptop")
+    ap.add_argument("--priority", type=int, default=0)
+    ap.add_argument("--needs", action="append", default=[], metavar="KEY:BYTES")
     ap.add_argument("--cpu", type=int, default=1000)
     ap.add_argument("--mem", type=int, default=1024)
     ap.add_argument("--gpu", action="store_true")
     ap.add_argument("-i", "--input", action="append", default=[])
     ap.add_argument("--battery-ok", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--origin", help="override this machine's Nomad name")
+    ap.add_argument("--direct", action="store_true", help="bypass the scheduler, submit to Nomad")
+    ap.add_argument("--wait", action="store_true", help="wait for the job and print its output")
+    ap.add_argument("--origin", help="override this machine's name")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         ap.error("give a command after --")
+    try:
+        needs = parse_needs(args.needs)
+    except ValueError as e:
+        ap.error(str(e))
 
-    nomad = Nomad()
-    origin = args.origin or nomad.self_name()
+    origin = args.origin or local_origin()
     name = args.name or re.sub(r"[^a-z0-9-]", "-", os.path.basename(command[0]).lower())
-    job = build_job(name=name, command=command, origin=origin, cpu=args.cpu, mem=args.mem,
-                    gpu=args.gpu, inputs=args.input, battery_ok=args.battery_ok,
-                    held=bytes_by_node(whereis(args.input)))
-    if args.dry_run:
-        print(json.dumps(job, indent=2))
+
+    if args.direct:
+        nomad = Nomad()
+        job = build_job(name=name, command=command, origin=origin, cpu=args.cpu, mem=args.mem,
+                        gpu=args.gpu, inputs=args.input, battery_ok=args.battery_ok,
+                        held=bytes_by_node(whereis(args.input)))
+        if args.dry_run:
+            print(json.dumps(job, indent=2))
+            return 0
+        res = nomad.submit(job)
+        print(f"submitted {job['Job']['ID']} to Nomad directly (eval {res.get('EvalID', '?')})")
         return 0
-    res = nomad.submit(job)
-    print(f"submitted {job['Job']['ID']} (eval {res.get('EvalID', '?')})")
-    print(f"  watch: nomad job status {job['Job']['ID']}")
+
+    from lb import sched
+    sizes, holders = input_info(args.input) if args.input else ({}, {})
+    spec = {"name": name, "kind": args.kind or name, "command": command, "cpu": args.cpu,
+            "mem": args.mem, "gpu": args.gpu, "priority": args.priority, "est_s": args.est,
+            "origin": origin, "battery_ok": args.battery_ok, "inputs": sizes,
+            "input_nodes": holders, "needs": needs}
+    if args.dry_run:
+        print(json.dumps(spec, indent=2))
+        return 0
+    res = sched.api("POST", "/jobs", spec)
+    print(f"queued {res['id']}")
+    for e in res.get("estimates", [])[:3]:
+        print(f"  {e['node']:<8} finish ~{sched.fmt_s(e['finish'])} "
+              f"(wait {sched.fmt_s(e['wait'])} + move {sched.fmt_s(e['transfer'])} + run {sched.fmt_s(e['run'])})")
+    if args.wait:
+        return sched.main(["wait", res["id"]])
+    print(f"  python3 -m lb.sched wait {res['id']}    # or: status, show, cancel")
     return 0
 
 
