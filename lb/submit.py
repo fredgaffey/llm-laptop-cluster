@@ -211,6 +211,23 @@ def mem_limit_mb(mem: int) -> int:
     return int(mem + max(MEM_HEADROOM_MB, mem * 0.1))
 
 
+def oom_guard(mem: int) -> str:
+    """Runs inside the job's scope as `bash -c GUARD lb-guard CMD...`."""
+    return (
+        'trap \'kill -TERM "$c" 2>/dev/null\' TERM INT HUP\n'
+        '"$@" & c=$!\n'
+        'while :; do wait "$c"; rc=$?; kill -0 "$c" 2>/dev/null || break; done\n'
+        'cg=$(sed -n "s/^0:://p" /proc/self/cgroup 2>/dev/null)\n'
+        'n=$(awk \'$1=="oom_kill"{print $2}\' "/sys/fs/cgroup$cg/memory.events" 2>/dev/null)\n'
+        'if [ "${n:-0}" -gt 0 ]; then\n'
+        f'  echo "lb: killed: used more than its --mem {int(mem)} MB (limit {mem_limit_mb(mem)} MB; '
+        '$n process(es) killed by the memory limit). Resubmit with a bigger --mem, or size worker pools '
+        'from \\$LB_CPUS, not nproc/os.cpus()" >&2\n'
+        '  [ "$rc" -eq 0 ] || exit 137\n'
+        'fi\n'
+        'exit "$rc"\n')
+
+
 def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, mem: int = 1024,
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
               held: dict[str, int] | None = None, job_id: str | None = None,
@@ -254,13 +271,18 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     # headroom (an over-user is OOM-killed alone, exit 137, instead of starving
     # its neighbours). Needs fred's systemd user manager (lingering); without it,
     # run unconfined rather than fail.
-    props = [f"-p MemoryMax={mem_limit_mb(mem)}M", "-p MemorySwapMax=0"]
+    # OOMPolicy=continue: the kernel kills only the biggest process, instead of systemd
+    # stopping the whole scope with SIGTERM (exit 143, no reason given). A tiny guard
+    # shell inside the scope waits for the job, passes on stop signals, and reads the
+    # scope's oom_kill counter, so a memory kill is always reported as one (the
+    # scheduler then does not retry it: it would fail the same way anywhere).
+    props = [f"-p MemoryMax={mem_limit_mb(mem)}M", "-p MemorySwapMax=0", "-p OOMPolicy=continue"]
     if cpu_limit:
         props.insert(0, f"-p CPUQuota={max(int(round(cpu_limit * 100)), 10)}%")
     script += ("export XDG_RUNTIME_DIR=/run/user/$(id -u)\n"
                "if [ -S \"$XDG_RUNTIME_DIR/systemd/private\" ] && command -v systemd-run >/dev/null; then\n"
                f"  exec nice -n \"$N\" systemd-run --user --scope --quiet --collect {' '.join(props)} -- "
-               + shlex.join(command) + "\nfi\n")
+               + "bash -c " + shlex.quote(oom_guard(mem)) + " lb-guard " + shlex.join(command) + "\nfi\n")
     script += "exec nice -n \"$N\" " + shlex.join(command) + "\n"
     # Nomad expands ${...} anywhere in a job's config, which mangled scripts like
     # `echo ${#HOME}`. Ship the script base64-encoded: base64 never contains "$".
