@@ -257,6 +257,45 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(r["only"], "fast")              # snapshot is on that laptop
         self.assertNotIn(jid, [k for k, v in self.s._book.items() if v < 3000])   # no learned discount
 
+    def _lost_after(self, run_s):
+        jid = self.s.enqueue({"command": ["x"], "est_s": 7200}, "t")["id"]
+        self.s.step()
+        r = self.row(jid)
+        self.nomad.start(r["nomad_id"])
+        self.s.step()
+        self.s.db().execute("UPDATE jobs SET started=? WHERE id=?", (time.time() - run_s, jid))
+        self.s.db().commit()
+        a = self.nomad.jobs[r["nomad_id"]]["allocs"][0]
+        a["ClientStatus"], a["DesiredStatus"] = "lost", "stop"
+        self.s.step()
+        return jid, r["node"]
+
+    def test_lost_job_waits_for_its_laptop_and_resumes_from_snapshot(self):
+        for n in self.s.all_nodes:
+            n.role = "compute"
+        jid, node = self._lost_after(3600)
+        r = self.row(jid)
+        self.assertEqual((r["state"], r["only"]), ("queued", node))
+        self.assertTrue(r["back_by"])
+        self.s.step()
+        self.assertEqual(self.row(jid)["state"], "queued")          # held: not placed meanwhile
+        self.assertEqual(self.s.snapshots_back(node, [jid])["resume"], [jid])
+        r = self.row(jid)
+        self.assertEqual((r["resume"], r["only"], r["back_by"]), (1, node, None))
+
+    def test_lost_job_without_snapshot_runs_anywhere(self):
+        for n in self.s.all_nodes:
+            n.role = "compute"
+        jid, node = self._lost_after(3600)
+        self.assertEqual(self.s.snapshots_back(node, [])["fresh"], [jid])
+        self.assertEqual((self.row(jid)["only"], self.row(jid)["resume"]), (None, 0))
+
+    def test_short_lost_job_does_not_wait(self):
+        for n in self.s.all_nodes:
+            n.role = "compute"
+        jid, _ = self._lost_after(60)
+        self.assertFalse(self.row(jid)["back_by"])
+
     def test_peak_recorded_from_guard_line(self):
         self.assertEqual(sched.PEAK_RE.findall("x\nlb: peak memory 812 MB (booked 4000 MB)\n"), ["812"])
 

@@ -244,7 +244,7 @@ setlim() { systemctl --user set-property --runtime "$(basename "$C")" "$@" 2>/de
 mode=fresh
 if [ -n "$S" ] && [ "@RESUME@" = 1 ] && [ -d "$S/img" ] && command -v criu >/dev/null; then
   echo "lb: resuming from the memory snapshot taken at $(cat "$S/when" 2>/dev/null), now with --mem @MEM@ MB" >&2
-  rm -f "$S/paused"; o=$(stat -c %s "$S/out" 2>/dev/null || echo 0); e=$(stat -c %s "$S/err" 2>/dev/null || echo 0)
+  rm -f "$S/paused" "$S/dumpnow"; o=$(stat -c %s "$S/out" 2>/dev/null || echo 0); e=$(stat -c %s "$S/err" 2>/dev/null || echo 0)
   t0=$(date +%s)
   criu restore -D "$S/img" --unprivileged --manage-cgroups=ignore -o restore.log & c=$!
   mode=resume
@@ -284,7 +284,9 @@ short() { [ "$(anon)" -gt $(( @BOOK@ * 1048576 )) ] || return 1
   L=$R/.pressure; find "$L" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null
   mkdir "$L" 2>/dev/null && echo "lb: paused for laptop memory: $av MB left; this job used $(( $(anon) / 1048576 )) MB (booked @BOOK@ MB)" >&2; }
 ( seen=; while kill -0 "$c" 2>/dev/null; do sleep 0.5
-    if { [ "$(anon)" -gt $(( @MEM@ * 1048576 )) ] || short; } && can_snap; then
+    # dumpnow: lb-netwatch is about to reboot the laptop (off the network): freeze
+    # the job so it resumes after, instead of starting again from zero.
+    if { [ -f "$S/dumpnow" ] || [ "$(anon)" -gt $(( @MEM@ * 1048576 )) ] || short; } && can_snap; then
       # Over its --mem: freeze it to disk before the hard limit kills it. criu runs in
       # this scope, so lift the limits while it works.
       ram=$(awk '/^MemTotal:/{print int($2 / 1024)}' /proc/meminfo); up=$(( @LIMIT@ + 1024 ))

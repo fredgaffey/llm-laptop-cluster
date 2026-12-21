@@ -17,7 +17,7 @@ import json
 import os
 import time
 
-KINDS = ("procs", "disk", "janitor", "boot", "health")
+KINDS = ("procs", "disk", "janitor", "boot", "health", "snapshots")
 MAX_REPORT = 256 * 1024
 SCHEMA = """CREATE TABLE IF NOT EXISTS inspect(
   node TEXT, kind TEXT, ts REAL, data TEXT, PRIMARY KEY(node, kind));"""
@@ -38,6 +38,8 @@ def put(sched, node: str, kind: str, body: bytes) -> dict:
     c.execute(SCHEMA)
     c.execute("INSERT OR REPLACE INTO inspect VALUES (?,?,?,?)", (node, kind, time.time(), json.dumps(data)))
     c.commit()
+    if kind == "snapshots":                      # lb-netwatch, back online after a reboot
+        return {"ok": True, **sched.snapshots_back(node, [str(j) for j in data.get("jobs") or []])}
     return {"ok": True}
 
 

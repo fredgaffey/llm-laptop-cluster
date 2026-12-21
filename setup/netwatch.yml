@@ -1,0 +1,30 @@
+# Compute laptops get back on the network by themselves (koala, 22 Dec 2026: its
+# Wi-Fi re-joined a mesh point and never finished logging in). See
+# files/lb-netwatch.sh: re-join, reload the driver, then freeze the jobs and reboot;
+# lb-sched resumes the frozen jobs when the laptop is back. Never on deb or the
+# Mac: they are people's laptops, not to be rebooted by a script.
+- hosts: "linux:!deb"
+  become: true
+  tasks:
+    - name: netwatch program
+      ansible.builtin.copy: {src: files/lb-netwatch.sh, dest: /usr/local/bin/lb-netwatch, mode: "0755"}
+      notify: restart lb-netwatch
+    - name: netwatch service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-netwatch.service
+        content: |
+          [Unit]
+          Description=Get back on the network by itself (lb); freeze jobs before any reboot
+          After=network.target
+          [Service]
+          ExecStart=/usr/local/bin/lb-netwatch
+          Restart=always
+          RestartSec=10
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart lb-netwatch
+    - name: running
+      ansible.builtin.systemd: {name: lb-netwatch, enabled: true, state: started, daemon_reload: true}
+  handlers:
+    - name: restart lb-netwatch
+      ansible.builtin.systemd: {name: lb-netwatch, state: restarted, daemon_reload: true}

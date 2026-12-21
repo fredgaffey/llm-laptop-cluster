@@ -420,7 +420,10 @@ LOAD_EVERY_S = 60              # load history: one sample per laptop a minute ..
 LOAD_KEEP_S = 90 * 86400       # ... kept 90 days (~1M small rows)
 EXIT_PAUSED = 76                # lb.submit's guard froze the job to disk (CRIU) for memory: resume it
 PAUSE_MARK = "lb: paused for memory"
-PRESSURE_MARK = "lb: paused for laptop memory"   # laptop short, not the job over --mem
+PRESSURE_MARK = "lb: paused for laptop memory"
+SNAP_WAIT_S = 20 * 60           # a job lost with its laptop waits this long for the laptop to come
+                                # back with its snapshot (lb-netwatch freezes jobs before rebooting)
+SNAP_WAIT_MIN_RUN_S = 15 * 60   # ... if it had run this long (else restarting elsewhere costs little)   # laptop short, not the job over --mem
 PEAK_RE = re.compile(r"^lb: peak memory (\d+) MB", re.M)
 CPU_RE = re.compile(r"^lb: cpu (\d+) core-seconds over (\d+) s", re.M)   # ... and its average cores   # printed by lb.submit's guard at the end
 LEARNED_BOOKING = True          # book what a kind really uses; the guard freezes a job if the laptop runs short
@@ -692,7 +695,7 @@ class Scheduler:
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"), ("cannot_at", "TEXT DEFAULT '{}'"),
                               ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
                               ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0"),
-                              ("cores_used", "REAL")):
+                              ("cores_used", "REAL"), ("back_by", "REAL")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -1017,6 +1020,13 @@ class Scheduler:
             self.all_nodes = all_nodes
         self.note_seen(all_nodes, now)
         rows = {r["id"]: r for r in self.db().execute("SELECT * FROM jobs WHERE state='queued'")}
+        for jid, r in list(rows.items()):        # waiting for its laptop to come back with a snapshot
+            if r["back_by"]:
+                if r["back_by"] > now:
+                    del rows[jid]                # don't place it: a fresh start would delete the snapshot
+                else:
+                    self.update(jid, ("queued",), back_by=None, only=None, why=None)
+                    del rows[jid]                # next round, anywhere
         if not rows:
             self.starved = []
             return
@@ -1275,6 +1285,15 @@ class Scheduler:
                     self.update(r["id"], ACTIVE, alloc_id=a["ID"])
                 continue
             if cs not in ("complete", "failed", "lost"):
+                continue
+            if cs == "lost" and self.may_have_reboot_snap(r, now):
+                self.purge(r["nomad_id"])
+                self.update(r["id"], ("dispatched", "running"), state="queued",
+                            attempts=max((r["attempts"] or 1) - 1, 0), only=r["node"], back_by=now + SNAP_WAIT_S,
+                            nomad_id=None, alloc_id=None, started=None,
+                            why=f"{r['node']} dropped off the network; waiting up to {fmt_s(SNAP_WAIT_S)} "
+                                "for it to come back with this job's snapshot")
+                log("lost", r["id"], "on", r["node"], "- waiting for its snapshot")
                 continue
             if a.get("DesiredStatus") in ("stop", "evict") and cs != "complete":
                 # Stopped by Nomad (node drained for a lease, or lost): not the
@@ -2083,6 +2102,30 @@ class Scheduler:
             t = marks.get(n, 0.0)
             if now - t < CANT_RUN_TTL_S and t > changed[1].get(n, 0.0):
                 out.add(n)
+        return out
+
+    def may_have_reboot_snap(self, r, now: float) -> bool:
+        """A job lost with its laptop that lb-netwatch may have frozen before rebooting."""
+        node = next((n for n in self.all_nodes if n.name == r["node"]), None)
+        keys = r.keys()
+        return bool(node and node.role == "compute" and not r["gpu"] and r["started"]
+                    and now - r["started"] >= SNAP_WAIT_MIN_RUN_S
+                    and not (r["only"] if "only" in keys else None))
+
+    def snapshots_back(self, node: str, ids: list[str]) -> dict:
+        """lb-netwatch on `node` is back online with snapshots of these jobs: resume
+        them there. Jobs that waited for `node` but have none run anywhere, fresh."""
+        out = {"resume": [], "fresh": []}
+        for r in self.db().execute("SELECT id FROM jobs WHERE state='queued' AND back_by IS NOT NULL AND only=?",
+                                   (node,)).fetchall():
+            if r["id"] in ids:
+                self.update(r["id"], ("queued",), back_by=None, resume=1,
+                            why=f"resuming on {node} from the snapshot it took before rebooting")
+                out["resume"].append(r["id"])
+            else:
+                self.update(r["id"], ("queued",), back_by=None, only=None, why=None)
+                out["fresh"].append(r["id"])
+        log("snapshots back on", node, out)
         return out
 
     def forgive(self, node: str) -> int:
