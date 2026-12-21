@@ -1,0 +1,190 @@
+# Nightly backups of the two databases that live only on wombat.
+#   ansible-playbook backup.yml -e @<become-vars>
+#
+#   wombat  03:30  lb-backup.timer: consistent copies (sqlite3 ".backup", never cp)
+#                  of /var/lib/lb-sched/sched.db and ~fred/.local/share/lb/ledger.sqlite
+#                  (plus lb-sched's vapid.pem push key) into /var/backups/lb/,
+#                  14 days of dated copies. Each copy is integrity-checked.
+#   deb     03:45  lb-backup-pull.timer (systemd --user): rsync over ssh from wombat to
+#                  ~/backups/lb/, 30 days kept. Nice 19 / idle IO class / bandwidth
+#                  cap, so it never competes with Fred's training. deb already has
+#                  key access to wombat (ssh-mesh.yml), so no new key is made.
+# Restoring: setup/RESTORE-wombat-db.md
+- name: Backups on wombat
+  hosts: linux
+  become: true
+  vars:
+    backup_dir: /var/backups/lb
+    keep_days_wombat: 14
+  tasks:
+    - name: Only the Nomad server
+      ansible.builtin.meta: end_host
+      when: not (nomad_server | default(false) | bool)
+
+    - name: sqlite3
+      ansible.builtin.apt:
+        name: sqlite3
+
+    - name: Backup folder (fred can read it, for the pull from deb)
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0700"
+
+    - name: Backup script
+      ansible.builtin.copy:
+        dest: /usr/local/bin/lb-backup
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # Consistent, dated copies of lb-sched's and the ledger's SQLite DBs.
+          # Each DB is copied by the user who owns it (so no root-owned -wal/-shm
+          # files appear next to the live DB), via sqlite3 .backup, which is safe
+          # while the service is writing.
+          set -euo pipefail
+          umask 077
+          dir={{ backup_dir }}
+          stamp=$(date +%Y%m%d-%H%M)
+          stage=/var/lib/lb-sched/backup-stage
+          runuser -u lb-sched -- mkdir -p "$stage"
+          runuser -u lb-sched -- rm -f "$stage"/*
+
+          backup() {   # backup USER SRC-DB NAME
+            local user=$1 src=$2 name=$3 tmp
+            tmp=$(runuser -u "$user" -- mktemp "${4:-/tmp}/.$name.XXXXXX")
+            runuser -u "$user" -- sqlite3 "$src" ".backup $tmp"
+            [ "$(runuser -u "$user" -- sqlite3 "$tmp" 'pragma integrity_check')" = ok ]
+            install -m 0600 -o {{ ansible_user }} -g {{ ansible_user }} "$tmp" "$dir/$name-$stamp.db"
+            rm -f "$tmp"
+            echo "$name -> $dir/$name-$stamp.db ($(stat -c %s "$dir/$name-$stamp.db") bytes)"
+          }
+          backup lb-sched /var/lib/lb-sched/sched.db sched "$stage"
+          backup {{ ansible_user }} /home/{{ ansible_user }}/.local/share/lb/ledger.sqlite ledger /tmp
+
+          # lb-sched's web-push key: tiny, and subscribed phones break without it.
+          if [ -f /var/lib/lb-sched/vapid.pem ]; then
+            install -m 0600 -o {{ ansible_user }} -g {{ ansible_user }} \
+              /var/lib/lb-sched/vapid.pem "$dir/vapid-$stamp.pem"
+          fi
+
+          find "$dir" -maxdepth 1 -type f \( -name '*.db' -o -name '*.pem' \) \
+            -mtime +{{ keep_days_wombat }} -delete
+          rm -f "$stage"/.* 2>/dev/null || true
+          rmdir "$stage" 2>/dev/null || true
+
+    - name: Backup service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-backup.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=lb: consistent backup of sched.db and ledger.sqlite
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/bin/lb-backup
+          Nice=10
+          IOSchedulingClass=idle
+
+    - name: Backup timer (nightly 03:30)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-backup.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=lb: nightly database backup
+
+          [Timer]
+          OnCalendar=*-*-* 03:30:00
+          RandomizedDelaySec=120
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      register: wtimer
+
+    - name: Timer on
+      ansible.builtin.systemd:
+        name: lb-backup.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+      ignore_errors: "{{ ansible_check_mode }}"   # the unit does not exist yet in a dry run
+
+- name: Off-machine copy (deb pulls from wombat)
+  hosts: deb
+  become: false
+  vars:
+    keep_days_deb: 30
+    user_dir: "/home/{{ ansible_user }}/.config/systemd/user"
+  tasks:
+    - name: Folders
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: ["/home/{{ ansible_user }}/backups/lb", "{{ user_dir }}"]
+
+    - name: ~/.local/bin exists
+      ansible.builtin.file:
+        path: "/home/{{ ansible_user }}/.local/bin"
+        state: directory
+
+    - name: Pull script
+      ansible.builtin.copy:
+        dest: "/home/{{ ansible_user }}/.local/bin/lb-backup-pull"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # Pull wombat's nightly DB copies; keep {{ keep_days_deb }} days here (wombat keeps 14).
+          set -euo pipefail
+          umask 077
+          dest=$HOME/backups/lb
+          mkdir -p "$dest"
+          rsync -a --bwlimit=20000 --partial \
+            -e 'ssh -o BatchMode=yes -o ConnectTimeout=20' \
+            wombat:{{ '/var/backups/lb/' }} "$dest/"
+          find "$dest" -maxdepth 1 -type f -mtime +{{ keep_days_deb }} -delete
+          echo "pulled; newest: $(ls -1t "$dest" | head -1)"
+
+    - name: Pull service
+      ansible.builtin.copy:
+        dest: "{{ user_dir }}/lb-backup-pull.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=lb: pull wombat's database backups
+
+          [Service]
+          Type=oneshot
+          ExecStart=%h/.local/bin/lb-backup-pull
+          Nice=19
+          IOSchedulingClass=idle
+          CPUWeight=1
+
+    - name: Pull timer (nightly 03:45)
+      ansible.builtin.copy:
+        dest: "{{ user_dir }}/lb-backup-pull.timer"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=lb: nightly pull of wombat's database backups
+
+          [Timer]
+          OnCalendar=*-*-* 03:45:00
+          RandomizedDelaySec=120
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Timer enabled
+      ansible.builtin.shell: |
+        export XDG_RUNTIME_DIR=/run/user/$(id -u)
+        systemctl --user daemon-reload
+        systemctl --user enable --now lb-backup-pull.timer 2>&1
+        systemctl --user is-enabled lb-backup-pull.timer
+      register: dtimer
+      changed_when: "'Created symlink' in dtimer.stdout"

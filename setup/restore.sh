@@ -1,8 +1,7 @@
 #!/bin/bash
 # Usage: setup/restore.sh NAME
 # Puts a compute laptop back the way setup/ makes it, after a whole-laptop
-# lease (lb/lease.py runs this). The onboarding plays: site, ssh-mesh, nomad,
-# wired. Never reboots. Become password from ANSIBLE_BECOME_PASS (default:
+# lease (lb/lease.py runs this). The onboarding plays (all.yml, then ssh-mesh). Never reboots. Become password from ANSIBLE_BECOME_PASS (default:
 # password), via a temp file, never on the command line.
 #
 # TODO(reinstall): for WIPE, first reinstall from the laptop's USB stick
@@ -18,7 +17,8 @@ computes=$(ansible-inventory -i inventory.ini --list | python3 -c '
 import json,sys
 h=json.load(sys.stdin)["_meta"]["hostvars"]
 print(",".join(k for k,v in h.items() if v.get("role")=="compute"))')
-ansible-playbook site.yml --limit "$name" -e @"$vars"
+# all.yml = site, nomad, wired, libs, screen, sched, ledger, backup (everything a
+# fresh install lacks). ssh-mesh needs every compute laptop in view, so it is
+# skipped there (tag "mesh") and run here with the full list.
+ansible-playbook all.yml --skip-tags mesh --limit "$name" -e @"$vars"
 ansible-playbook ssh-mesh.yml --limit "$computes,freds-macbook-pro" -e @"$vars"
-ansible-playbook nomad.yml --limit "$name" -e @"$vars"
-ansible-playbook wired.yml --limit "$name" -e @"$vars"
