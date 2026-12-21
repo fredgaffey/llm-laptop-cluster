@@ -16,7 +16,8 @@ a Nomad batch job on the laptop where it should finish first.
     --wait           block until the job finishes; print exit + output tail
     --cpu MHZ        CPU to reserve (default 1000)
     --mem MB         memory to reserve (default 1024)
-    --gpu            needs one NVIDIA GPU
+    --gpu            needs the NVIDIA GPU (deb's RTX 4070): one GPU job at a time,
+                     never paused for keyboard use, requeued if Fred's own GPU work starts
     --os OS          linux (default) | darwin | any. Only darwin/any jobs can
                      go to the Mac (idle-only, arm64, no CPU cap, low priority)
     --arch ARCH      amd64 | arm64 | any (default any)
@@ -313,6 +314,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.push:
         command = push_command(args.push, command)
 
+    if args.direct and args.gpu:
+        raise SystemExit("--gpu needs the scheduler (it checks deb's GPU is free): drop --direct")
     if args.direct:
         nomad = Nomad()
         job = build_job(name=name, command=command, origin=origin, cpu=args.cpu, mem=args.mem,

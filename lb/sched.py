@@ -58,6 +58,8 @@ class Node:
     os: str = "linux"          # Nomad attr kernel.name: linux | darwin
     arch: str = "amd64"        # Nomad attr cpu.arch: amd64 | arm64
     role: str = "compute"      # Nomad meta role: compute | daily (idle-only: the Mac, deb)
+    cpu_ok: bool = True        # daily laptops: CPU jobs allowed now (user away, machine fit)
+    gpu_ok: bool = False       # daily laptops: GPU free for one --gpu job (no one else's CUDA, fit)
     idle_frac: float = 1.0     # share of the CPU not used by anything (incl. non-Nomad)
     # (end_time, cpu, mem) of what is running or pinned here, for the wait estimate
     running: list[tuple[float, int, int]] = dataclasses.field(default_factory=list)
@@ -95,8 +97,14 @@ def eligible(job: Job, node: Node) -> bool:
         return False
     if node.name in job.avoid:
         return False
-    if node.role == "daily" and not job.daily:   # Mac/deb: opt-in only (they lack the laptops' setup)
-        return False
+    if node.role == "daily":
+        # GPU jobs: the GPU must be free (they ignore the keyboard; one at a time).
+        # CPU jobs: opt-in (--daily: the Mac/deb lack the laptops' setup), user away.
+        if job.gpu:
+            if not node.gpu_ok:
+                return False
+        elif not (job.daily and node.cpu_ok):
+            return False
     if job.os != "any" and job.os != node.os:
         return False
     if job.arch != "any" and job.arch != node.arch:
@@ -549,6 +557,11 @@ def nomad_job(row, node: str, nomad_id: str, mhz_per_core: float = CPU_PER_CORE,
                     cpu_limit=None if (row["cpu_limit"] if "cpu_limit" in row.keys() else "cores") == "none"
                     else row["cpu"] / CPU_PER_CORE)
     j = job["Job"]
+    for tg_ in j["TaskGroups"]:          # GPU: lb-sched checked deb's watcher; Nomad has no GPU plugin
+        for t in tg_["Tasks"]:
+            (t.get("Resources") or {}).pop("Devices", None)
+            if row["gpu"]:
+                t.setdefault("Env", {})["CUDA_VISIBLE_DEVICES"] = "0"
     if daily:
         j["Constraints"] = [c for c in j["Constraints"] if c["LTarget"] != "${meta.accepts}"]
     j["Constraints"].append({"LTarget": "${node.unique.name}", "Operand": "=", "RTarget": node})
@@ -748,8 +761,16 @@ class Scheduler:
         self.maint_tick(now)
         held = self.leased_nodes() | set(self.maint_nodes())
         avail = self.daily_available(now)
-        # Daily laptops (the Mac, deb) join the pool only while their user is away.
-        nodes = [n for n in all_nodes if n.name not in held and (n.role != "daily" or n.name in avail)]
+        gpu_has, gpu_ok = self.daily_gpu(now)
+        for n in all_nodes:
+            if n.role == "daily":
+                n.cpu_ok = n.name in avail
+                n.gpu = n.gpu or n.name in gpu_has
+                n.gpu_ok = n.name in gpu_ok
+        # Daily laptops (the Mac, deb) join the pool while their user is away (CPU
+        # jobs) or their GPU is free (--gpu jobs).
+        nodes = [n for n in all_nodes if n.name not in held
+                 and (n.role != "daily" or n.cpu_ok or n.gpu_ok)]
         with self.lock:
             self.nodes = nodes
             self.all_nodes = all_nodes
@@ -769,9 +790,15 @@ class Scheduler:
             queue.append(j)
         decisions = plan(queue, nodes, self.history(), now, self.speeds, self.usage(now))
         self.note_starved(decisions, rows, now)
+        gpu_placed: set[str] = set()
         for d in decisions:
             r = rows[d.job]
             opts = json.dumps([est_dict(e) for e in d.options])
+            if d.node and r["gpu"]:
+                if d.node in gpu_placed:       # one GPU job at a time per laptop
+                    d.node = None
+                else:
+                    gpu_placed.add(d.node)
             if d.node:
                 self.dispatch(r, d, opts)
             else:
@@ -780,7 +807,8 @@ class Scheduler:
 
     def dispatch(self, r, d: Decision, opts: str) -> None:
         attempt = (r["attempts"] or 0) + 1
-        nomad_id = f"{NOMAD_PREFIX}{r['id']}-{attempt}"
+        # GPU jobs are lbs-gpu-...: the idle watcher on deb tells them apart (never paused).
+        nomad_id = f"{NOMAD_PREFIX}{'gpu-' if r['gpu'] else ''}{r['id']}-{attempt}"
         try:
             n = next((n for n in self.nodes if n.name == d.node), None)
             res = self.nomad.submit(nomad_job(r, d.node, nomad_id, n.mhz_per_core if n else CPU_PER_CORE,
@@ -1091,6 +1119,24 @@ class Scheduler:
         return {r["node"] for r in self.db().execute(
             "SELECT node FROM daily WHERE available=1 AND at > ?", (now - DAILY_STALE_S,))}
 
+    def daily_gpu(self, now: float) -> tuple[set[str], set[str]]:
+        """(daily laptops with an NVIDIA GPU, those whose GPU can take a --gpu job now).
+        Free = the watcher says no one else's CUDA work and the machine is fit, and
+        none of our GPU jobs is already there (one at a time)."""
+        has, ok = set(), set()
+        busy = {r["node"] for r in self.db().execute(
+            "SELECT node FROM jobs WHERE gpu=1 AND state IN ('dispatched','running')")}
+        for r in self.db().execute("SELECT node, report, at FROM daily WHERE at > ?", (now - DAILY_STALE_S,)):
+            try:
+                rep = json.loads(r["report"] or "{}")
+            except ValueError:
+                continue
+            if rep.get("gpu_stats"):
+                has.add(r["node"])
+                if rep.get("gpu_ok") and r["node"] not in busy:
+                    ok.add(r["node"])
+        return has, ok
+
     def daily_view(self, now: float | None = None) -> dict[str, dict]:
         now = now or time.time()
         out = {}
@@ -1108,16 +1154,26 @@ class Scheduler:
             out[r["node"]] = d
         return out
 
-    def preempt(self, node: str, reason: str) -> dict:
+    def preempt(self, node: str, reason: str, which: str = "cpu") -> dict:
         """The user of a daily laptop is back for real: take our jobs off it.
         Each goes back in the queue WITHOUT using up an attempt (not the job's
         fault) and the laptop leaves the pool until its watcher says idle again,
         so the requeued job lands elsewhere. Only lbs- jobs placed here."""
         reason = str(reason or "user back")[:200]
         now = time.time()
-        self.db().execute("UPDATE daily SET available=0, state='preempting', reason=?, at=? WHERE node=?",
-                          (reason, now, node))
-        rows = self.db().execute("SELECT * FROM jobs WHERE node=? AND state IN ('dispatched','running')",
+        if which not in ("cpu", "gpu", "all"):
+            raise ValueError("which: cpu | gpu | all")
+        if which != "gpu":
+            self.db().execute("UPDATE daily SET available=0, state='preempting', reason=?, at=? WHERE node=?",
+                              (reason, now, node))
+        else:   # GPU wanted by someone else: no new GPU job until the watcher says it's free
+            r = self.db().execute("SELECT report FROM daily WHERE node=?", (node,)).fetchone()
+            if r:
+                rep = json.loads(r["report"] or "{}")
+                rep["gpu_ok"] = False
+                self.db().execute("UPDATE daily SET report=? WHERE node=?", (json.dumps(rep)[:4000], node))
+        cond = {"cpu": " AND gpu=0", "gpu": " AND gpu=1", "all": ""}[which]
+        rows = self.db().execute("SELECT * FROM jobs WHERE node=? AND state IN ('dispatched','running')" + cond,
                                  (node,)).fetchall()
         moved = []
         for r in rows:
@@ -1760,7 +1816,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if parts[0] == "daily" and len(parts) == 2:
                     return self.send(200, s.daily_report(parts[1], body))
                 if parts[0] == "daily" and parts[2] == "preempt":
-                    return self.send(200, s.preempt(parts[1], str(body.get("reason", ""))))
+                    return self.send(200, s.preempt(parts[1], str(body.get("reason", "")),
+                                                    str(body.get("which") or "cpu")))
             if method == "GET" and parts == ["daily"]:
                 return self.send(200, s.daily_view())
             if parts[:1] == ["leases"]:

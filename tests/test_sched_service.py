@@ -452,3 +452,42 @@ class MaintTest(ServiceTest):
         self.assertEqual(len(nxt), 1)                  # repeat booked
         self.assertGreater(nxt[0]["due"], _t.time() + 80000)
         self.assertEqual(nxt[0]["state"], "scheduled")
+
+
+class GpuTest(DailyTest):
+    GPU = {"util": 0, "mem_used_gb": 0.3, "mem_total_gb": 8.0, "temp_c": 40, "power_w": 10, "name": "RTX 4070"}
+
+    def test_gpu_job_goes_to_deb_while_user_active_one_at_a_time(self):
+        # Fred is at deb (CPU jobs not allowed) but the GPU is free.
+        self.s.daily_report("deb", {"state": "active", "available": False, "gpu_stats": self.GPU, "gpu_ok": True})
+        a = self.s.enqueue({"command": ["train"], "est_s": 3600, "gpu": True}, "t")["id"]
+        b = self.s.enqueue({"command": ["train"], "est_s": 3600, "gpu": True}, "t")["id"]
+        cpu = self.s.enqueue({"command": ["x"], "est_s": 100, "daily": True}, "t")["id"]
+        self.s.step()
+        ra, rb = self.row(a), self.row(b)
+        self.assertEqual((ra["state"], ra["node"]), ("dispatched", "deb"))
+        self.assertTrue(ra["nomad_id"].startswith("lbs-gpu-"))
+        self.assertEqual(rb["state"], "queued")                  # one GPU job at a time
+        self.assertNotEqual(self.row(cpu)["node"], "deb")        # user active: no CPU jobs there
+        self.s.step()
+        self.assertEqual(self.row(b)["state"], "queued")
+
+    def test_gpu_busy_elsewhere_keeps_gpu_jobs_off_and_preempt_gpu_only(self):
+        self.s.daily_report("deb", {"state": "idle", "available": True, "gpu_stats": self.GPU, "gpu_ok": False})
+        g = self.s.enqueue({"command": ["train"], "est_s": 3600, "gpu": True}, "t")["id"]
+        c = self.s.enqueue({"command": ["x"], "est_s": 100, "daily": True, "cpu": 4000}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.row(g)["state"], "queued")          # Fred's training has the GPU
+        self.assertEqual(self.row(c)["node"], "deb")              # CPU jobs still welcome
+        self.s.daily_report("deb", {"state": "idle", "available": True, "gpu_stats": self.GPU, "gpu_ok": True})
+        self.s.step()
+        self.assertEqual(self.row(g)["node"], "deb")
+        res = self.s.preempt("deb", "Fred's CUDA job", which="gpu")
+        self.assertEqual(res["requeued"], [g])                    # the CPU job stays
+        self.assertEqual(self.row(c)["state"], "dispatched")
+        self.assertEqual(self.row(g)["attempts"], 0)
+
+    def test_compute_laptops_never_take_gpu_jobs(self):
+        g = self.s.enqueue({"command": ["train"], "est_s": 60, "gpu": True}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.row(g)["state"], "queued")

@@ -16,9 +16,15 @@ class PolicyTest(unittest.TestCase):
         d = self.p.step(0, Obs(idle_s=AWAY), False)
         self.assertEqual((d.state, d.available, d.action), ("idle", True, None))
         self.assertFalse(self.p.step(0, Obs(idle_s=AWAY, on_ac=False), False).available)
+        # Fred's GPU training doesn't keep CPU jobs off (it's GPU-bound) ...
         b = self.p.step(0, Obs(idle_s=AWAY, gpu="python pid 1, 7.5 GB"), False)
-        self.assertEqual((b.state, b.available), ("blocked", False))
-        self.assertIn("GPU", b.reason)
+        self.assertEqual((b.state, b.available), ("idle", True))
+        # ... it only keeps --gpu jobs off
+        ok, why = self.p.gpu_ok(Obs(idle_s=5, gpu="python pid 1, 7.5 GB"))
+        self.assertFalse(ok)
+        self.assertIn("GPU", why)
+        self.assertTrue(self.p.gpu_ok(Obs(idle_s=5))[0])          # keyboard use doesn't matter
+        self.assertFalse(self.p.gpu_ok(Obs(idle_s=AWAY, mem_free_gb=2))[0])
         self.assertEqual(self.p.step(0, Obs(idle_s=AWAY, mem_free_gb=3), False).state, "blocked")
         self.assertEqual(self.p.step(0, Obs(idle_s=AWAY, disk_free_gb=2), False).state, "blocked")
 
@@ -57,11 +63,10 @@ class PolicyTest(unittest.TestCase):
         p = Policy()
         self.assertEqual(p.step(0, Obs(idle_s=AWAY, mem_free_gb=2), True).action, "pause")
         self.assertEqual(p.step(31, Obs(idle_s=AWAY, mem_free_gb=2), True).action, "preempt")
-        p = Policy()
+        p = Policy()        # CPU jobs keep running beside Fred's GPU work
         p.step(0, Obs(idle_s=AWAY, gpu="python pid 9, 6 GB"), True)
         d = p.step(30, Obs(idle_s=AWAY, gpu="python pid 9, 6 GB"), True)
-        self.assertEqual(d.action, "preempt")
-        self.assertIn("GPU", d.reason)
+        self.assertIsNone(d.action)
 
     def test_long_pause_preempts(self):
         self.p.step(0, Obs(idle_s=1, cpu_pct=5), True)

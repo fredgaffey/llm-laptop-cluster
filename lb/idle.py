@@ -69,6 +69,7 @@ CONFIG = os.path.join(CONF_DIR, "idle.json")
 FAKE = os.path.join(CONF_DIR, "idle-fake.json")
 STATE_DIR = os.path.expanduser("~/.local/share/lb")
 OUR_PREFIX = "lbs-"            # lb-sched's Nomad jobs; nothing else is ever signalled
+GPU_PREFIX = "lbs-gpu-"        # ... of which --gpu jobs: never paused for keyboard use
 
 DEFAULTS = {
     "idle_after_s": 600,       # keyboard/mouse idle this long = away: take jobs, resume paused ones
@@ -79,6 +80,7 @@ DEFAULTS = {
     "min_free_mem_gb": 4,      # free RAM below this: not available; with jobs here: preempt
     "min_free_disk_gb": 4,     # same for free disk
     "max_pause_s": 1800,       # paused longer than this (user still around): preempt
+    "gpu_preempt_s": 10,       # someone else's CUDA work for this long: our GPU job is requeued
     "gpu_busy_pct": 10,        # Linux: GPU utilisation at or above this (or any CUDA process
                                # that isn't ours) = the user's GPU work: never take jobs then
     "require_ac": True,        # battery rule: on battery = not available
@@ -138,9 +140,16 @@ class Policy:
             out.append(f"{o.mem_free_gb:.1f} GB RAM free (< {c['min_free_mem_gb']})")
         if o.disk_free_gb < c["min_free_disk_gb"]:
             out.append(f"{o.disk_free_gb:.1f} GB disk free (< {c['min_free_disk_gb']})")
-        if o.gpu:
-            out.append(f"GPU busy: {o.gpu}")
+        # (A busy GPU doesn't block CPU jobs: training is GPU-bound. It only keeps
+        #  --gpu jobs off; see gpu_ok().)
         return out
+
+    def gpu_ok(self, o: Obs) -> tuple[bool, str]:
+        """May a --gpu job run here: no one else's CUDA work, and the machine is fit."""
+        why = self.blockers(o)
+        if o.gpu:
+            why.append(f"GPU busy: {o.gpu}")
+        return (not why, "; ".join(why) or "GPU free")
 
     def step(self, now: float, o: Obs, have_jobs: bool) -> Decision:
         c = self.cfg
@@ -507,6 +516,9 @@ class Watcher:
         self.bench_out = os.path.join(STATE_DIR, f"bench-{node}.txt")
         self.last_preempt_try = 0.0
         self.first = True
+        self.gpu_allocs: list[str] = []
+        self.gpu_pressure_since: float | None = None
+        self.gpu_state = (True, "")
 
     # ---- Nomad
     def our_allocs(self) -> list[str]:
@@ -517,8 +529,10 @@ class Watcher:
             if self.node_id is None:
                 return []
         allocs = self.nomad._req("GET", f"/v1/node/{self.node_id}/allocations") or []
-        return [a["ID"] for a in allocs if str(a.get("JobID", "")).startswith(OUR_PREFIX)
+        ours = [a for a in allocs if str(a.get("JobID", "")).startswith(OUR_PREFIX)
                 and a.get("ClientStatus") in ("pending", "running")]
+        self.gpu_allocs = [a["ID"] for a in ours if str(a.get("JobID", "")).startswith(GPU_PREFIX)]
+        return [a["ID"] for a in ours if not str(a.get("JobID", "")).startswith(GPU_PREFIX)]
 
     # ---- lb-sched
     def post(self, path: str, body: dict, timeout: float = 10) -> dict:
@@ -535,8 +549,9 @@ class Watcher:
         except Exception as e:
             log(f"Nomad: {e}")
             allocs = None                      # unknown: keep whatever we did last time
-        pids = job_pids(allocs) if allocs else set()
-        o, src = observe(self.cfg, self.cpu, pids)
+        pids = job_pids(allocs) if allocs else set()            # CPU jobs: paused for the user
+        gpids = job_pids(self.gpu_allocs) if self.gpu_allocs else set()   # GPU jobs: never paused
+        o, src = observe(self.cfg, self.cpu, pids | gpids)
         fake = read_fake()
         if fake:
             apply_fake(o, fake)
@@ -559,6 +574,7 @@ class Watcher:
         if d.action == "preempt" and now - self.last_preempt_try >= self.cfg["report_s"]:
             self.last_preempt_try = now
             self.preempt(allocs or [], pids, d.reason)
+        self.gpu_tick(now, o, gpids)
         if not have_jobs:
             self.paused_pids = set()
         self.first = False
@@ -567,9 +583,25 @@ class Watcher:
         self.report(now, d, o, src, allocs or [], bool(fake))
         return d
 
-    def preempt(self, allocs: list[str], pids: set[int], reason: str) -> None:
+    def gpu_tick(self, now: float, o: Obs, gpids: set[int]) -> None:
+        """GPU jobs ignore the keyboard. They're requeued only when the GPU is wanted
+        by someone else (a CUDA process that isn't ours) or the machine is unfit."""
+        ok, why = self.policy.gpu_ok(o)
+        self.gpu_state = (ok, why)
+        if ok or not self.gpu_allocs:
+            self.gpu_pressure_since = None
+            return
+        if self.gpu_pressure_since is None:
+            self.gpu_pressure_since = now
+        limit = self.cfg["gpu_preempt_s"] if o.gpu else self.cfg["heavy_for_s"]
+        if now - self.gpu_pressure_since >= limit and now - self.last_preempt_try >= self.cfg["report_s"]:
+            self.last_preempt_try = now
+            self.preempt(self.gpu_allocs, gpids, why, which="gpu")
+            self.gpu_pressure_since = None
+
+    def preempt(self, allocs: list[str], pids: set[int], reason: str, which: str = "cpu") -> None:
         try:
-            res = self.post(f"/daily/{self.node}/preempt", {"reason": reason})
+            res = self.post(f"/daily/{self.node}/preempt", {"reason": reason, "which": which})
         except Exception as e:
             log(f"preempt: lb-sched unreachable ({e}); jobs stay paused, retrying")
             return
@@ -584,11 +616,12 @@ class Watcher:
         if left:
             signal_all(left, signal.SIGKILL)
             log(f"preempt: killed {len(left)} leftover processes")
-        self.paused_pids = set()
-        self.policy.preempted()
+        if which != "gpu":
+            self.paused_pids = set()
+            self.policy.preempted()
 
     def report(self, now: float, d: Decision, o: Obs, src: str, allocs: list[str], fake: bool) -> None:
-        key = (d.state, d.available)
+        key = (d.state, d.available, self.gpu_state[0])
         if key == self.last_sent and now - self.last_report < self.cfg["report_s"]:
             return
         body = {"state": d.state, "available": d.available, "reason": d.reason,
@@ -596,6 +629,7 @@ class Watcher:
                 "mem_free_gb": o.mem_free_gb, "disk_free_gb": o.disk_free_gb, "gpu": o.gpu,
                 "on_ac": o.on_ac, "jobs": allocs, "fake": fake, "os": platform.system().lower(),
                 "gpu_stats": gpu_stats(), "load1": round(os.getloadavg()[0], 2),
+                "gpu_ok": self.gpu_state[0], "gpu_why": self.gpu_state[1], "gpu_jobs": self.gpu_allocs,
                 "paused_s": round(now - self.policy.paused_since) if self.policy.paused else None}
         try:
             self.post(f"/daily/{self.node}", body)
