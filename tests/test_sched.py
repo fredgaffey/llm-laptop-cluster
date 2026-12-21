@@ -251,3 +251,31 @@ class SpeedsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FairShareTest(unittest.TestCase):
+    """Equal priority: the owner who has used least recently goes first;
+    priority still beats fair share."""
+
+    def nodes(self, slots=2):
+        return [Node("n1", cpu_free=1000 * slots, mem_free=8000, cpu_total=1000 * slots, mem_total=8000)]
+
+    def test_light_owner_goes_before_heavy(self):
+        q = [Job("heavy-1", "k", owner="heavy", submitted=1, est_s=60),
+             Job("light-1", "k", owner="light", submitted=2, est_s=60)]
+        d = plan(q, self.nodes(1), History(), 0.0, usage={"heavy": 36000.0, "light": 0.0})
+        placed = [x.job for x in d if x.node]
+        self.assertEqual(placed, ["light-1"])
+
+    def test_one_owner_cannot_take_every_slot_in_a_pass(self):
+        q = [Job(f"a{i}", "k", owner="a", submitted=i, est_s=60) for i in range(4)]
+        q += [Job("b0", "k", owner="b", submitted=10, est_s=60)]
+        d = plan(q, self.nodes(2), History(), 0.0, usage={})
+        placed = {x.job for x in d if x.node}
+        self.assertIn("b0", placed)          # b gets one of the two slots despite submitting last
+
+    def test_priority_beats_fair_share(self):
+        q = [Job("heavy-urgent", "k", owner="heavy", priority=5, submitted=2, est_s=60),
+             Job("light", "k", owner="light", submitted=1, est_s=60)]
+        d = plan(q, self.nodes(1), History(), 0.0, usage={"heavy": 1e6})
+        self.assertEqual([x.job for x in d if x.node], ["heavy-urgent"])

@@ -35,10 +35,10 @@ import argparse
 import base64
 import json
 import os
-import socket
 import re
 import secrets
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -139,6 +139,20 @@ def local_origin() -> str:
 
 
 # ---------------------------------------------------------------- job
+def default_owner() -> str:
+    """Fair-share owner: $LB_OWNER, else the git repo this runs in, else the host."""
+    if os.environ.get("LB_OWNER"):
+        return os.environ["LB_OWNER"]
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        if top:
+            return os.path.basename(top)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return socket.gethostname().split(".")[0]
+
+
 def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, mem: int = 1024,
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
               held: dict[str, int] | None = None, job_id: str | None = None,
@@ -209,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--needs", action="append", default=[], metavar="KEY:BYTES")
     ap.add_argument("--cpu", type=int, default=1000)
     ap.add_argument("--mem", type=int, default=1024)
+    ap.add_argument("--owner", help="who this is for, for fair share "
+                    "(default: $LB_OWNER, else this git repo's name, else the hostname)")
     ap.add_argument("--no-cpu-limit", action="store_true",
                     help="don't cap the job at --cpu cores (default: capped)")
     ap.add_argument("--gpu", action="store_true")
@@ -250,7 +266,8 @@ def main(argv: list[str] | None = None) -> int:
             "mem": args.mem, "gpu": args.gpu, "priority": args.priority, "est_s": args.est,
             "origin": origin, "battery_ok": args.battery_ok, "inputs": sizes,
             "input_nodes": holders, "needs": needs,
-            "cpu_limit": None if args.no_cpu_limit else "cores"}
+            "cpu_limit": None if args.no_cpu_limit else "cores",
+            "owner": args.owner or default_owner()}
     if args.dry_run:
         print(json.dumps(spec, indent=2))
         return 0

@@ -76,6 +76,7 @@ class Job:
     input_nodes: dict[str, set[str]] = dataclasses.field(default_factory=dict)  # path -> nodes with it
     needs: dict[str, int] = dataclasses.field(default_factory=dict)    # cache key -> bytes
     avoid: set[str] = dataclasses.field(default_factory=set)   # laptops it already failed on
+    owner: str = ""                        # which agent/project: fair share between owners
 
 
 def eligible(job: Job, node: Node) -> bool:
@@ -207,9 +208,11 @@ class Decision:
 
 
 def plan(queue: list[Job], nodes: list[Node], hist: History, now: float,
-         speeds: dict[str, float] | None = None) -> list[Decision]:
+         speeds: dict[str, float] | None = None,
+         usage: dict[str, float] | None = None) -> list[Decision]:
     """One scheduling pass. Returns a decision per queued job, highest priority
-    first, then oldest.
+    first; within a priority, the owner who has used least recently goes first
+    (fair share; `usage` is recent core-seconds per owner), then oldest.
 
     Each job goes to the laptop where it would finish earliest. If that laptop
     is free now, the job is dispatched; if not, the job waits for it and is
@@ -224,7 +227,13 @@ def plan(queue: list[Job], nodes: list[Node], hist: History, now: float,
         held=list(n.held), cached=set(n.cached)) for n in nodes]
     by_name = {n.name: n for n in nodes}
     out = []
-    for job in sorted(queue, key=lambda j: (-j.priority, j.submitted, j.id)):
+    used = dict(usage or {})
+    remaining = list(queue)
+    while remaining:
+        # Pick the next job each time: every job placed charges its owner, so one
+        # owner's 100 queued jobs don't take every free slot in a single pass.
+        job = min(remaining, key=lambda j: (-j.priority, used.get(j.owner, 0.0), j.submitted, j.id))
+        remaining.remove(job)
         ests = estimates(job, nodes, hist, now, speeds)
         if not ests or ests[0].finish == float("inf"):
             out.append(Decision(job.id, None, ests[0] if ests else None, options=ests))
@@ -232,6 +241,7 @@ def plan(queue: list[Job], nodes: list[Node], hist: History, now: float,
         best = ests[0]
         n = by_name[best.node]
         dur = best.transfer + best.run
+        used[job.owner] = used.get(job.owner, 0.0) + max(job.cpu / CPU_PER_CORE, 1.0) * dur
         if best.wait == 0.0:
             n.cpu_free -= job.cpu
             n.mem_free -= job.mem
@@ -339,7 +349,7 @@ CREATE TABLE IF NOT EXISTS jobs(
   node TEXT, nomad_id TEXT, alloc_id TEXT, attempts INT DEFAULT 0, tried TEXT DEFAULT '[]',
   dispatched REAL, started REAL, finished REAL, run_s REAL, exit_code INT,
   estimate TEXT, estimates TEXT, held_for TEXT, error TEXT,
-  stdout_tail TEXT, stderr_tail TEXT, updated REAL, cpu_limit TEXT DEFAULT 'cores');
+  stdout_tail TEXT, stderr_tail TEXT, updated REAL, cpu_limit TEXT DEFAULT 'cores', owner TEXT);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 CREATE TABLE IF NOT EXISTS history(
   kind TEXT, node TEXT, run_s REAL, n INT, updated REAL, PRIMARY KEY(kind, node));
@@ -429,7 +439,8 @@ def job_from_row(r) -> Job:
                origin=r["origin"] or "", battery_ok=bool(r["battery_ok"]),
                inputs=json.loads(r["inputs"] or "{}"),
                input_nodes={k: set(v) for k, v in json.loads(r["input_nodes"] or "{}").items()},
-               needs=json.loads(r["needs"] or "{}"))
+               needs=json.loads(r["needs"] or "{}"),
+               owner=(r["owner"] if "owner" in r.keys() else None) or r["submitter"] or "")
 
 
 def est_dict(e: Estimate | None) -> dict | None:
@@ -481,6 +492,8 @@ class Scheduler:
             cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
             if "cpu_limit" not in cols:
                 c.execute("ALTER TABLE jobs ADD COLUMN cpu_limit TEXT DEFAULT 'cores'")
+            if "owner" not in cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN owner TEXT")
 
     # ---------------------------------------------------------------- db
     def db(self) -> sqlite3.Connection:
@@ -520,6 +533,26 @@ class Scheduler:
         return out
 
     # ---------------------------------------------------------------- jobs
+    def usage(self, now: float, half_life: float = 3600.0) -> dict[str, float]:
+        """Recent CPU use per owner, in core-seconds: finished jobs decay by half
+        every `half_life`; running jobs count fully so far. Fair share orders
+        jobs of equal priority by this (least first)."""
+        out: dict[str, float] = {}
+        rows = self.db().execute(
+            "SELECT owner, submitter, cpu, started, finished, run_s, state FROM jobs "
+            "WHERE started IS NOT NULL AND (finished IS NULL OR finished > ?)",
+            (now - 8 * half_life,)).fetchall()
+        for r in rows:
+            who = r["owner"] or r["submitter"] or ""
+            cores = max((r["cpu"] or 1000) / CPU_PER_CORE, 1.0)
+            if r["finished"]:
+                secs = r["run_s"] or max(r["finished"] - r["started"], 0.0)
+                w = 0.5 ** (max(now - r["finished"], 0.0) / half_life)
+            else:
+                secs, w = max(now - r["started"], 0.0), 1.0
+            out[who] = out.get(who, 0.0) + cores * secs * w
+        return out
+
     def enqueue(self, spec: dict, submitter: str) -> dict:
         cmd = spec.get("command")
         if isinstance(cmd, str):
@@ -553,7 +586,8 @@ class Scheduler:
                    submitter=submitter, command=json.dumps(cmd), inputs=json.dumps(sizes("inputs")),
                    input_nodes=json.dumps({str(k): sorted(map(str, v)) for k, v in (spec.get("input_nodes") or {}).items()}),
                    needs=json.dumps(sizes("needs")), updated=time.time(),
-                   cpu_limit="cores" if spec.get("cpu_limit", "cores") == "cores" else "none")
+                   cpu_limit="cores" if spec.get("cpu_limit", "cores") == "cores" else "none",
+                   owner=str(spec.get("owner") or submitter)[:64])
         self.db().execute(f"INSERT INTO jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                           list(row.values()))
         log("queued", job_id, "kind", kind, "prio", row["priority"], "by", submitter)
@@ -606,7 +640,7 @@ class Scheduler:
             if any(eligible(j, n) for n in nodes if n.name not in tried):
                 j.avoid = tried
             queue.append(j)
-        decisions = plan(queue, nodes, self.history(), now, self.speeds)
+        decisions = plan(queue, nodes, self.history(), now, self.speeds, self.usage(now))
         self.note_starved(decisions, rows, now)
         for d in decisions:
             r = rows[d.job]
