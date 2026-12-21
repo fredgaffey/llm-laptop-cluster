@@ -4,7 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Laptop cluster</title>
+<link rel="manifest" href="/pwa/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/pwa/apple-touch-icon.png">
+<link rel="icon" href="/pwa/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Laptops">
+<meta name="theme-color" content="#151515">
 <style>
+  .alert { border-radius: 10px; padding: 12px 14px; margin: 0 0 10px; font-weight: 600; line-height: 1.35;
+           border: 2px solid var(--bad); background: color-mix(in srgb, var(--bad) 14%, var(--card)); color: var(--ink); }
+  .alert.warning { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, var(--card)); }
+  .alert small { display: block; font-weight: 400; color: var(--muted); margin-top: 2px; }
+  #pushbox { font-size: 14px; color: var(--muted); margin: 0 0 14px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #pushbox button { font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line);
+                    background: var(--card); color: var(--ink); cursor: pointer; }
   :root {
     --bg: #f6f5f2; --card: #ffffff; --ink: #1d1d1b; --muted: #6b6a66; --line: #e4e2dc;
     --good: #2f7d4f; --warn: #b7791f; --bad: #c0392b; --accent: #2b59c3; --bar: #dfe6f7;
@@ -72,6 +85,8 @@
 </head>
 <body>
 <header><h1>Laptop cluster</h1><div class="sub" id="when">loading…</div></header>
+<div id="alerts" role="alert" aria-live="assertive"></div>
+<div id="pushbox"></div>
 <section style="padding-top:0"><h2>Claude usage</h2></section>
 <div class="usage">
   <div class="card" id="ucard"><div class="sub">loading usage…</div></div>
@@ -178,6 +193,9 @@ async function tick() {
     const r = await fetch("dash/data", {cache: "no-store"});
     const d = await r.json();
     const t = d.totals;
+    $("alerts").innerHTML = (d.alerts || []).map((a) =>
+      `<div class="alert ${a.level}">${a.level === "critical" ? "⚠️ " : ""}${esc(a.text)}` +
+      `<small>since ${new Date(a.since * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})}</small></div>`).join("");
     $("totals").innerHTML = [
       [t.running, "running"], [t.queued, "queued"], [t.laptops_ready + " / " + t.laptops, "laptops ready"],
       [t.cores_booked + " / " + t.cores, "cores booked"], [t.done_1h, "done (1 h)"], [t.failed_1h, "failed (1 h)"]
@@ -339,6 +357,52 @@ async function logTick() {
 }
 $("uplan").addEventListener("toggle", planTick);
 $("ulog").addEventListener("toggle", logTick);
+// ---------------------------------------------------------------- phone app + alerts
+const HTTPS_URL = "https://wombat.taile532f2.ts.net/dash";
+function b64uToBytes(s) {
+  const p = "=".repeat((4 - s.length % 4) % 4), b = atob((s + p).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(b, (c) => c.charCodeAt(0));
+}
+async function pushSetup() {
+  const box = $("pushbox");
+  if (location.protocol !== "https:") {
+    box.innerHTML = `Phone app and alerts: open <a href="${HTTPS_URL}">${HTTPS_URL}</a>`;
+    return;
+  }
+  if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+    const ios = /iPhone|iPad/.test(navigator.userAgent);
+    box.textContent = ios ? "For alerts on iPhone: tap Share → Add to Home Screen, then open it from there."
+                          : "This browser can't do push alerts.";
+    return;
+  }
+  const reg = await navigator.serviceWorker.register("/sw.js", {scope: "/"});
+  const sub = await reg.pushManager.getSubscription();
+  const draw = (on) => {
+    box.innerHTML = on
+      ? `🔔 Alerts are on for this device. <button id="ptest">Send a test</button>`
+      : `<button id="pon">🔔 Turn on alerts</button> a pop-up when a laptop goes down, runs on battery or overheats`;
+    if (on) $("ptest").onclick = async () => {
+      const r = await (await fetch("/push/test", {method: "POST", body: "{}"})).json();
+      $("ptest").textContent = r.sent ? "Sent ✓" : "Not sent (try turning alerts on again)";
+    };
+    else $("pon").onclick = enable;
+  };
+  async function enable() {
+    try {
+      if (await Notification.requestPermission() !== "granted") { box.textContent = "Notifications are blocked in settings."; return; }
+      const key = (await (await fetch("/push/key")).json()).key;
+      const s = await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: b64uToBytes(key)});
+      const label = (navigator.userAgent.match(/iPhone|iPad|Android|Mac|Windows|Linux/) || ["device"])[0];
+      const r = await fetch("/push/subscribe", {method: "POST", body: JSON.stringify({subscription: s.toJSON(), label})});
+      if (!r.ok) throw new Error((await r.json()).error);
+      draw(true);
+    } catch (e) { box.textContent = "Couldn't turn on alerts: " + e.message; }
+  }
+  if (sub) fetch("/push/subscribe", {method: "POST", body: JSON.stringify({subscription: sub.toJSON()})});
+  draw(!!sub);
+}
+pushSetup();
+
 tick(); setInterval(tick, 5000);
 usageTick(); setInterval(usageTick, 30000);
 </script>

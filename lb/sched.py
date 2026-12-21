@@ -451,6 +451,12 @@ CREATE TABLE IF NOT EXISTS leases(
   owner_state TEXT, decision TEXT, decision_why TEXT, baseline INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS daily(
   node TEXT PRIMARY KEY, state TEXT, available INT, reason TEXT, report TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS push_subs(
+  endpoint TEXT PRIMARY KEY, label TEXT, created REAL, last_ok REAL, fails INT DEFAULT 0);
+CREATE TABLE IF NOT EXISTS alert_state(
+  key TEXT PRIMARY KEY, text TEXT, level TEXT, first REAL, last_push REAL, cleared REAL);
+CREATE TABLE IF NOT EXISTS seen(
+  node TEXT PRIMARY KEY, role TEXT, last_seen REAL);
 CREATE TABLE IF NOT EXISTS maint(
   id INTEGER PRIMARY KEY AUTOINCREMENT, node TEXT, task TEXT, due REAL, lead_s REAL,
   every_s REAL, state TEXT, note TEXT, created REAL, updated REAL, done_at REAL);
@@ -790,6 +796,7 @@ class Scheduler:
         with self.lock:
             self.nodes = nodes
             self.all_nodes = all_nodes
+        self.note_seen(all_nodes, now)
         rows = {r["id"]: r for r in self.db().execute("SELECT * FROM jobs WHERE state='queued'")}
         if not rows:
             self.starved = []
@@ -1112,6 +1119,12 @@ class Scheduler:
             if t - last_expire > 600:
                 self.expire_logs(t)
                 last_expire = t
+            if t - getattr(self, "_last_alert", 0) > 30:
+                self._last_alert = t
+                try:
+                    self.alert_tick(t)
+                except Exception as e:
+                    log("alert tick failed:", repr(e))
             time.sleep(max(0.5, LOOP_S - (time.time() - t)))
 
 
@@ -1611,6 +1624,117 @@ class Scheduler:
                          "note": "live while running (send X-Nomad-Token); tails kept here once finished"}
         return d
 
+    # ------------------------------------------------------------ alerts
+    DOWN_AFTER_S = 5 * 60        # a closet laptop missing this long = down
+    FORGET_AFTER_S = 14 * 86400  # gone two weeks: retired, stop alerting
+
+    def note_seen(self, nodes: list[Node], now: float) -> None:
+        c = self.db()
+        for n in nodes:
+            c.execute("INSERT INTO seen(node, role, last_seen) VALUES (?,?,?) ON CONFLICT(node) "
+                      "DO UPDATE SET role=excluded.role, last_seen=excluded.last_seen", (n.name, n.role, now))
+        c.commit()
+
+    def alerts(self, now: float | None = None) -> list[dict]:
+        """Things Fred must fix by hand: a closet laptop down, on battery (charger
+        out), battery low, or overheating. The Mac and deb going away is normal."""
+        now = now or time.time()
+        out = []
+        in_maint = set(self.maint_nodes())
+        for r in self.db().execute("SELECT * FROM seen WHERE role != 'daily' ORDER BY node"):
+            gone = now - r["last_seen"]
+            if self.DOWN_AFTER_S < gone < self.FORGET_AFTER_S and r["node"] not in in_maint:
+                out.append({"node": r["node"], "level": "critical", "since": r["last_seen"], "kind": "down",
+                            "text": f"{r['node']} is DOWN: not seen for {fmt_s(gone)}. Check its screen and "
+                                    "charger; hold power 10 s if frozen."})
+        with self.lock:
+            roles = {n.name: n.role for n in self.all_nodes}
+        for name, hw in sorted(self.hw.items()):
+            if roles.get(name) == "daily" or name not in roles or now - hw.get("at", 0) > 600:
+                continue
+            if hw.get("on_ac") is False:
+                b = hw.get("battery")
+                out.append({"node": name, "level": "critical" if (b or 0) < 30 else "warning", "kind": "battery",
+                            "since": hw["at"], "text": f"{name} is ON BATTERY ({b}%): its charger is out or loose."
+                                                      + (" It will die soon." if (b or 0) < 30 else "")})
+            if (hw.get("temp_c") or 0) >= 95:
+                out.append({"node": name, "level": "warning", "kind": "hot", "since": hw["at"],
+                            "text": f"{name} is very hot ({hw['temp_c']} C): check its vents are clear."})
+            if hw.get("disk_free_gb") is not None and hw["disk_free_gb"] < 20:
+                out.append({"node": name, "level": "warning", "kind": "disk", "since": hw["at"],
+                            "text": f"{name} disk nearly full ({hw['disk_free_gb']:.0f} GB free)."})
+        return out
+
+    REPUSH_S = 3600              # still broken: remind every hour
+
+    def vapid(self):
+        if getattr(self, "_vapid", None) is None:
+            from lb import push
+            self._vapid = push.Vapid(os.path.join(self.state_dir, "vapid.pem"),
+                                     os.environ.get("LB_PUSH_SUBJECT", "https://wombat.taile532f2.ts.net/dash"))
+        return self._vapid
+
+    def push_all(self, reason: str) -> int:
+        """Wake every subscribed phone; the service worker fetches /alerts itself."""
+        c = self.db()
+        sent = 0
+        for r in c.execute("SELECT endpoint FROM push_subs").fetchall():
+            code = self.vapid().send(r["endpoint"])
+            if code in (200, 201, 202):
+                sent += 1
+                c.execute("UPDATE push_subs SET last_ok=?, fails=0 WHERE endpoint=?", (time.time(), r["endpoint"]))
+            elif code in (404, 410):          # unsubscribed / app removed
+                c.execute("DELETE FROM push_subs WHERE endpoint=?", (r["endpoint"],))
+            else:
+                c.execute("UPDATE push_subs SET fails=fails+1 WHERE endpoint=?", (r["endpoint"],))
+                log("push failed", code, r["endpoint"][:60])
+        c.commit()
+        log("push:", reason, "->", sent, "devices")
+        return sent
+
+    def alert_tick(self, now: float) -> None:
+        """New alert, an hour-old one still open, or one cleared: push to phones."""
+        c = self.db()
+        cur = {f"{a['node']}:{a['kind']}": a for a in self.alerts(now)}
+        old = {r["key"]: r for r in c.execute("SELECT * FROM alert_state WHERE cleared IS NULL")}
+        why = []
+        for k, a in cur.items():
+            r = old.get(k)
+            if r is None:
+                c.execute("INSERT OR REPLACE INTO alert_state VALUES (?,?,?,?,?,NULL)",
+                          (k, a["text"], a["level"], now, now))
+                why.append("new " + k)
+                log("ALERT", a["text"])
+            elif now - (r["last_push"] or 0) > self.REPUSH_S:
+                c.execute("UPDATE alert_state SET last_push=?, text=? WHERE key=?", (now, a["text"], k))
+                why.append("still " + k)
+        for k in old:
+            if k not in cur:
+                c.execute("UPDATE alert_state SET cleared=? WHERE key=?", (now, k))
+                why.append("cleared " + k)
+                log("alert cleared", k)
+        c.commit()
+        if why:
+            self.push_all(", ".join(why))
+
+    def alerts_view(self) -> dict:
+        now = time.time()
+        recent = [dict(r) for r in self.db().execute(
+            "SELECT * FROM alert_state WHERE cleared > ? ORDER BY cleared DESC LIMIT 10", (now - 6 * 3600,))]
+        return {"alerts": self.alerts(now), "cleared": recent, "now": now}
+
+    def push_subscribe(self, body: dict) -> dict:
+        from lb import push
+        sub = body.get("subscription") or body
+        ep = str(sub.get("endpoint") or "")
+        if not push.allowed_endpoint(ep) or len(ep) > 1000:
+            raise ValueError("not a browser push endpoint")
+        self.db().execute("INSERT INTO push_subs(endpoint, label, created) VALUES (?,?,?) ON CONFLICT(endpoint) "
+                          "DO UPDATE SET label=COALESCE(NULLIF(excluded.label, ''), label)",
+                          (ep, str(body.get("label") or "")[:80], time.time()))
+        self.db().commit()
+        return {"ok": True, "devices": self.db().execute("SELECT COUNT(*) FROM push_subs").fetchone()[0]}
+
     HW_FIELDS = {"load1": float, "temp_c": int, "battery": int, "on_ac": bool,
                  "mem_avail_gb": float, "disk_free_gb": float}
 
@@ -1679,7 +1803,7 @@ class Scheduler:
         by = {r["state"]: r["c"] for r in hour}
         compute = [n for n in nodes if n.get("role") != "daily"]
         return {"now": now, "nodes": nodes, "active": active, "recent": recent,
-                "leases": self.leases_view(),
+                "leases": self.leases_view(), "alerts": self.alerts(now),
                 "totals": {"running": sum(1 for j in active if j["state"] == "running"),
                            "queued": sum(1 for j in active if j["state"] != "running"),
                            "laptops": len(compute), "laptops_ready": sum(1 for n in compute if n.get("in_pool")),
@@ -1787,6 +1911,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(200, json.loads(r.read()))
             except Exception as e:
                 return self.send(502, {"error": f"lb-ledger not answering: {e}"})
+        if method == "GET" and parts == ["alerts"]:
+            return self.send(200, self.server.sched.alerts_view())
+        if method == "GET" and parts == ["push", "key"]:
+            return self.send(200, {"key": self.server.sched.vapid().public})
+        if method == "POST" and parts in (["push", "subscribe"], ["push", "test"]):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 4000:
+                return self.send(413, {"error": "too big"})
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+                if parts[1] == "test":
+                    return self.send(200, {"sent": self.server.sched.push_all("test from dashboard")})
+                return self.send(200, self.server.sched.push_subscribe(body))
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
+        if method == "GET" and (parts == ["sw.js"] or (len(parts) == 2 and parts[0] == "pwa")):
+            name = "sw.js" if parts == ["sw.js"] else parts[1]
+            types = {".js": "text/javascript", ".png": "image/png", ".webmanifest": "application/manifest+json"}
+            ext = os.path.splitext(name)[1]
+            d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pwa")
+            if ext not in types or "/" in name or name.startswith(".") or not os.path.exists(os.path.join(d, name)):
+                return self.send(404, {"error": "not found"})
+            raw = open(os.path.join(d, name), "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", types[ext])
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if method == "GET" and parts == ["dash", "data"]:
             return self.send(200, self.server.sched.dash_data())
         if method == "POST" and len(parts) == 2 and parts[0] == "hw":

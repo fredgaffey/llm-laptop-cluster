@@ -491,3 +491,55 @@ class GpuTest(DailyTest):
         g = self.s.enqueue({"command": ["train"], "est_s": 60, "gpu": True}, "t")["id"]
         self.s.step()
         self.assertEqual(self.row(g)["state"], "queued")
+
+
+class AlertTest(ServiceTest):
+    def test_laptop_down_battery_and_push(self):
+        import time as _t
+        self.s.step()
+        names = [n.name for n in self.s.all_nodes]
+        self.assertEqual(self.s.alerts(), [])
+        # a laptop vanished 10 minutes ago
+        self.s.db().execute("INSERT INTO seen VALUES ('koala','compute',?)", (_t.time() - 600,))
+        self.s.db().commit()
+        a = self.s.alerts()
+        self.assertEqual([(x["node"], x["kind"], x["level"]) for x in a], [("koala", "down", "critical")])
+        # on battery (charger out) is an alert too
+        self.s.put_hw(names[0], {"on_ac": False, "battery": 20, "temp_c": 50})
+        kinds = {(x["node"], x["kind"]) for x in self.s.alerts()}
+        self.assertIn((names[0], "battery"), kinds)
+        # pushes: once when new, not again within the hour, once when cleared
+        sent = []
+        self.s.push_all = lambda why: sent.append(why) or 1
+        self.s.alert_tick(_t.time())
+        self.s.alert_tick(_t.time())
+        self.assertEqual(len(sent), 1)
+        self.s.db().execute("UPDATE seen SET last_seen=? WHERE node='koala'", (_t.time(),))
+        self.s.put_hw(names[0], {"on_ac": True, "battery": 80})
+        self.s.alert_tick(_t.time())
+        self.assertEqual(len(sent), 2)
+        self.assertIn("cleared koala:down", sent[1])
+
+    def test_push_subscribe_only_browser_push_services(self):
+        with self.assertRaises(ValueError):
+            self.s.push_subscribe({"subscription": {"endpoint": "http://169.254.169.254/latest"}})
+        r = self.s.push_subscribe({"subscription": {"endpoint": "https://web.push.apple.com/QAbc"}, "label": "iPhone"})
+        self.assertEqual(r["devices"], 1)
+        self.s.push_subscribe({"subscription": {"endpoint": "https://web.push.apple.com/QAbc"}})
+        self.assertEqual(self.s.db().execute("SELECT label FROM push_subs").fetchone()[0], "iPhone")
+
+    def test_vapid_jwt_verifies(self):
+        from lb import push
+        if push.ec is None:
+            self.skipTest("python cryptography not installed here (it is on wombat)")
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        import base64
+        v = push.Vapid(os.path.join(self.tmp.name, "v.pem"), "https://example.invalid/")
+        tok = v.jwt("https://web.push.apple.com/abc")
+        h, b, sig = tok.split(".")
+        raw = base64.urlsafe_b64decode(sig + "==")
+        der = encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+        v.key.public_key().verify(der, f"{h}.{b}".encode(), ec.ECDSA(hashes.SHA256()))
+        self.assertEqual(push.Vapid(os.path.join(self.tmp.name, "v.pem"), "x").public, v.public)  # key persists
