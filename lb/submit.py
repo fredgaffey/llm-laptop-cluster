@@ -250,12 +250,16 @@ start_fresh() {
     setsid "$@" >"$S/out" 2>"$S/err" </dev/null & c=$!; echo "$c" >"$S/pid"
   else "$@" & c=$!; fi
 }
+# Freezing is possible here: give the job room past its --mem (1.5x) so one fast
+# allocation can't jump from "freeze it" straight to "kill it" between two checks
+# (flex jobs on emu/wombat did, Dec 2026). The freeze still happens at --mem.
+[ -n "$S" ] && setlim MemoryMax=$(( @MEM@ * 3 / 2 + 512 ))M
 [ "$mode" = fresh ] && start_fresh "$@"
 tails() { [ -n "$S" ] || return 0
   tail -c +$((o + 1)) -F --pid="$c" "$S/out" 2>/dev/null & t1=$!
   tail -c +$((e + 1)) -F --pid="$c" "$S/err" 2>/dev/null >&2 & t2=$!; }
 tails
-( seen=; while kill -0 "$c" 2>/dev/null; do sleep 1
+( seen=; while kill -0 "$c" 2>/dev/null; do sleep 0.5
     if [ "$(anon)" -gt $(( @MEM@ * 1048576 )) ] && can_snap; then
       # Over its --mem: freeze it to disk before the hard limit kills it. criu runs in
       # this scope, so lift the limits while it works.
