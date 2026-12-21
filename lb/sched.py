@@ -387,6 +387,8 @@ LOOP_S = 5.0
 FOREIGN_END_S = 600.0          # a Nomad job we didn't place: assume it ends in this long
 PENDING_TIMEOUT_S = 180.0      # sent to Nomad but not placed by then: take it back, try elsewhere
 MAX_ATTEMPTS = 2               # infra failures: first try + one retry on a different laptop
+LOAD_EVERY_S = 60              # load history: one sample per laptop a minute ...
+LOAD_KEEP_S = 90 * 86400       # ... kept 90 days (~1M small rows)
 EXIT_PAUSED = 76                # lb.submit's guard froze the job to disk (CRIU) for memory: resume it
 PAUSE_MARK = "lb: paused for memory"
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
@@ -476,6 +478,10 @@ CREATE TABLE IF NOT EXISTS push_subs(
   endpoint TEXT PRIMARY KEY, label TEXT, created REAL, last_ok REAL, fails INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS alert_state(
   key TEXT PRIMARY KEY, text TEXT, level TEXT, first REAL, last_push REAL, cleared REAL);
+CREATE TABLE IF NOT EXISTS load_samples(
+  ts REAL, node TEXT, role TEXT, up INT, cores INT, cpu_used REAL, cpu_booked REAL,
+  mem_total REAL, mem_used REAL, mem_booked REAL, jobs INT, temp_c INT);
+CREATE INDEX IF NOT EXISTS load_samples_ts ON load_samples(ts);
 CREATE TABLE IF NOT EXISTS seen(
   node TEXT PRIMARY KEY, role TEXT, last_seen REAL);
 CREATE TABLE IF NOT EXISTS maint(
@@ -1241,6 +1247,12 @@ class Scheduler:
             if t - last_expire > 600:
                 self.expire_logs(t)
                 last_expire = t
+            if t - getattr(self, "_last_load", 0) >= LOAD_EVERY_S:
+                self._last_load = t
+                try:
+                    self.load_tick(t)
+                except Exception as e:
+                    log("load tick failed:", repr(e))
             if t - getattr(self, "_last_alert", 0) > 30:
                 self._last_alert = t
                 try:
@@ -1839,6 +1851,51 @@ class Scheduler:
         log("push:", reason, "->", sent, "devices")
         return sent
 
+    def load_tick(self, now: float) -> None:
+        """One row per laptop a minute: real use (load average, memory in use) next to
+        what the scheduler has booked on it, for the load history."""
+        rows = []
+        for n in self.dash_data()["nodes"]:
+            hw = n.get("hw") or {}
+            cores = n.get("cores") or 0
+            booked = (n["cpu_total"] - n["cpu_free"]) / n["cpu_total"] * cores if n.get("cpu_total") else 0.0
+            used = min(float(hw["load1"]), cores) if hw.get("load1") is not None and cores else None
+            mt = hw.get("mem_total_gb")
+            mu = (mt - hw["mem_avail_gb"]) * 1024 if mt and hw.get("mem_avail_gb") is not None else None
+            rows.append((now, n["name"], n.get("role") or "", 0 if n.get("down") else 1, cores, used,
+                         round(booked, 2), (mt * 1024 if mt else n.get("mem_total")) or None, mu,
+                         (n["mem_total"] - n["mem_free"]) if n.get("mem_total") else 0,
+                         len(n.get("jobs") or []), hw.get("temp_c")))
+        c = self.db()
+        c.executemany("INSERT INTO load_samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        if int(now) % 3600 < LOAD_EVERY_S:
+            c.execute("DELETE FROM load_samples WHERE ts < ?", (now - LOAD_KEEP_S,))
+        c.commit()
+
+    def load_history(self, since: float, step: int) -> dict:
+        """Averages per time bucket, per laptop, and for the compute laptops together."""
+        step = max(60, int(step))
+        cur = self.db().execute(
+            "SELECT CAST(ts / ? AS INT) * ? AS b, node, MAX(role), AVG(up), MAX(cores), AVG(cpu_used), "
+            "AVG(cpu_booked), MAX(mem_total), AVG(mem_used), AVG(mem_booked), AVG(jobs), MAX(temp_c) "
+            "FROM load_samples WHERE ts >= ? GROUP BY b, node ORDER BY b", (step, step, since))
+        nodes: dict[str, list] = {}
+        cl: dict[int, list] = {}
+        for b, node, role, up, cores, cu, cb, mt, mu, mb, jobs, temp in cur:
+            r1 = lambda v: None if v is None else round(v, 2)
+            nodes.setdefault(node, []).append([b, r1(up), cores, r1(cu), r1(cb), r1(mt), r1(mu), r1(mb), r1(jobs), temp])
+            if role != "daily":
+                t = cl.setdefault(b, [b, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0])
+                if up and up > 0.5:
+                    t[1] += cu or 0; t[2] += cb or 0; t[3] += cores or 0
+                    t[4] += mu or 0; t[5] += mb or 0; t[6] += mt or 0; t[7] += jobs or 0
+        return {"step": step, "cols_node": ["t", "up", "cores", "cpu_used", "cpu_booked", "mem_total_mb",
+                                            "mem_used_mb", "mem_booked_mb", "jobs", "temp_c"],
+                "nodes": {k: v for k, v in sorted(nodes.items())},
+                "cols_cluster": ["t", "cores_used", "cores_booked", "cores_total", "mem_used_mb",
+                                 "mem_booked_mb", "mem_total_mb", "jobs"],
+                "cluster": [[round(x, 2) if isinstance(x, float) else x for x in v] for v in cl.values()]}
+
     def alert_tick(self, now: float) -> None:
         """New alert, an hour-old one still open, or one cleared: push to phones."""
         c = self.db()
@@ -2111,6 +2168,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if method == "GET" and parts == ["load", "history"]:
+            q = urllib.parse.parse_qs(url.query)
+            hours = min(float(q.get("hours", ["24"])[0]), 24 * 90)
+            step = int(q.get("step", [max(60, int(hours * 3600 / 400))])[0])
+            return self.send(200, self.server.sched.load_history(time.time() - hours * 3600, step))
         if method == "GET" and parts == ["dash", "data"]:
             return self.send(200, self.server.sched.dash_data())
         if method == "POST" and len(parts) == 2 and parts[0] == "hw":
