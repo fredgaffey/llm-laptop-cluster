@@ -148,6 +148,21 @@
       ansible.builtin.debug:
         msg: "New password for {{ inventory_hostname }} is in setup/secrets/passwords/{{ inventory_hostname }}. Put it in your password manager, then delete that file."
 
+    # Lid shut in a cupboard: the console would keep the backlight on for ever
+    # (Ubuntu Server's default consoleblank is 0). Blank it after 60 s.
+    - name: Blank the screen after a minute (kernel setting, from next boot)
+      when: role == 'compute'
+      ansible.builtin.copy:
+        dest: /etc/default/grub.d/90-lb-consoleblank.cfg
+        content: 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT consoleblank=60"\n'
+        mode: "0644"
+      notify: update grub
+
+    - name: Blank the screen after a minute (now)
+      when: role == 'compute'
+      ansible.builtin.shell: setterm --blank 1 --term linux </dev/tty1 >/dev/tty1
+      changed_when: false
+
     - name: Dedicated compute laptops ignore the lid switch
       when: role == 'compute'
       ansible.builtin.copy:
@@ -164,6 +179,9 @@
         name: nomad
         state: restarted
         daemon_reload: true
+
+    - name: update grub
+      ansible.builtin.command: update-grub
 
 # ---------------------------------------------------------------- macOS
 - name: macOS nodes
