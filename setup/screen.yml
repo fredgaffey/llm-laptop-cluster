@@ -1,0 +1,81 @@
+# Info screen on each compute laptop's console (tty1): its name in big
+# letters, model/CPU/RAM, addresses and live status, refreshed every 15 s.
+# Login moves to tty2 (Ctrl+Alt+F2). Large console font so it reads from afar.
+#   ansible-playbook screen.yml [--limit NAME] -e @<become-vars>
+- hosts: linux
+  become: true
+  tasks:
+    - name: Only on compute laptops
+      ansible.builtin.meta: end_host
+      when: role != "compute"
+
+    - name: Screen script
+      ansible.builtin.copy:
+        src: files/lb-screen.py
+        dest: /usr/local/bin/lb-screen
+        mode: "0755"
+      notify: restart lb-screen
+
+    - name: Screen service (owns tty1)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-screen.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Laptop info screen on tty1
+          After=systemd-user-sessions.service network-online.target
+          Conflicts=getty@tty1.service
+
+          [Service]
+          ExecStart=/usr/bin/python3 /usr/local/bin/lb-screen
+          StandardInput=tty
+          StandardOutput=tty
+          TTYPath=/dev/tty1
+          TTYReset=yes
+          TTYVHangup=yes
+          Restart=always
+          RestartSec=5
+          Nice=10
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart lb-screen
+
+    - name: No login prompt on tty1 (tty2-6 still have one)
+      ansible.builtin.systemd:
+        name: getty@tty1.service
+        enabled: false
+        masked: true
+
+    - name: Large console font
+      ansible.builtin.lineinfile:
+        path: /etc/default/console-setup
+        regexp: "^{{ item.k }}="
+        line: '{{ item.k }}="{{ item.v }}"'
+      loop:
+        - { k: FONTFACE, v: Terminus }
+        - { k: FONTSIZE, v: "16x32" }
+      notify: apply console font
+
+    - name: Screen service on
+      ansible.builtin.systemd:
+        name: lb-screen.service
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: apply console font
+      ansible.builtin.command: setupcon --force --font-only
+      environment:
+        TERM: linux
+      args:
+        stdin: ""
+      ignore_errors: true
+      notify: restart lb-screen
+
+    - name: restart lb-screen
+      ansible.builtin.systemd:
+        name: lb-screen.service
+        state: restarted
+        daemon_reload: true

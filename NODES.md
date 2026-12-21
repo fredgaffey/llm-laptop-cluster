@@ -19,8 +19,8 @@ bilby, platypus, kangaroo, galah. Skip hard spellings (quokka, echidna).
 
 | Name | Hardware | OS | Role | Notes |
 |---|---|---|---|---|
-| deb | Lenovo Legion 5 16IRX9: i9-14900HX (32 threads), RTX 4070 8 GB, 32 GB RAM, 1 TB NVMe | Ubuntu 24.04 | daily + hub | Disk 100% full (2026-12-21) |
-| freds-macbook-pro | MacBook Pro | macOS | daily | |
+| deb | Lenovo Legion 5 16IRX9: i9-14900HX (32 threads), RTX 4070 8 GB, 32 GB RAM, 1 TB NVMe | Ubuntu 24.04 | daily + hub | Idle-only Nomad client (lb.idle); never while its GPU trains |
+| freds-macbook-pro | MacBook Pro, Apple M5 (10 cores), 32 GB | macOS (arm64) | daily | Idle-only Nomad client, opt-in jobs only (`--os darwin/any`); hostname freds-mac |
 
 ## Reserved
 

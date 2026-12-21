@@ -155,7 +155,7 @@
             export XDG_RUNTIME_DIR=/run/user/$(id -u)
             systemctl --user daemon-reload
             systemctl --user enable lb-idle >/dev/null 2>&1
-            {% if idle_unit.changed %}systemctl --user restart lb-idle{% else %}systemctl --user start lb-idle{% endif %}
+            systemctl --user {{ 'restart' if idle_unit.changed else 'start' }} lb-idle
             systemctl --user is-active lb-idle
           changed_when: idle_unit.changed
 

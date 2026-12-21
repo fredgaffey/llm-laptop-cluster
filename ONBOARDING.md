@@ -29,6 +29,18 @@ Plays live in `setup/`. The laptop must be on Tailscale (appears as `lb-xxxxxx`)
 password on the command line: it reads `ANSIBLE_BECOME_PASS` from the environment,
 default `password`).
 
+## Daily laptops (deb, the Mac): idle-only workers
+
+Not for new compute laptops. `role=daily` in inventory.ini, then
+`ansible-playbook nomad.yml --limit deb -e @/tmp/b.yml` (apt Nomad client, `lb-idle`
+systemd user service) or `ansible-playbook nomad.yml --limit freds-macbook-pro` (no sudo:
+Nomad binary in ~/.local/bin, launchd agents `lb.nomad` and `lb.idle`). The watcher runs
+from the repo copy (`~/random_stuff/load_balancer`), so rsync the repo to deb after
+changing lb/. No manual benchmark: the watcher runs `bench.sh 60` itself the first time
+the laptop is idle and uploads it. Thresholds: `~/.config/lb/idle.json` (DESIGN.md,
+"Daily laptops"). Logs: `journalctl --user -u lb-idle` on deb, `~/Library/Logs/lb-idle.log`
+and `lb-nomad.log` on the Mac.
+
 ## Notes
 - The scheduler (lb-sched) runs on the Nomad server laptop; re-run `setup/sched.yml`
   after changing lb/ or bench/. If the server laptop ever moves, run that play for the

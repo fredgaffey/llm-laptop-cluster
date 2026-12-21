@@ -40,6 +40,9 @@ client {
     memory = {{ daily_reserved_mem | default(8192) }}
   }
 
+  # His disk is his: lb.idle keeps >= 4 GB free; don't nag in the log at 80%.
+  gc_disk_usage_threshold = 99
+
   # Plain commands only (no Docker/QEMU/Java fingerprinting on his laptop).
   options = {
     "driver.allowlist" = "raw_exec"
