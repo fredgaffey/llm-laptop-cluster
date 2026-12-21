@@ -1,0 +1,77 @@
+# Never stay hung: koala sat dead after a kernel panic (Dec 2026) because
+# kernel.panic=0 means "hang forever". Now:
+#  - a panic reboots after 10 s; an oops or a soft/hard CPU lockup becomes a panic
+#  - the chipset's hardware watchdog (Intel iTCO_wdt, AMD sp5100_tco; softdog if
+#    neither works) is fed by systemd: if the kernel freezes so hard it can't even
+#    panic, the chip resets the laptop after 60 s
+#  - the panic message is kept (pstore -> /var/lib/systemd/pstore) to read after
+#  - the BIOS boots straight back up (nothing to press): services come back by
+#    themselves (nomad, lb-screen, ...)
+# Not panicking on hung tasks: a slow disk would then reboot a healthy laptop.
+- hosts: linux
+  become: true
+  tasks:
+    - name: Panic -> reboot; lockups and oopses -> panic
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/90-lb-panic.conf
+        content: |
+          kernel.panic = 10
+          kernel.panic_on_oops = 1
+          kernel.softlockup_panic = 1
+          kernel.hardlockup_panic = 1
+          kernel.nmi_watchdog = 1
+      register: sysctl
+    - name: Apply sysctl
+      ansible.builtin.command: sysctl --system
+      when: sysctl.changed
+
+    - name: Find a working hardware watchdog driver
+      # name the driver from the chip that is actually /dev/watchdog0 (a driver can
+      # load fine yet not own the device, e.g. iTCO_wdt on emu's AMD chip)
+      ansible.builtin.shell: |
+        for m in iTCO_wdt sp5100_tco softdog; do modprobe "$m" 2>/dev/null; [ -e /dev/watchdog0 ] && break; done
+        case "$(cat /sys/class/watchdog/watchdog0/identity 2>/dev/null)" in
+          iTCO*) echo iTCO_wdt ;; SP5100*) echo sp5100_tco ;; "Software Watchdog") echo softdog ;; *) exit 1 ;;
+        esac
+      register: wd
+      changed_when: false
+    - name: Load it at every boot (Ubuntu blacklists watchdog drivers by default)
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/lb-watchdog.conf
+        content: "{{ wd.stdout }}\n"
+    - name: Undo the blacklist for that driver
+      ansible.builtin.copy:
+        dest: /etc/modprobe.d/lb-watchdog.conf
+        content: |
+          # loaded on purpose by lb (setup/watchdog.yml)
+          install {{ wd.stdout }} /sbin/modprobe --ignore-install {{ wd.stdout }}
+
+    - name: systemd config folder
+      ansible.builtin.file:
+        path: /etc/systemd/system.conf.d
+        state: directory
+        mode: "0755"
+    - name: systemd feeds the watchdog (reset after 60 s without a feed)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system.conf.d/lb-watchdog.conf
+        content: |
+          [Manager]
+          RuntimeWatchdogSec=60s
+          RebootWatchdogSec=5min
+      register: sd
+    - name: Make systemd pick it up
+      ansible.builtin.command: systemctl daemon-reexec
+      when: sd.changed
+
+    - name: Keep panic messages across the reboot
+      ansible.builtin.systemd:
+        name: systemd-pstore
+        enabled: true
+
+    - name: Check
+      ansible.builtin.shell: |
+        echo "driver={{ wd.stdout }} state=$(cat /sys/class/watchdog/watchdog0/state) timeout=$(cat /sys/class/watchdog/watchdog0/timeout)s panic=$(sysctl -n kernel.panic)"
+      register: chk
+      changed_when: false
+    - ansible.builtin.debug:
+        msg: "{{ chk.stdout }}"

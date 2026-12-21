@@ -17,6 +17,7 @@
 - import_playbook: wired.yml         # USB Ethernet netplan (serial: 1)
 - import_playbook: libs.yml          # shared libraries / toolchains jobs expect
 - import_playbook: screen.yml        # console info screen on tty1
+- import_playbook: watchdog.yml      # panic/freeze -> automatic reboot
 - import_playbook: janitor.yml       # delete unused job leftovers and caches
 - import_playbook: criu.yml          # CRIU: freeze a job that outgrows --mem, resume with more
 - import_playbook: sched.yml         # lb-sched on the Nomad server (wombat)
