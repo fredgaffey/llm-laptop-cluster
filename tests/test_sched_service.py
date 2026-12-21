@@ -190,20 +190,6 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual((last["state"], last["exit_code"]), ("failed", 3))
         self.assertIsNone(self.s.history().get("default", "fast"))
 
-    def test_over_mem_kill_is_final_with_clear_error(self):
-        from lb.submit import OOM_MARK
-        jid = self.s.enqueue({"command": ["big"], "mem": 5000}, "tester")["id"]
-        self.s.step()
-        nid = self.row(jid)["nomad_id"]
-        self.nomad.start(nid)
-        self.nomad.end(nid, code=137)
-        msg = f"{OOM_MARK} 5000 MB; resubmit with a bigger --mem"
-        self.s.logs = lambda alloc, kind: msg + "\n" if kind == "stderr" else ""
-        self.s.step()
-        r = self.row(jid)                # 137 is normally retried elsewhere; not when --mem was the cause
-        self.assertEqual((r["state"], r["exit_code"]), ("failed", 137))
-        self.assertEqual(r["error"], "killed: used more than its --mem 5000 MB; resubmit with a bigger --mem")
-
     def test_cancel_purges_only_our_job(self):
         jid = self.s.enqueue({"command": ["sleep", "100"]}, "tester")["id"]
         self.s.step()

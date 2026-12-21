@@ -202,14 +202,12 @@ def perf_command(command: list[str]) -> list[str]:
     return ["bash", "-c", pin, "lb-perf", *command]
 
 
-OOM_MARK = "lb: killed: used more than its --mem"   # lb.sched.OOM_MARK matches
 MEM_HEADROOM_MB = 256
 
 
 def mem_limit_mb(mem: int) -> int:
-    """The cgroup MemoryMax for a --mem request: the request plus 10% (at least
-    256 MB), since Nomad's MemoryMB is what the scheduler packs by and a job at
-    its estimate shouldn't die over page cache or allocator slack."""
+    """cgroup MemoryMax for a --mem request: the request plus 10% (at least 256 MB),
+    so a job at its estimate doesn't die over page cache or allocator slack."""
     return int(mem + max(MEM_HEADROOM_MB, mem * 0.1))
 
 
@@ -243,34 +241,18 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
                "  exec nice -n \"$N\" taskpolicy -c \"$Q\" " + shlex.join(command) + "\n"
                "fi\n"
                "N=$(cat ~/.config/lb/job-nice 2>/dev/null || echo 0)\n")
-    pct = max(int(round(cpu_limit * 100)), 10) if cpu_limit else 0
-    props = (f"-p CPUQuota={pct}% " if pct else "") + (
-        f"-p MemoryMax={mem_limit_mb(mem)}M -p MemorySwapMax=0 " if mem and mem > 0 else "")
-    if props:
-        # Run the job in its own systemd user scope (fred's user manager, which
-        # lingers on the compute laptops; without one, run unconfined rather than
-        # fail). The scope gives: a hard CPU cap (CPUQuota), a hard memory cap
-        # (MemoryMax; no swap) so an over-user is OOM-killed alone, and cleanup:
-        # when the job ends or Nomad stops it, every process left in the scope
-        # (forked workers, backgrounded daemons) is killed. The scope is kept
-        # (no --collect) only if it failed, so Result=oom-kill can be read.
-        script += ("export XDG_RUNTIME_DIR=/run/user/$(id -u)\n"
-                   "if [ -S \"$XDG_RUNTIME_DIR/systemd/private\" ] && command -v systemd-run >/dev/null; then\n"
-                   "  U=lbjob-$$-$RANDOM; S=$U.scope; P=\n"
-                   "  reap() { systemctl --user kill --signal=SIGKILL \"$S\" >/dev/null 2>&1 || true; }\n"
-                   "  stop() { systemctl --user kill --signal=SIGTERM \"$S\" >/dev/null 2>&1 || true\n"
-                   "           for _ in $(seq 40); do kill -0 \"$P\" 2>/dev/null || break; sleep 0.1; done\n"
-                   "           reap; exit 143; }\n"
-                   "  trap stop TERM INT HUP\n"
-                   f"  nice -n \"$N\" systemd-run --user --scope --quiet --unit=\"$U\" {props}-- "
-                   + shlex.join(command) + " &\n"
-                   "  P=$!; rc=0; wait \"$P\" || rc=$?\n"
-                   "  if [ \"$rc\" -ne 0 ] && [ \"$(systemctl --user show -p Result --value \"$S\" 2>/dev/null)\" = oom-kill ]; then\n"
-                   f"    echo \"{OOM_MARK} {mem} MB; resubmit with a bigger --mem\" >&2\n"
-                   "    systemctl --user reset-failed \"$S\" >/dev/null 2>&1 || true\n"
-                   "  fi\n"
-                   "  reap; exit \"$rc\"\n"
-                   "fi\n")
+    # Confine the job in a systemd scope: CPU capped at the cores it asked for (so
+    # `make -j$(nproc)` can't take the whole laptop) and memory at its --mem plus
+    # headroom (an over-user is OOM-killed alone, exit 137, instead of starving
+    # its neighbours). Needs fred's systemd user manager (lingering); without it,
+    # run unconfined rather than fail.
+    props = [f"-p MemoryMax={mem_limit_mb(mem)}M", "-p MemorySwapMax=0"]
+    if cpu_limit:
+        props.insert(0, f"-p CPUQuota={max(int(round(cpu_limit * 100)), 10)}%")
+    script += ("export XDG_RUNTIME_DIR=/run/user/$(id -u)\n"
+               "if [ -S \"$XDG_RUNTIME_DIR/systemd/private\" ] && command -v systemd-run >/dev/null; then\n"
+               f"  exec nice -n \"$N\" systemd-run --user --scope --quiet --collect {' '.join(props)} -- "
+               + shlex.join(command) + "\nfi\n")
     script += "exec nice -n \"$N\" " + shlex.join(command) + "\n"
     # Nomad expands ${...} anywhere in a job's config, which mangled scripts like
     # `echo ${#HOME}`. Ship the script base64-encoded: base64 never contains "$".

@@ -42,6 +42,17 @@ class GravityTest(unittest.TestCase):
 
 
 class JobTest(unittest.TestCase):
+    def test_mem_limit_in_scope(self):
+        import base64, re as _re
+        from lb.submit import build_job, mem_limit_mb
+        for cpu_limit in (1.0, None):
+            j = build_job(name="t", command=["true"], origin="x", cpu=1000, mem=5000, cpu_limit=cpu_limit)
+            args = (j.get("Job") or j)["TaskGroups"][0]["Tasks"][0]["Config"]["args"][-1]
+            script = base64.b64decode(_re.search(r"printf %s (\S+) ", args).group(1)).decode()
+            self.assertIn("-p MemoryMax=5500M -p MemorySwapMax=0", script)
+            self.assertIn("exec nice", script)
+        self.assertEqual(mem_limit_mb(1024), 1280)
+
     def job(self, **kw):
         base = dict(name="train", command=["python3", "train.py", "--lr", "1e-3"],
                     origin="freds-macbook-pro", job_id="train-1")
@@ -89,18 +100,6 @@ class JobTest(unittest.TestCase):
         capped = decoded(self.job(cpu=4000, cpu_limit=4.0)["TaskGroups"][0]["Tasks"][0])
         self.assertIn("CPUQuota=400%", capped)
         self.assertNotIn("CPUQuota", decoded(self.job(cpu_limit=None)["TaskGroups"][0]["Tasks"][0]))
-
-    def test_mem_limit_and_cleanup_in_scope(self):
-        from lb.submit import mem_limit_mb
-        self.assertEqual(mem_limit_mb(5000), 5500)      # +10%
-        self.assertEqual(mem_limit_mb(1024), 1280)      # at least +256 MB
-        for cpu_limit in (2.0, None):                   # memory cap holds even with --no-cpu-limit
-            s = decoded(self.job(mem=5000, cpu_limit=cpu_limit)["TaskGroups"][0]["Tasks"][0])
-            self.assertIn("-p MemoryMax=5500M -p MemorySwapMax=0", s)
-            self.assertIn("reap", s)                    # scope is SIGKILLed when the job ends
-            self.assertIn("trap stop TERM INT HUP", s)
-            self.assertIn("lb: killed: used more than its --mem 5000 MB", s)
-        self.assertNotIn("CPUQuota", s)
 
     def test_gpu_device(self):
         res = self.job(gpu=True)["TaskGroups"][0]["Tasks"][0]["Resources"]
