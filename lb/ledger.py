@@ -119,6 +119,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS tokens(
                 machine TEXT, ts_from REAL, ts_to REAL, data TEXT);
             CREATE INDEX IF NOT EXISTS tokens_ts ON tokens(ts_to);
+            CREATE TABLE IF NOT EXISTS usd_minutes(
+                machine TEXT, minute INTEGER, usd REAL, PRIMARY KEY(machine, minute));
             CREATE TABLE IF NOT EXISTS tracker(
                 ts REAL PRIMARY KEY, session REAL, weekly REAL, session_resets TEXT,
                 weekly_resets TEXT, note TEXT, data TEXT);
@@ -260,6 +262,27 @@ def _node_methods():
         import datetime as dt
         weeks: dict[str, dict] = {}
         rows = self.db.execute("SELECT ts, weekly, data FROM tracker ORDER BY ts").fetchall()
+        # Exact API value per minute from every machine's logs (backfill), when present:
+        # priced per message by the model actually used then.
+        mins = self.db.execute("SELECT minute, SUM(usd) FROM usd_minutes GROUP BY minute ORDER BY minute").fetchall()
+        mm = [m for m, _ in mins]
+        cum = [0.0]
+        for _, u in mins:
+            cum.append(cum[-1] + u)
+        import bisect
+
+        def usd_between(a: float, b: float) -> float | None:
+            if not mm or a < mm[0] - 86400:
+                return None
+            return cum[bisect.bisect_right(mm, b)] - cum[bisect.bisect_right(mm, a)]
+
+        def window(ts: float) -> tuple[str, float]:
+            """The weekly-limit window a time falls in: it resets Tuesday 09:00 local."""
+            d = dt.datetime.fromtimestamp(ts)
+            r = d.replace(hour=9, minute=0, second=0, microsecond=0) + dt.timedelta(days=(1 - d.weekday()) % 7)
+            if r <= d:
+                r += dt.timedelta(days=7)
+            return "to " + r.strftime("%a %d %b"), r.timestamp()
         prev = None
         for ts, weekly, data in rows:
             if weekly is None:
@@ -268,14 +291,20 @@ def _node_methods():
             # logged two weekly limits alternately, e.g. 33 % and 62 %; those jumps
             # are skipped rather than summed.)
             if prev is not None and 0 <= weekly - prev <= 5 and ts - prev_ts <= 3600:
-                wk = dt.datetime.fromtimestamp(ts).strftime("%G-W%V")
-                w = weeks.setdefault(wk, {"week": wk, "pct": 0.0, "total": 0, "output": 0, "usd": 0.0, "machines": "Mac only",
-                                          "start": ts, "end": ts, "source": "tracker"})
+                wk, reset_ts = window(ts)
+                w = weeks.setdefault(wk, {"week": wk, "pct": 0.0, "total": 0, "output": 0, "usd": 0.0,
+                                          "machines": "Mac only", "start": ts, "end": ts, "source": "tracker",
+                                          "resets_at": reset_ts})
                 t = self._sum(json.loads(data or "{}"))
+                exact = usd_between(prev_ts, ts)
                 w["pct"] += weekly - prev
                 w["total"] += t["total"]
                 w["output"] += t["output"]
-                w["usd"] += t["usd"]
+                if exact is not None:
+                    w["usd"] += exact
+                    w["machines"] = "all machines (from logs)"
+                else:
+                    w["usd"] += t["usd"]
                 w["end"] = ts
             prev, prev_ts = weekly, ts
         # ledger era: per weekly window
@@ -290,7 +319,7 @@ def _node_methods():
                 toks["output"] += s_["output"]
                 toks["usd"] += s_["usd"]
                 machines.add(m)
-            wk = dt.datetime.fromtimestamp(reset - 86400).strftime("%G-W%V") if reset else "?"
+            wk = ("to " + dt.datetime.fromtimestamp(reset).strftime("%a %d %b")) if reset else "?"
             weeks["L" + str(reset)] = {"week": wk, "pct": (hi or 0) - (lo or 0), "total": toks["total"],
                                        "output": toks["output"], "usd": toks["usd"], "machines": ", ".join(sorted(machines)) or "none yet",
                                        "start": t0, "end": t1, "source": "ledger", "resets_at": reset}
@@ -642,6 +671,16 @@ def make_handler(ledger: Ledger):
                     return self._send(400, {"error": "need machine, from, to, by_model"})
                 ledger.store.add_tokens(body["machine"][:40], body)
                 return self._send(200, {"ok": True})
+            if p == "/usd-minutes":
+                n = 0
+                with ledger.store.lock:
+                    for m, rows_ in (body.get("machines") or {}).items():
+                        for minute, usd in rows_.items():
+                            ledger.store.db.execute("INSERT OR REPLACE INTO usd_minutes VALUES (?,?,?)",
+                                                    (str(m)[:40], int(minute), float(usd)))
+                            n += 1
+                    ledger.store.db.commit()
+                return self._send(200, {"stored": n})
             if p == "/import-tracker":
                 return self._send(200, {"imported": ledger.store.import_tracker(body.get("lines") or [])})
             if p == "/report":
