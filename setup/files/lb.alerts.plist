@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Mac pop-ups for cluster alerts (lb/alertwatch.py). Install:
+     cp setup/files/lb.alerts.plist ~/Library/LaunchAgents/ && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/lb.alerts.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>lb.alerts</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/bin/python3</string><string>-m</string><string>lb.alertwatch</string></array>
+  <key>WorkingDirectory</key><string>/Users/fred/random_stuff/load_balancer</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONPATH</key><string>/Users/fred/random_stuff/load_balancer</string>
+    <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>/Users/fred/Library/Logs/lb-alerts.log</string>
+  <key>StandardErrorPath</key><string>/Users/fred/Library/Logs/lb-alerts.log</string>
+</dict>
+</plist>
