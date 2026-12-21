@@ -267,7 +267,7 @@ def _node_methods():
         rows = self.db.execute("SELECT ts, weekly, data FROM tracker ORDER BY ts").fetchall()
         # Exact API value per minute from every machine's logs (backfill), when present:
         # priced per message by the model actually used then.
-        mins = self.db.execute("SELECT CAST(ts / 60 AS INT) * 60 AS minute, SUM(usd_then) FROM message_cost "
+        mins = self.db.execute("SELECT CAST(ts / 60 AS INT) * 60 AS minute, TOTAL(usd_then) FROM message_cost "
                                "GROUP BY minute ORDER BY minute").fetchall()
         mm = [m for m, _ in mins]
         cum = [0.0]

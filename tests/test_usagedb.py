@@ -46,3 +46,9 @@ def test_readonly_query_rejects_writes(tmp_path):
             usagedb.readonly_query(p, bad); assert False
         except ValueError:
             pass
+
+
+def test_unpriced_model_counts_zero():
+    d = db()
+    usagedb.insert(d, "m", [{"id": "k", "ts": 5, "model": "moonshotai/kimi-k3", "output": 10}])
+    assert usagedb.breakdown(d, ["family"], 0, 1e12)["rows"][0][-2:] == [0.0, 0.0]

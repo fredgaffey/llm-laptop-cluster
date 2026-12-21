@@ -109,7 +109,7 @@ def breakdown(db: sqlite3.Connection, by: list[str], since: float, until: float,
     sel = ", ".join(f"{c} AS {n}" for c, n in zip(cols, names))
     q = (f"SELECT {sel}, COUNT(*) AS messages, SUM(input) AS input, SUM(cw5 + cw1h) AS cache_write, "
          f"SUM(cache_read) AS cache_read, SUM(output) AS output, "
-         f"ROUND(SUM(usd_then), 2) AS usd_then, ROUND(SUM(usd_now), 2) AS usd_now "
+         f"ROUND(TOTAL(usd_then), 2) AS usd_then, ROUND(TOTAL(usd_now), 2) AS usd_now "
          f"FROM message_cost WHERE ts >= ? AND ts < ? GROUP BY {', '.join(names)} "
          f"ORDER BY {'usd_then DESC' if names[0] in ('model', 'family', 'machine', 'project', 'session', 'sidechain') else names[0]} "
          f"LIMIT ?")
