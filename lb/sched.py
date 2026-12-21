@@ -27,6 +27,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -352,6 +353,8 @@ FOREIGN_END_S = 600.0          # a Nomad job we didn't place: assume it ends in 
 PENDING_TIMEOUT_S = 180.0      # sent to Nomad but not placed by then: take it back, try elsewhere
 MAX_ATTEMPTS = 2               # first try + one retry on a different laptop
 TAIL_BYTES = 4000
+LOG_CAP = 50 * 1024 * 1024     # full stdout/stderr kept per job on the hub, each
+LOG_KEEP_S = 24 * 3600         # ... for this long (lb.sched logs <id>)
 NOMAD_PREFIX = "lbs-"          # every Nomad job this service creates; it only ever purges these
 ACTIVE = ("queued", "dispatched", "running")
 # Whole-laptop leases: leased -> dirty -> restoring -> ready (see lease()).
@@ -794,6 +797,65 @@ class Scheduler:
                 err = e
         return f"(logs unavailable: {err})"
 
+    def log_path(self, job_id: str, kind: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id) or kind not in ("stdout", "stderr"):
+            raise ValueError("bad job id or log type")
+        return os.path.join(self.state_dir, "logs", f"{job_id}.{kind}")
+
+    def save_logs(self, job_id: str, alloc_id: str) -> dict[str, str]:
+        """Stream a finished allocation's full stdout/stderr (up to LOG_CAP each)
+        into state_dir/logs/<job>.<type>, the latest attempt overwriting older
+        ones. Returns {type: tail} for what was saved."""
+        tails: dict[str, str] = {}
+        os.makedirs(os.path.join(self.state_dir, "logs"), mode=0o750, exist_ok=True)
+        for kind in ("stdout", "stderr"):
+            path = self.log_path(job_id, kind)
+            url = (f"{self.nomad.addr}/v1/client/fs/logs/{alloc_id}"
+                   f"?task=main&type={kind}&plain=true&origin=start&offset=0")
+            req = urllib.request.Request(url)
+            if getattr(self.nomad, "token", None):
+                req.add_header("X-Nomad-Token", self.nomad.token)
+            try:
+                n, truncated = 0, False
+                with urllib.request.urlopen(req, timeout=30) as resp, open(path + ".part", "wb") as f:
+                    while True:
+                        chunk = resp.read(1 << 20)
+                        if not chunk:
+                            break
+                        if n + len(chunk) > LOG_CAP:
+                            f.write(chunk[:LOG_CAP - n])
+                            truncated = True
+                            break
+                        f.write(chunk)
+                        n += len(chunk)
+                    if truncated:
+                        f.write(f"\n[lb-sched: log cut at {LOG_CAP // 2**20} MB]\n".encode())
+                os.replace(path + ".part", path)
+                with open(path, "rb") as f:
+                    f.seek(max(os.path.getsize(path) - TAIL_BYTES, 0))
+                    tails[kind] = f.read().decode("utf-8", "replace")
+            except Exception as e:
+                log("save logs", job_id, kind, "failed:", e)
+                try:
+                    os.remove(path + ".part")
+                except OSError:
+                    pass
+        return tails
+
+    def expire_logs(self, now: float) -> None:
+        d = os.path.join(self.state_dir, "logs")
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return
+        for name in names:
+            p = os.path.join(d, name)
+            try:
+                if now - os.path.getmtime(p) > LOG_KEEP_S:
+                    os.remove(p)
+            except OSError:
+                pass
+
     def track(self, now: float) -> None:
         for r in self.db().execute("SELECT * FROM jobs WHERE state IN ('dispatched','running')").fetchall():
             try:
@@ -855,7 +917,11 @@ class Scheduler:
                finished: float | None = None, code: int | None = None, error: str | None = None) -> None:
         out = err = None
         if alloc:
-            out, err = self.logs(alloc["ID"], "stdout"), self.logs(alloc["ID"], "stderr")
+            # Keep the whole output on the hub (the Nomad alloc and its logs go
+            # with the purge below); the DB keeps only the tails.
+            saved = self.save_logs(r["id"], alloc["ID"])
+            out = saved.get("stdout") if "stdout" in saved else self.logs(alloc["ID"], "stdout")
+            err = saved.get("stderr") if "stderr" in saved else self.logs(alloc["ID"], "stderr")
         self.purge(r["nomad_id"])
         est = json.loads(r["estimate"] or "null") or {}
         wall = (finished - started) if (started and finished) else None
@@ -887,12 +953,16 @@ class Scheduler:
             log("failed", r["id"], "on", r["node"], error, "- giving up")
 
     def run_forever(self) -> None:
+        last_expire = 0.0
         while True:
             t = time.time()
             try:
                 self.step()
             except Exception as e:      # Nomad restarting, network blip: keep going
                 log("step failed:", repr(e))
+            if t - last_expire > 600:
+                self.expire_logs(t)
+                last_expire = t
             time.sleep(max(0.5, LOOP_S - (time.time() - t)))
 
 
@@ -1335,6 +1405,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if method == "DELETE":
                     res = s.cancel(parts[1])
                     return self.send(200, res) if res else self.send(404, {"error": "no such job"})
+            if method == "GET" and len(parts) == 3 and parts[0] == "jobs" and parts[2] == "logs":
+                kind = (q.get("type") or ["stdout"])[0]
+                path = s.log_path(parts[1], kind)
+                if not os.path.exists(path):
+                    return self.send(404, {"error": f"no saved {kind} for {parts[1]} (still running, "
+                                                    "older than 24 h, or the job never started)"})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(os.path.getsize(path)))
+                self.end_headers()
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile, 1 << 20)
+                return
             if method == "GET" and parts == ["nodes"]:
                 return self.send(200, s.nodes_view())
             if parts[:1] in (["daily"], ["bench"]) and method == "POST" and len(parts) in (2, 3):
@@ -1424,9 +1507,34 @@ def api(method: str, path: str, body: dict | None = None, timeout: float = 15):
     req.add_header("X-Nomad-Token", token)
     if data is not None:
         req.add_header("Content-Type", "application/json")
+    # Reads retry a dropped connection (the hub restarting, a Wi-Fi blip);
+    # POST never does, so a job is never submitted twice.
+    tries = 3 if method in ("GET", "DELETE") else 1
+    for attempt in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read()).get("error", "")
+            except Exception:
+                msg = ""
+            raise SystemExit(f"lb-sched: {e.code} {msg or e.reason}")
+        except (ConnectionError, urllib.error.URLError, TimeoutError) as e:
+            if attempt == tries - 1:
+                raise SystemExit(f"lb-sched: hub unreachable ({e}); the job itself is unaffected, "
+                                 "retry `lb.sched wait <id>`")
+            time.sleep(2 * (attempt + 1))
+
+
+def api_raw(path: str, out, timeout: float = 120) -> None:
+    """Stream a plain-text endpoint (job logs) to `out` (a binary file)."""
+    from lb.nomad import Nomad
+    req = urllib.request.Request(sched_url() + path)
+    req.add_header("X-Nomad-Token", Nomad().token)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
+            shutil.copyfileobj(r, out, 1 << 20)
     except urllib.error.HTTPError as e:
         try:
             msg = json.loads(e.read()).get("error", "")
@@ -1487,25 +1595,54 @@ def cmd_status(args) -> int:
     return 0
 
 
-def cmd_wait(args) -> int:
-    deadline = time.time() + args.timeout if args.timeout else None
+def wait_one(job_id: str, deadline: float | None):
     while True:
-        j = api("GET", f"/jobs/{args.id}")
+        j = api("GET", f"/jobs/{job_id}")
         if j["state"] in FINAL:
-            break
+            return j
         if deadline and time.time() > deadline:
-            print(f"{args.id}: still {j['state']} after {args.timeout}s", file=sys.stderr)
-            return 124
+            return None
         time.sleep(3)
-    print(f"{j['id']}: {j['state']} on {j.get('node')} exit {j.get('exit_code')} "
-          f"in {fmt_s(j.get('run_s'))} (estimated {fmt_s((j.get('estimate') or {}).get('run'))})")
-    if j.get("stdout_tail"):
-        print("--- stdout (tail)\n" + j["stdout_tail"].rstrip())
-    if j["state"] != "done" and j.get("stderr_tail"):
-        print("--- stderr (tail)\n" + j["stderr_tail"].rstrip())
-    if j["state"] == "done":
-        return int(j.get("exit_code") or 0)
-    return int(j.get("exit_code") or 1) or 1
+
+
+def cmd_wait(args) -> int:
+    """Wait for one or more jobs. One job: print its output tails. Several: one
+    line per job as each finishes. Exit 0 only if every job succeeded."""
+    deadline = time.time() + args.timeout if args.timeout else None
+    ids = list(args.id)
+    worst = 0
+    pending = set(ids)
+    while pending:
+        for job_id in sorted(pending):
+            j = api("GET", f"/jobs/{job_id}")
+            if j["state"] not in FINAL:
+                continue
+            pending.discard(job_id)
+            code = int(j.get("exit_code") or 0) if j["state"] == "done" else (int(j.get("exit_code") or 1) or 1)
+            worst = worst or code
+            print(f"{j['id']}: {j['state']} on {j.get('node')} exit {j.get('exit_code')} "
+                  f"in {fmt_s(j.get('run_s'))} (estimated {fmt_s((j.get('estimate') or {}).get('run'))})",
+                  flush=True)
+            if len(ids) == 1:
+                if j.get("stdout_tail"):
+                    print("--- stdout (tail; full: lb.sched logs " + j["id"] + ")\n" + j["stdout_tail"].rstrip())
+                if j.get("stderr_tail") and (j["state"] != "done" or args.stderr):
+                    print("--- stderr (tail; full: lb.sched logs " + j["id"] + " --stderr)\n"
+                          + j["stderr_tail"].rstrip())
+                elif j.get("stderr_tail"):
+                    print(f"(stderr has output: lb.sched logs {j['id']} --stderr)")
+        if pending:
+            if deadline and time.time() > deadline:
+                print(f"still waiting after {args.timeout}s: {' '.join(sorted(pending))}", file=sys.stderr)
+                return 124
+            time.sleep(3)
+    return worst
+
+
+def cmd_logs(args) -> int:
+    api_raw(f"/jobs/{args.id}/logs?type={'stderr' if args.stderr else 'stdout'}", sys.stdout.buffer)
+    sys.stdout.flush()
+    return 0
 
 
 def parse_duration(s: str) -> float:
@@ -1552,9 +1689,13 @@ def main(argv: list[str] | None = None) -> int:
     sv.add_argument("--token-file", help="Nomad token for the service (default: NOMAD_TOKEN or ~/.config/lb/nomad.token)")
     st = sub.add_parser("status", help="queue, running jobs and per-laptop load")
     st.add_argument("-a", "--all", action="store_true", help="include the last 50 finished jobs")
-    w = sub.add_parser("wait", help="block until a job finishes; print exit and output tail")
-    w.add_argument("id")
+    w = sub.add_parser("wait", help="block until job(s) finish; print exit and output tail")
+    w.add_argument("id", nargs="+")
     w.add_argument("--timeout", type=float, default=0)
+    w.add_argument("--stderr", action="store_true", help="also print the stderr tail on success")
+    lg = sub.add_parser("logs", help="a finished job's full stdout (or --stderr), kept 24 h")
+    lg.add_argument("id")
+    lg.add_argument("--stderr", action="store_true")
     c = sub.add_parser("cancel", help="cancel a queued or running job")
     c.add_argument("id")
     sh = sub.add_parser("show", help="one job as JSON (estimates per laptop, logs)")
@@ -1594,6 +1735,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if args.cmd == "wait":
         return cmd_wait(args)
+    if args.cmd == "logs":
+        return cmd_logs(args)
     if args.cmd == "cancel":
         print(json.dumps(api("DELETE", f"/jobs/{args.id}")))
         return 0

@@ -360,3 +360,29 @@ class ApiAuthTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LogFilesTest(unittest.TestCase):
+    """Full job logs on the hub: safe paths, and expiry after LOG_KEEP_S."""
+
+    def test_paths_and_expiry(self):
+        import time as _t
+        from lb import sched as S
+        with tempfile.TemporaryDirectory() as d:
+            sch = S.Scheduler.__new__(S.Scheduler)
+            sch.state_dir = d
+            p = sch.log_path("hbc2js-gate-g01-084570", "stdout")
+            self.assertTrue(p.startswith(d))
+            for bad in ("../etc/passwd", "a/b", ""):
+                with self.assertRaises(ValueError):
+                    sch.log_path(bad, "stdout")
+            with self.assertRaises(ValueError):
+                sch.log_path("ok", "env")
+            os.makedirs(os.path.dirname(p))
+            open(p, "w").write("x")
+            old = sch.log_path("old-job", "stderr")
+            open(old, "w").write("y")
+            os.utime(old, (_t.time() - S.LOG_KEEP_S - 10,) * 2)
+            sch.expire_logs(_t.time())
+            self.assertTrue(os.path.exists(p))
+            self.assertFalse(os.path.exists(old))
