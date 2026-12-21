@@ -17,7 +17,7 @@ import json
 import os
 import time
 
-KINDS = ("procs", "disk")
+KINDS = ("procs", "disk", "janitor")
 MAX_REPORT = 256 * 1024
 SCHEMA = """CREATE TABLE IF NOT EXISTS inspect(
   node TEXT, kind TEXT, ts REAL, data TEXT, PRIMARY KEY(node, kind));"""
@@ -61,7 +61,9 @@ def disk(sched, node: str) -> dict:
     d, ts = _get(sched, node, "disk")
     if d is None:
         return {"node": node, "error": "no disk report from this machine yet (sent every 30 min)"}
-    return {"node": node, "age_s": round(time.time() - ts), **d}
+    j, jts = _get(sched, node, "janitor")
+    return {"node": node, "age_s": round(time.time() - ts), **d,
+            "janitor_last": ({**j, "age_s": round(time.time() - jts)} if j else None)}
 
 
 def overview(sched) -> dict:

@@ -1,0 +1,42 @@
+# lb-janitor on the compute laptops: deletes what jobs left behind and caches not
+# used for 14 days (sooner when the disk runs low). Rules: lb/janitor.py.
+# A `.lb-keep` file in a folder protects it (except as a last resort).
+- hosts: linux
+  become: true
+  tasks:
+    - name: lb-janitor program
+      ansible.builtin.copy:
+        src: ../lb/janitor.py
+        dest: /usr/local/bin/lb-janitor
+        mode: "0755"
+    - name: lb-janitor service (as fred, lowest priority)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-janitor.service
+        content: |
+          [Unit]
+          Description=Delete unused job leftovers and caches (lb-janitor)
+          [Service]
+          Type=oneshot
+          User=fred
+          Environment=LB_SCHED_URL=http://100.79.119.47:7490
+          Nice=19
+          IOSchedulingClass=idle
+          ExecStart=/usr/bin/python3 /usr/local/bin/lb-janitor
+    - name: lb-janitor timer (hourly; the full pass runs once a day)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-janitor.timer
+        content: |
+          [Unit]
+          Description=lb-janitor hourly
+          [Timer]
+          OnCalendar=hourly
+          RandomizedDelaySec=600
+          Persistent=true
+          [Install]
+          WantedBy=timers.target
+    - name: Enable the timer
+      ansible.builtin.systemd:
+        name: lb-janitor.timer
+        enabled: true
+        state: started
+        daemon_reload: true
