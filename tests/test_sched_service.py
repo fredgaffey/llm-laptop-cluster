@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -216,6 +217,17 @@ class ServiceTest(unittest.TestCase):
         self.s.db().commit()
         n, peak = self.s.mem_peaks("fea-h17_tw1.4")
         self.assertEqual((n, peak), (3, 5300))          # family "fea" (h17 alone has 2); not "feather"
+
+    def test_memory_kills_set_a_floor(self):
+        for peak in (100, 110, 120):
+            jid = self.s.enqueue({"command": ["x"], "kind": "flex_a"}, "t")["id"]
+            self.s.db().execute("UPDATE jobs SET state='done', peak_mb=?, finished=? WHERE id=?",
+                                (peak, time.time(), jid))
+        jid = self.s.enqueue({"command": ["x"], "kind": "flex_a", "mem": 4000}, "t")["id"]
+        self.s.db().execute("UPDATE jobs SET state='failed', peak_mb=4400, finished=?, error=? WHERE id=?",
+                            (time.time(), "killed: used more than its --mem 4000 MB (...)", jid))
+        self.s.db().commit()
+        self.assertEqual(self.s.mem_peaks("flex_a"), (3, 4400))
 
     def test_peak_recorded_from_guard_line(self):
         self.assertEqual(sched.PEAK_RE.findall("x\nlb: peak memory 812 MB (booked 4000 MB)\n"), ["812"])

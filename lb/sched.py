@@ -433,6 +433,7 @@ MAX_RETRIES = 5                # --retries cap (retries of the job's own non-zer
 
 
 OOM_MARK = "lb: killed: used more than its --mem"   # printed by lb.submit's wrapper
+OOM_ERROR = "killed: used more than its --mem"       # ... and how the job's error then reads
 
 
 def default_timeout(est_s: float | None, gpu: bool) -> float:
@@ -828,8 +829,9 @@ class Scheduler:
         rows = [r[0] for r in c.execute(
             "SELECT peak_mb FROM jobs WHERE kind=? AND state='done' AND peak_mb IS NOT NULL "
             "ORDER BY finished DESC LIMIT 10", (kind,))]
+        floor = self.mem_killed_floor(kind)
         if len(rows) >= MEM_LEARN_MIN_RUNS:
-            return len(rows), max(rows)
+            return len(rows), max(rows + [floor])
         cuts = [i for i, ch in enumerate(kind) if ch in "_-."]
         for i in reversed(cuts):
             prefix = kind[:i]
@@ -840,8 +842,18 @@ class Scheduler:
                 "AND peak_mb IS NOT NULL ORDER BY finished DESC LIMIT 200", (len(prefix), prefix))
                    if len(k) == len(prefix) or k[len(prefix)] in "_-."][:30]
             if len(fam) >= MEM_LEARN_MIN_RUNS:
-                return len(fam), max(fam)
-        return len(rows), max(rows, default=0)
+                return len(fam), max(fam + [floor, self.mem_killed_floor(prefix, family=True)])
+        return len(rows), max(rows + [floor], default=0)
+
+    def mem_killed_floor(self, kind: str, family: bool = False) -> int:
+        """The highest --mem a recent run of this kind (or family) was killed for
+        outgrowing: it needs at least that, so never book below it."""
+        c = self.db()
+        q = ("SELECT kind, MAX(COALESCE(peak_mb, 0), mem) FROM jobs WHERE state='failed' AND error LIKE ? "
+             "AND finished > ? AND " + ("substr(kind, 1, ?) = ?" if family else "kind = ?"))
+        args = [f"%{OOM_ERROR}%", time.time() - 14 * 86400] + ([len(kind), kind] if family else [kind])
+        return max((m for k, m in c.execute(q, args)
+                    if not family or len(k) == len(kind) or k[len(kind)] in "_-."), default=0)
 
     def cancel(self, job_id: str) -> dict | None:
         r = self.db().execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
