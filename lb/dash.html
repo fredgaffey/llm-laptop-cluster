@@ -366,7 +366,13 @@ function b64uToBytes(s) {
 async function pushSetup() {
   const box = $("pushbox");
   if (location.protocol !== "https:") {
-    box.innerHTML = `Phone app and alerts: open <a href="${HTTPS_URL}">${HTTPS_URL}</a>`;
+    // Phone app + push need https; offer it only once wombat's Tailscale HTTPS works.
+    try {
+      await fetch(HTTPS_URL, {mode: "no-cors", cache: "no-store", signal: AbortSignal.timeout(4000)});
+      box.innerHTML = `Phone app and alerts: open <a href="${HTTPS_URL}">${HTTPS_URL}</a>`;
+    } catch (e) {
+      box.textContent = "";
+    }
     return;
   }
   if (!("serviceWorker" in navigator) || !("PushManager" in window)) {

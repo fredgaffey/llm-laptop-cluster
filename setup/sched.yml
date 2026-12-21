@@ -140,6 +140,33 @@
       retries: 15
       delay: 2
 
+    - name: Plain http://wombat/ (port 80, tailnet only) -> the dashboard on 7490
+      # Browsers try port 80/443 when no port is typed; nothing listened there, so
+      # "wombat.taile532f2.ts.net refused to connect". Redirect only traffic that
+      # arrives over Tailscale (tailscale0), never the home LAN.
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-port80.service
+        content: |
+          [Unit]
+          Description=Redirect tailnet port 80 to the lb dashboard (7490)
+          After=tailscaled.service network-online.target
+          Wants=network-online.target
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/bin/sh -c 'iptables -t nat -C PREROUTING -i tailscale0 -p tcp --dport 80 -j REDIRECT --to-ports 7490 2>/dev/null || iptables -t nat -I PREROUTING -i tailscale0 -p tcp --dport 80 -j REDIRECT --to-ports 7490'
+          ExecStop=/bin/sh -c 'iptables -t nat -D PREROUTING -i tailscale0 -p tcp --dport 80 -j REDIRECT --to-ports 7490 || true'
+          [Install]
+          WantedBy=multi-user.target
+        mode: "0644"
+
+    - name: Port-80 redirect on, and at boot
+      ansible.builtin.systemd:
+        name: lb-port80
+        enabled: true
+        state: started
+        daemon_reload: true
+
   handlers:
     - name: restart lb-sched
       ansible.builtin.systemd:
