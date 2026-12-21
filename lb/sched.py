@@ -1925,14 +1925,25 @@ class Scheduler:
             "FROM load_samples WHERE ts >= ? GROUP BY b, node ORDER BY b", (step, step, since))
         nodes: dict[str, list] = {}
         cl: dict[int, list] = {}
+        cap_cores: dict[str, int] = {}
+        cap_mem: dict[str, float] = {}
         for b, node, role, up, cores, cu, cb, mt, mu, mb, jobs, temp in cur:
             r1 = lambda v: None if v is None else round(v, 2)
             nodes.setdefault(node, []).append([b, r1(up), cores, r1(cu), r1(cb), r1(mt), r1(mu), r1(mb), r1(jobs), temp])
             if role != "daily":
                 t = cl.setdefault(b, [b, 0.0, 0.0, 0, 0.0, 0.0, 0.0, 0.0])
                 if up and up > 0.5:
-                    t[1] += cu or 0; t[2] += cb or 0; t[3] += cores or 0
-                    t[4] += mu or 0; t[5] += mb or 0; t[6] += mt or 0; t[7] += jobs or 0
+                    t[1] += cu or 0; t[2] += cb or 0
+                    t[4] += mu or 0; t[5] += mb or 0; t[7] += jobs or 0
+                if cores:
+                    cap_cores[node] = max(cap_cores.get(node, 0), cores)
+                if mt:
+                    cap_mem[node] = max(cap_mem.get(node, 0.0), mt)
+        # Capacity is every compute laptop's known size, up or down: a laptop that is
+        # down shows as room not used, not as the cluster shrinking and growing (the
+        # total line jumped 52 <-> 64 cores while koala went up and down).
+        for t in cl.values():
+            t[3], t[6] = sum(cap_cores.values()), sum(cap_mem.values())
         return {"step": step, "cols_node": ["t", "up", "cores", "cpu_used", "cpu_booked", "mem_total_mb",
                                             "mem_used_mb", "mem_booked_mb", "jobs", "temp_c"],
                 "nodes": {k: v for k, v in sorted(nodes.items())},
