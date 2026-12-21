@@ -97,7 +97,7 @@
       <input id="planusd" type="number" min="0" step="1" style="width:80px">
       <span class="lab">accounts</span>
       <input id="plancount" type="number" min="1" step="1" style="width:56px">
-      <span class="sub" id="plannote"></span>
+      <span class="sub" id="plannote">You are on Max 5x: US$100/month (billed about A$170 incl. GST in Australia).</span>
     </div>
     <div class="scroll" id="savetable"></div>
     <div class="sub" style="margin-top:6px">Plan cost is spread evenly per day (price × 12 ÷ 365). API cost uses the prices chosen above.
@@ -250,7 +250,7 @@ function label(k, bucket, long) {
 }
 
 function planPerDay() {
-  const usd = +(localStorage.planUsd ?? 200), n = +(localStorage.planCount ?? 1);
+  const usd = +(localStorage.planUsd ?? 100), n = +(localStorage.planCount ?? 1);
   return usd * n * 12 / 365;
 }
 async function loadSavings() {
@@ -296,7 +296,7 @@ async function runSql() {
 document.getElementById("groupby").innerHTML = GROUPS.map(([k, n]) => `<button class="pill${k === st.group ? " on" : ""}" data-group="${k}">${n}</button>`).join(" ");
 document.getElementById("examples").innerHTML = EXAMPLES.map(([n], i) => `<button class="pill" data-ex="${i}">${n}</button>`).join("");
 document.getElementById("sql").value = EXAMPLES[0][1];
-for (const [id, key, def] of [["planusd", "planUsd", 200], ["plancount", "planCount", 1]]) {
+for (const [id, key, def] of [["planusd", "planUsd", 100], ["plancount", "planCount", 1]]) {
   const el = document.getElementById(id); el.value = localStorage[key] ?? def;
   el.addEventListener("change", () => { localStorage[key] = el.value; loadSavings(); });
 }
