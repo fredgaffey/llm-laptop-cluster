@@ -17,7 +17,7 @@ import json
 import os
 import time
 
-KINDS = ("procs", "disk", "janitor")
+KINDS = ("procs", "disk", "janitor", "boot")
 MAX_REPORT = 256 * 1024
 SCHEMA = """CREATE TABLE IF NOT EXISTS inspect(
   node TEXT, kind TEXT, ts REAL, data TEXT, PRIMARY KEY(node, kind));"""
@@ -75,6 +75,7 @@ def overview(sched) -> dict:
         hw = n.get("hw") or {}
         p, _ = _get(sched, n["name"], "procs")
         dk, _ = _get(sched, n["name"], "disk")
+        bt, bts = _get(sched, n["name"], "boot")
         root = next((f for f in (dk or {}).get("df", []) if f["mount"] == "/"), None)
         machines.append({
             "name": n["name"], "role": n.get("role"), "down": bool(n.get("down")),
@@ -89,6 +90,7 @@ def overview(sched) -> dict:
             "daily": n.get("daily"),
             "top_procs": sorted((p or {}).get("procs") or [], key=lambda q: -(q.get("cpu_pct") or 0))[:5],
             "report_age_s": hw.get("age_s"),
+            "last_boot": ({**bt, "reported_ago_s": round(now - bts)} if bt else None),
         })
     active = [_short(j) for j in dd.get("active", []) if isinstance(j, dict)]
     return {"now": now, "machines": machines, "active_jobs": active,

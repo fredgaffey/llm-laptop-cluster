@@ -75,3 +75,75 @@
       changed_when: false
     - ansible.builtin.debug:
         msg: "{{ chk.stdout }}"
+
+    - name: Boot report program
+      ansible.builtin.copy:
+        src: files/lb-boot-report.sh
+        dest: /usr/local/bin/lb-boot-report
+        mode: "0755"
+    - name: Boot report service (tells lb-sched about each boot and any panic)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-boot-report.service
+        content: |
+          [Unit]
+          Description=Report this boot (and any kernel panic) to lb-sched
+          After=network-online.target systemd-pstore.service
+          Wants=network-online.target
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/bin/lb-boot-report
+          [Install]
+          WantedBy=multi-user.target
+    - name: Enable boot report
+      ansible.builtin.systemd:
+        name: lb-boot-report.service
+        enabled: true
+        daemon_reload: true
+
+    # Wi-Fi power saving OFF on every laptop (Fred: "these power saving modes are
+    # super shit"). koala's Realtek RTL8852BE (rtw89) crashed the kernel on 21 Dec
+    # 2026: its firmware failed to leave power-save ("failed to ack for leaving ps
+    # mode", 672 errors), then rtw89_pci_release_txwd_skb hit a NULL pointer.
+    # Three layers: NetworkManager, the driver (module options, from next boot),
+    # and the live interface right now.
+    - name: Is NetworkManager installed?
+      ansible.builtin.stat:
+        path: /etc/NetworkManager/conf.d
+      register: nmdir
+    - name: Wi-Fi power saving off whenever a Wi-Fi interface appears (udev; no NetworkManager here)
+      ansible.builtin.copy:
+        dest: /etc/udev/rules.d/81-lb-wifi-powersave-off.rules
+        content: |
+          ACTION=="add", SUBSYSTEM=="net", KERNEL=="wl*", RUN+="/usr/sbin/iw dev %k set power_save off"
+    - name: Also in NetworkManager, where it is used
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/conf.d/lb-wifi-powersave-off.conf
+        content: |
+          [connection]
+          wifi.powersave = 2
+      when: nmdir.stat.exists
+    - name: Wi-Fi power saving off in the drivers (Intel iwlwifi, Realtek rtw89, MediaTek)
+      ansible.builtin.copy:
+        dest: /etc/modprobe.d/lb-wifi-powersave-off.conf
+        content: |
+          # lb (setup/watchdog.yml): no Wi-Fi power saving; koala panic 21 Dec 2026
+          options iwlwifi power_save=0 uapsd_disable=1
+          options iwlmvm power_scheme=1
+          options rtw89_core disable_ps_mode=y
+          options rtw89_pci disable_aspm_l1=y disable_aspm_l1ss=y disable_clkreq=y
+          options mt7921e disable_aspm=y
+    - name: Old rtw89-only file (now in the file above)
+      ansible.builtin.file:
+        path: /etc/modprobe.d/lb-rtw89.conf
+        state: absent
+    - name: iw (to set Wi-Fi power saving live)
+      ansible.builtin.apt:
+        name: iw
+        state: present
+    - name: Wi-Fi power saving off now, on the live interface
+      ansible.builtin.shell: |
+        for i in $(iw dev | awk '/Interface/{print $2}'); do iw dev "$i" set power_save off; echo "$i: $(iw dev "$i" get power_save)"; done
+      register: ps
+      changed_when: false
+    - ansible.builtin.debug:
+        msg: "{{ ps.stdout_lines }}"
