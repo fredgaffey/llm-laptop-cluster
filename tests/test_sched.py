@@ -279,3 +279,47 @@ class FairShareTest(unittest.TestCase):
              Job("light", "k", owner="light", submitted=1, est_s=60)]
         d = plan(q, self.nodes(1), History(), 0.0, usage={"heavy": 1e6})
         self.assertEqual([x.job for x in d if x.node], ["heavy-urgent"])
+
+
+class OsAndDailyTest(unittest.TestCase):
+    def test_linux_jobs_never_go_to_the_mac(self):
+        mac = node("freds-macbook-pro", 3.0, os="darwin", arch="arm64", role="daily")
+        nodes = [node("wombat", 0.35), mac]
+        self.assertEqual(placed(plan([job(est_s=600)], nodes, History(), NOW)), {"j": "wombat"})
+        self.assertEqual(placed(plan([job(est_s=600, os="any")], nodes, History(), NOW)),
+                         {"j": "freds-macbook-pro"})
+        self.assertEqual(placed(plan([job(est_s=600, os="darwin")], [node("possum", 3.0), mac],
+                                     History(), NOW)), {"j": "freds-macbook-pro"})
+        self.assertFalse(eligible(job(os="any", arch="amd64"), mac))
+        self.assertTrue(eligible(job(os="any", arch="arm64"), mac))
+
+    def test_daily_ignores_accepts_tag(self):
+        # deb's Nomad meta accepts is "idle-only" (no ordinary job matches it in
+        # Nomad); lb-sched gates it with the idle watcher instead.
+        deb = node("deb", 1.6, role="daily", accepts="idle-only")
+        self.assertTrue(eligible(job(origin="freds-macbook-pro"), deb))
+        self.assertFalse(eligible(job(origin="x"), node("w", accepts="w")))
+
+    def test_daily_loses_near_ties(self):
+        # same finish time: the compute laptop wins
+        nodes = [node("deb", 1.0, role="daily"), node("possum", 1.0)]
+        self.assertEqual(placed(plan([job(est_s=600)], nodes, History(), NOW)), {"j": "possum"})
+        # but a much faster daily laptop still wins
+        nodes = [node("deb", 2.0, role="daily"), node("possum", 1.0)]
+        self.assertEqual(placed(plan([job(est_s=600)], nodes, History(), NOW)), {"j": "deb"})
+
+    def test_estimated_speeds_fill_gaps(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "results-1"))
+            for host, g in (("a", 1.0), ("b", 2.0), ("c", 3.0)):
+                with open(os.path.join(d, "results-1", f"{host}.txt"), "w") as f:
+                    f.write(f"host {host}\nnproc 4\ncpu1_gbs {g}\nall_w0 gbs={4 * g}\ndone 1\n")
+            with open(os.path.join(d, "estimated.txt"), "w") as f:
+                f.write("# guesses\nmac 1.6  # M5\na 9.0\n")
+            up = os.path.join(d, "up")
+            os.makedirs(os.path.join(up, "results-idle"))
+            with open(os.path.join(up, "results-idle", "c.txt"), "w") as f:
+                f.write("host c\nnproc 4\ncpu1_gbs 4.0\nall_w0 gbs=16\ndone 1\n")
+            s = load_speeds(d)
+            self.assertEqual((s["mac"], s["a"], s["b"]), (1.6, 0.5, 1.0))    # measured beats guess
+            self.assertEqual(load_speeds(d, [up])["c"], 2.0)                 # uploaded run is newer

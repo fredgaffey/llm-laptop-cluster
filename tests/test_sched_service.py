@@ -211,6 +211,117 @@ class ServiceTest(unittest.TestCase):
             self.s.enqueue({"command": ["x"], "priority": 1000}, "t")
 
 
+class DailyTest(unittest.TestCase):
+    """The Mac and deb: in the pool only while their idle watcher says away;
+    preemption requeues without using up an attempt."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        deb = nomad_node("deb", 8, 8000, 16000)
+        mac = nomad_node("freds-macbook-pro", 8, 8000, 16000)
+        self.nomad = FakeNomad([nomad_node("slow", 4, 4000, 8000), deb, mac])
+        meta = {"deb": ({"role": "daily", "accepts": "idle-only"}, {"kernel.name": "linux", "cpu.arch": "amd64"}),
+                "freds-macbook-pro": ({"role": "daily", "accepts": "idle-only"},
+                                      {"kernel.name": "darwin", "cpu.arch": "arm64"})}
+        orig = self.nomad._req
+
+        def req(method, path, body=None, timeout=10):
+            if path.startswith("/v1/node/id-"):
+                m, a = meta.get(path.split("/v1/node/id-")[1], ({"accepts": "any", "role": "compute"},
+                                                               {"kernel.name": "linux", "cpu.arch": "amd64"}))
+                return {"Meta": m, "Attributes": a}
+            return orig(method, path, body, timeout)
+        self.nomad._req = req
+        with mock.patch.object(sched, "load_speeds", return_value={"slow": 0.5, "deb": 2.0,
+                                                                   "freds-macbook-pro": 2.0}):
+            self.s = Scheduler(os.path.join(self.tmp.name, "db"), self.nomad)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def row(self, jid):
+        return self.s.db().execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+
+    def test_not_in_pool_without_idle_report(self):
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100, "os": "any"}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.row(jid)["node"], "slow")
+        view = {n["name"]: n for n in self.s.nodes_view()}
+        self.assertEqual(view["deb"]["daily"]["state"], "no-report")
+        self.assertFalse(view["deb"]["in_pool"])
+        self.assertIsNone(view["slow"]["daily"])
+
+    def test_active_user_keeps_jobs_off(self):
+        self.s.daily_report("deb", {"state": "active", "available": False, "reason": "user active"})
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.row(jid)["node"], "slow")
+
+    def test_idle_deb_takes_linux_job_mac_only_opted_in(self):
+        self.s.daily_report("deb", {"state": "idle", "available": True})
+        self.s.daily_report("freds-macbook-pro", {"state": "idle", "available": True})
+        lin = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        self.s.step()
+        r = self.row(lin)
+        self.assertEqual(r["node"], "deb")
+        j = self.nomad.jobs[r["nomad_id"]]["job"]
+        targets = {c["LTarget"] for c in j["Constraints"]}
+        self.assertNotIn("${meta.accepts}", targets)          # deb's accepts=idle-only would block it
+        self.assertIn({"LTarget": "${attr.kernel.name}", "Operand": "=", "RTarget": "linux"}, j["Constraints"])
+        mac = self.s.enqueue({"command": ["x"], "est_s": 100, "os": "darwin"}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.row(mac)["node"], "freds-macbook-pro")
+        with self.assertRaises(ValueError):
+            self.s.enqueue({"command": ["x"], "os": "windows"}, "t")
+
+    def test_stale_report_drops_out(self):
+        self.s.daily_report("deb", {"state": "idle", "available": True})
+        self.s.db().execute("UPDATE daily SET at=at-100")
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.row(jid)["node"], "slow")
+
+    def test_preempt_requeues_elsewhere_without_using_an_attempt(self):
+        self.s.daily_report("deb", {"state": "idle", "available": True})
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        self.s.step()
+        first = self.row(jid)
+        self.assertEqual((first["node"], first["attempts"]), ("deb", 1))
+        self.nomad.start(first["nomad_id"])
+        self.s.step()
+        self.assertEqual(self.row(jid)["state"], "running")
+        res = self.s.preempt("deb", "user CPU 90% for 30s")
+        self.assertEqual(res["requeued"], [jid])
+        self.assertIn(first["nomad_id"], self.nomad.purged)
+        r = self.row(jid)
+        self.assertEqual((r["state"], r["attempts"], r["preempted"]), ("queued", 0, 1))
+        self.assertIn("preempted on deb", r["error"])
+        self.assertEqual(json.loads(r["tried"]), [])       # not a failure: deb isn't avoided later
+        self.s.step()                                      # deb is out of the pool now
+        r = self.row(jid)
+        self.assertEqual((r["state"], r["node"], r["attempts"]), ("dispatched", "slow", 1))
+        self.assertEqual(self.s.daily_view()["deb"]["state"], "preempting")
+        # a failure afterwards still gets its retry (MAX_ATTEMPTS counts real failures only)
+        self.nomad.start(r["nomad_id"])
+        self.nomad.end(r["nomad_id"], code=1)
+        self.s.daily_report("deb", {"state": "idle", "available": True})
+        self.s.step()
+        self.assertEqual(self.row(jid)["state"], "dispatched")
+
+    def test_daily_laptop_cannot_be_leased(self):
+        self.s.step()
+        with self.assertRaises(ValueError):
+            self.s.lease({"node": "deb", "reason": "x"}, "t")
+
+    def test_bench_upload_updates_speed(self):
+        text = "host deb\nnproc 32\ncpu1_gbs 2.5\nall_w0 gbs=60\ndone 1\n"
+        res = self.s.put_bench("deb", text)
+        self.assertIn("deb", self.s.speeds)
+        self.assertEqual(res["node"], "deb")
+        with self.assertRaises(ValueError):
+            self.s.put_bench("../x", text)
+
+
 class ApiAuthTest(unittest.TestCase):
     def test_requires_valid_token(self):
         tmp = tempfile.TemporaryDirectory()
