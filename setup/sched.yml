@@ -1,0 +1,127 @@
+# lb-sched: the hub's job queue and earliest-finish-time placement (lb/sched.py),
+# on the Nomad server laptop (nomad_server=true, wombat). Safe to re-run.
+#
+#   ansible-playbook sched.yml -e @/path/become.yml
+#
+# Copies lb/ and bench/ results to /opt/lb, runs `python3 -m lb.sched serve` as
+# the system user lb-sched, state (SQLite) in /var/lib/lb-sched. The service
+# uses the agents' Nomad token (submit/read only, from ~/.config/lb/nomad.token
+# on the machine running this play), readable only by lb-sched. Listens on the
+# Tailscale address, port 7490.
+
+- name: lb-sched on the Nomad server
+  hosts: linux
+  become: true
+  vars:
+    lb_dir: /opt/lb
+    state_dir: /var/lib/lb-sched
+    conf_dir: /etc/lb-sched
+    sched_port: 7490
+    token_src: "{{ lookup('env', 'HOME') }}/.config/lb/nomad.token"
+  tasks:
+    - name: Only the Nomad server
+      ansible.builtin.meta: end_host
+      when: not (nomad_server | default(false) | bool)
+
+    - name: Tailscale address of this node
+      ansible.builtin.command: tailscale ip -4
+      register: ts
+      changed_when: false
+      check_mode: false
+
+    - name: Service user (no login, no home)
+      ansible.builtin.user:
+        name: lb-sched
+        system: true
+        shell: /usr/sbin/nologin
+        home: "{{ state_dir }}"
+        create_home: false
+
+    - name: Folders
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.owner }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: "{{ lb_dir }}", owner: root, mode: "0755"}
+        - {path: "{{ state_dir }}", owner: lb-sched, mode: "0700"}
+        - {path: "{{ conf_dir }}", owner: lb-sched, mode: "0700"}
+
+    - name: Code (lb/) and benchmark results (bench/)
+      ansible.posix.synchronize:
+        src: "{{ playbook_dir }}/../{{ item }}/"
+        dest: "{{ lb_dir }}/{{ item }}/"
+        delete: true
+        rsync_opts: ["--exclude=__pycache__", "--chmod=D755,F644", "--chown=root:root"]
+      loop: [lb, bench]
+      notify: restart lb-sched
+
+    - name: Nomad token for the service (readable by lb-sched only)
+      ansible.builtin.copy:
+        src: "{{ token_src }}"
+        dest: "{{ conf_dir }}/nomad.token"
+        owner: lb-sched
+        group: lb-sched
+        mode: "0400"
+      no_log: true
+      notify: restart lb-sched
+
+    - name: systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-sched.service
+        mode: "0644"
+        content: |
+          # Managed by load_balancer/setup/sched.yml
+          [Unit]
+          Description=lb-sched: hub job queue (earliest-finish placement onto Nomad)
+          After=network-online.target tailscaled.service nomad.service
+          Wants=network-online.target
+
+          [Service]
+          User=lb-sched
+          Group=lb-sched
+          WorkingDirectory={{ lb_dir }}
+          Environment=PYTHONPATH={{ lb_dir }} PYTHONDONTWRITEBYTECODE=1
+          ExecStart=/usr/bin/python3 -m lb.sched serve --host {{ ts.stdout_lines[0] }} --port {{ sched_port }} --state {{ state_dir }} --bench {{ lb_dir }}/bench --nomad http://{{ nomad_server_ip }}:4646 --token-file {{ conf_dir }}/nomad.token
+          # Tailscale may come up after us at boot: keep retrying the bind.
+          Restart=always
+          RestartSec=5
+          # Small and polite on the slowest laptop.
+          Nice=5
+          MemoryMax=300M
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+          ReadWritePaths={{ state_dir }}
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart lb-sched
+
+    - name: lb-sched enabled and running
+      ansible.builtin.systemd:
+        name: lb-sched
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Apply changes now
+      ansible.builtin.meta: flush_handlers
+
+    - name: lb-sched answers
+      ansible.builtin.uri:
+        url: "http://{{ ts.stdout_lines[0] }}:{{ sched_port }}/health"
+      register: health
+      until: health.status == 200
+      retries: 15
+      delay: 2
+
+  handlers:
+    - name: restart lb-sched
+      ansible.builtin.systemd:
+        name: lb-sched
+        state: restarted
+        daemon_reload: true
