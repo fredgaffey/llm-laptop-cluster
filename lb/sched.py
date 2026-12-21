@@ -351,7 +351,19 @@ PORT = 7490
 LOOP_S = 5.0
 FOREIGN_END_S = 600.0          # a Nomad job we didn't place: assume it ends in this long
 PENDING_TIMEOUT_S = 180.0      # sent to Nomad but not placed by then: take it back, try elsewhere
-MAX_ATTEMPTS = 2               # first try + one retry on a different laptop
+MAX_ATTEMPTS = 2               # infra failures: first try + one retry on a different laptop
+MAX_RETRIES = 5                # --retries cap (retries of the job's own non-zero exits)
+
+
+def is_infra_failure(code: int | None, client_status: str = "") -> bool:
+    """A failure that isn't the job's own answer: no exit code (the laptop or the
+    allocation was lost), or killed by a signal (exit 129..159, e.g. 137 = OOM
+    kill). These are retried on another laptop. A plain non-zero exit is the
+    job's result (a failing test, a compile error) and is final unless the job
+    asked for --retries."""
+    if client_status == "lost" or code is None:
+        return True
+    return 128 < code < 160
 TAIL_BYTES = 4000
 LOG_CAP = 50 * 1024 * 1024     # full stdout/stderr kept per job on the hub, each
 LOG_KEEP_S = 24 * 3600         # ... for this long (lb.sched logs <id>)
@@ -553,7 +565,8 @@ class Scheduler:
             if "owner" not in cols:
                 c.execute("ALTER TABLE jobs ADD COLUMN owner TEXT")
             for col, decl in (("os", "TEXT DEFAULT 'linux'"), ("arch", "TEXT DEFAULT 'any'"),
-                              ("preempted", "INT DEFAULT 0")):
+                              ("preempted", "INT DEFAULT 0"), ("retries", "INT DEFAULT 0"),
+                              ("attempt_log", "TEXT DEFAULT '[]'")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -655,7 +668,8 @@ class Scheduler:
                    input_nodes=json.dumps({str(k): sorted(map(str, v)) for k, v in (spec.get("input_nodes") or {}).items()}),
                    needs=json.dumps(sizes("needs")), updated=time.time(),
                    cpu_limit="cores" if spec.get("cpu_limit", "cores") == "cores" else "none",
-                   owner=str(spec.get("owner") or submitter)[:64], os=os_, arch=arch)
+                   owner=str(spec.get("owner") or submitter)[:64], os=os_, arch=arch,
+                   retries=num("retries", 0, 0, MAX_RETRIES))
         self.db().execute(f"INSERT INTO jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                           list(row.values()))
         log("queued", job_id, "kind", kind, "prio", row["priority"], "by", submitter)
@@ -797,12 +811,13 @@ class Scheduler:
                 err = e
         return f"(logs unavailable: {err})"
 
-    def log_path(self, job_id: str, kind: str) -> str:
+    def log_path(self, job_id: str, kind: str, attempt: int | None = None) -> str:
         if not re.fullmatch(r"[A-Za-z0-9._-]+", job_id) or kind not in ("stdout", "stderr"):
             raise ValueError("bad job id or log type")
-        return os.path.join(self.state_dir, "logs", f"{job_id}.{kind}")
+        suffix = f".a{int(attempt)}" if attempt else ""
+        return os.path.join(self.state_dir, "logs", f"{job_id}{suffix}.{kind}")
 
-    def save_logs(self, job_id: str, alloc_id: str) -> dict[str, str]:
+    def save_logs(self, job_id: str, alloc_id: str, attempt: int | None = None) -> dict[str, str]:
         """Stream a finished allocation's full stdout/stderr (up to LOG_CAP each)
         into state_dir/logs/<job>.<type>, the latest attempt overwriting older
         ones. Returns {type: tail} for what was saved."""
@@ -831,6 +846,14 @@ class Scheduler:
                     if truncated:
                         f.write(f"\n[lb-sched: log cut at {LOG_CAP // 2**20} MB]\n".encode())
                 os.replace(path + ".part", path)
+                if attempt:
+                    # Every attempt is kept as <job>.a<N>.<type>; <job>.<type> is the latest.
+                    keep = self.log_path(job_id, kind, attempt)
+                    try:
+                        os.remove(keep)
+                    except OSError:
+                        pass
+                    os.link(path, keep)
                 with open(path, "rb") as f:
                     f.seek(max(os.path.getsize(path) - TAIL_BYTES, 0))
                     tails[kind] = f.read().decode("utf-8", "replace")
@@ -911,15 +934,17 @@ class Scheduler:
                     code = int((ev.get("Details") or {}).get("exit_code", ev.get("ExitCode", 0)) or 0)
             ok = cs == "complete" and (code in (None, 0))
             self.finish(r, ok=ok, alloc=a, started=started, finished=finished, code=code, now=now,
-                        error=None if ok else f"{cs}, exit {code}")
+                        error=None if ok else f"{cs}, exit {code}", client_status=cs)
 
     def finish(self, r, ok: bool, now: float, alloc: dict | None = None, started: float | None = None,
-               finished: float | None = None, code: int | None = None, error: str | None = None) -> None:
+               finished: float | None = None, code: int | None = None, error: str | None = None,
+               client_status: str = "") -> None:
         out = err = None
+        attempt = r["attempts"] or 1
         if alloc:
             # Keep the whole output on the hub (the Nomad alloc and its logs go
             # with the purge below); the DB keeps only the tails.
-            saved = self.save_logs(r["id"], alloc["ID"])
+            saved = self.save_logs(r["id"], alloc["ID"], attempt)
             out = saved.get("stdout") if "stdout" in saved else self.logs(alloc["ID"], "stdout")
             err = saved.get("stderr") if "stderr" in saved else self.logs(alloc["ID"], "stderr")
         self.purge(r["nomad_id"])
@@ -941,15 +966,29 @@ class Scheduler:
             log("done", r["id"], "on", r["node"], f"{wall:.1f}s" if wall is not None else "", "est", est.get("run"))
             return
         tried = sorted(set(json.loads(r["tried"] or "[]")) | {r["node"]})
-        if (r["attempts"] or 0) < MAX_ATTEMPTS:
+        keys = r.keys()
+        retries = (r["retries"] if "retries" in keys else 0) or 0
+        infra = is_infra_failure(code, client_status)
+        if infra:
+            retry = attempt < max(MAX_ATTEMPTS, 1 + retries)
+            why = f"infrastructure failure ({error})"
+        else:
+            retry = attempt < 1 + retries
+            why = f"exit {code}" + (f", --retries {retries}" if retries else " (the job's own result: not retried)")
+        hist = json.loads((r["attempt_log"] if "attempt_log" in keys else None) or "[]")
+        hist.append({"attempt": attempt, "node": r["node"], "exit": code, "started": started,
+                     "finished": finished or now, "retried": retry, "why": why,
+                     "stderr_tail": (err or "")[-500:]})
+        if retry:
             self.update(r["id"], ("dispatched", "running"), state="queued", tried=json.dumps(tried),
                         node=None, nomad_id=None, alloc_id=None, started=None, error=error,
-                        stdout_tail=out, stderr_tail=err)
-            log("failed", r["id"], "on", r["node"], error, "- retrying elsewhere")
+                        stdout_tail=out, stderr_tail=err, attempt_log=json.dumps(hist))
+            log("failed", r["id"], "on", r["node"], error, "- retrying elsewhere:", why)
         else:
             self.update(r["id"], ("dispatched", "running"), state="failed", tried=json.dumps(tried),
                         exit_code=code, started=started, finished=finished or now, run_s=wall,
-                        error=f"{error}: {(err or '')[-500:]}", stdout_tail=out, stderr_tail=err)
+                        error=f"{error}: {(err or '')[-500:]}", stdout_tail=out, stderr_tail=err,
+                        attempt_log=json.dumps(hist))
             log("failed", r["id"], "on", r["node"], error, "- giving up")
 
     def run_forever(self) -> None:
@@ -1285,7 +1324,7 @@ class Scheduler:
     # ---------------------------------------------------------------- views
     def job_view(self, r, full: bool = False) -> dict:
         d = dict(r)
-        for k in ("command", "inputs", "input_nodes", "needs", "tried", "estimate", "estimates"):
+        for k in ("command", "inputs", "input_nodes", "needs", "tried", "estimate", "estimates", "attempt_log"):
             d[k] = json.loads(d[k]) if d.get(k) else None
         d["gpu"], d["battery_ok"] = bool(d["gpu"]), bool(d["battery_ok"])
         if not full:
@@ -1407,7 +1446,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(200, res) if res else self.send(404, {"error": "no such job"})
             if method == "GET" and len(parts) == 3 and parts[0] == "jobs" and parts[2] == "logs":
                 kind = (q.get("type") or ["stdout"])[0]
-                path = s.log_path(parts[1], kind)
+                att = (q.get("attempt") or [""])[0]
+                path = s.log_path(parts[1], kind, int(att) if att else None)
                 if not os.path.exists(path):
                     return self.send(404, {"error": f"no saved {kind} for {parts[1]} (still running, "
                                                     "older than 24 h, or the job never started)"})
@@ -1640,7 +1680,8 @@ def cmd_wait(args) -> int:
 
 
 def cmd_logs(args) -> int:
-    api_raw(f"/jobs/{args.id}/logs?type={'stderr' if args.stderr else 'stdout'}", sys.stdout.buffer)
+    q = f"type={'stderr' if args.stderr else 'stdout'}" + (f"&attempt={args.attempt}" if args.attempt else "")
+    api_raw(f"/jobs/{args.id}/logs?{q}", sys.stdout.buffer)
     sys.stdout.flush()
     return 0
 
@@ -1696,6 +1737,7 @@ def main(argv: list[str] | None = None) -> int:
     lg = sub.add_parser("logs", help="a finished job's full stdout (or --stderr), kept 24 h")
     lg.add_argument("id")
     lg.add_argument("--stderr", action="store_true")
+    lg.add_argument("--attempt", type=int, help="a specific attempt's log (default: the latest)")
     c = sub.add_parser("cancel", help="cancel a queued or running job")
     c.add_argument("id")
     sh = sub.add_parser("show", help="one job as JSON (estimates per laptop, logs)")

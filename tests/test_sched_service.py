@@ -169,7 +169,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual({e["node"]: e["run"] for e in est}, {"fast": 10.0, "slow": 40.0})
 
     def test_failure_retries_elsewhere_then_fails(self):
-        jid = self.s.enqueue({"command": ["false"], "est_s": 100}, "tester")["id"]
+        jid = self.s.enqueue({"command": ["false"], "est_s": 100, "retries": 1}, "tester")["id"]
         self.s.step()
         first = self.row(jid)
         self.nomad.start(first["nomad_id"])
@@ -283,7 +283,7 @@ class DailyTest(unittest.TestCase):
 
     def test_preempt_requeues_elsewhere_without_using_an_attempt(self):
         self.s.daily_report("deb", {"state": "idle", "available": True})
-        jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100, "retries": 1}, "t")["id"]
         self.s.step()
         first = self.row(jid)
         self.assertEqual((first["node"], first["attempts"]), ("deb", 1))
@@ -386,3 +386,29 @@ class LogFilesTest(unittest.TestCase):
             sch.expire_logs(_t.time())
             self.assertTrue(os.path.exists(p))
             self.assertFalse(os.path.exists(old))
+
+
+class RetryPolicyTest(unittest.TestCase):
+    def test_infra_vs_own_result(self):
+        from lb.sched import is_infra_failure
+        self.assertFalse(is_infra_failure(1, "failed"))     # failing test: the job's answer
+        self.assertFalse(is_infra_failure(2, "failed"))
+        self.assertTrue(is_infra_failure(None, "failed"))   # no exit code
+        self.assertTrue(is_infra_failure(137, "failed"))    # SIGKILL / OOM
+        self.assertTrue(is_infra_failure(0, "lost"))        # laptop vanished
+
+
+class NoRetryByDefaultTest(ServiceTest):
+    def test_plain_nonzero_exit_is_final(self):
+        jid = self.s.enqueue({"command": ["false"], "est_s": 100}, "tester")["id"]
+        self.s.step()
+        first = self.row(jid)
+        self.nomad.start(first["nomad_id"])
+        self.nomad.end(first["nomad_id"], code=1)
+        self.s.step()
+        r = self.row(jid)
+        self.assertEqual((r["state"], r["attempts"], r["exit_code"]), ("failed", 1, 1))
+        log = json.loads(r["attempt_log"])
+        self.assertEqual(len(log), 1)
+        self.assertFalse(log[0]["retried"])
+        self.assertIn("not retried", log[0]["why"])
