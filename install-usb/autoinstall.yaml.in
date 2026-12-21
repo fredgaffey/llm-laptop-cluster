@@ -7,6 +7,11 @@ autoinstall:
   keyboard:
     layout: us
   timezone: Australia/Sydney
+  # netplan on Server cannot match Wi-Fi by pattern, only by exact name, so
+  # put this laptop's Wi-Fi card name (e.g. wlo1) into the config. The
+  # installer re-reads /autoinstall.yaml after early-commands.
+  early-commands:
+    - IF=$(ls /sys/class/net | grep -m1 '^wl' || echo wlan0); sed -i "s/LB_WIFI_IFACE/$IF/" /autoinstall.yaml
 @@NETWORK@@
   identity:
     hostname: lb-node          # renamed below to lb-<serial>
