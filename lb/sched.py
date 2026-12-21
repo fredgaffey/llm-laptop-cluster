@@ -1110,7 +1110,11 @@ class Scheduler:
                     code = int((ev.get("Details") or {}).get("exit_code", ev.get("ExitCode", 0)) or 0)
             ok = cs == "complete" and (code in (None, 0))
             self.finish(r, ok=ok, alloc=a, started=started, finished=finished, code=code, now=now,
-                        error=None if ok else f"{cs}, exit {code}", client_status=cs)
+                        error=None if ok else (
+                            f"{cs}, exit {code}" + (f": killed, most likely for using more than its --mem "
+                                                    f"{r['mem']} MB (limit {r['mem'] + max(256, r['mem'] // 10)} MB); "
+                                                    "resubmit with a bigger --mem" if code == 137 else "")),
+                        client_status=cs)
 
     def finish(self, r, ok: bool, now: float, alloc: dict | None = None, started: float | None = None,
                finished: float | None = None, code: int | None = None, error: str | None = None,
@@ -1874,6 +1878,12 @@ class Scheduler:
     def dash_data(self) -> dict:
         now = time.time()
         nodes = self.nodes_view()
+        listed = {n["name"] for n in nodes}
+        for r in self.db().execute("SELECT * FROM seen WHERE role != 'daily' ORDER BY node"):
+            if r["node"] not in listed and now - r["last_seen"] < self.FORGET_AFTER_S:
+                nodes.append({"name": r["node"], "role": r["role"], "down": True, "last_seen": r["last_seen"],
+                              "in_pool": False, "jobs": [], "cpu_total": 0, "cpu_free": 0,
+                              "mem_total": 0, "mem_free": 0, "cores": 0})
         maint = {}
         for m in self.maint_view():
             maint.setdefault(m["node"], m)
