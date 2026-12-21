@@ -10,12 +10,27 @@ bind_addr = "{{ ts_ip }}"
 server {
   enabled          = true
   bootstrap_expect = 1
+
+  # Spread, not bin-pack: send work to the least-busy laptops first, so one
+  # job doesn't land on the (slowest) server laptop while the rest sit idle.
+  default_scheduler_config {
+    scheduler_algorithm = "spread"
+  }
 }
 {% endif %}
 
 client {
   enabled = true
   servers = ["{{ nomad_server_ip | default(hub_ip) }}:4647"]
+{% if nomad_server | default(false) | bool %}
+
+  # The scheduler runs here too: keep a core and 1 GB out of the job pool so
+  # jobs on this laptop can never starve it.
+  reserved {
+    cpu    = 1000
+    memory = 1024
+  }
+{% endif %}
 
   meta {
     role    = "{{ role }}"

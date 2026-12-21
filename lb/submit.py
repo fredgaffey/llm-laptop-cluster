@@ -83,9 +83,13 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
               gpu: bool = False, inputs: list[str] | None = None, battery_ok: bool = False,
               held: dict[str, int] | None = None, job_id: str | None = None) -> dict:
     inputs = inputs or []
-    script = "set -e\ncd ~/lb-data\n"
     if inputs:
-        script += "git annex get -- " + " ".join(shlex.quote(p) for p in inputs) + "\n"
+        # Inputs live in the annex; a machine without it cannot run this job.
+        script = ("set -e\ncd ~/lb-data || { echo 'no ~/lb-data annex on '$(hostname) >&2; exit 1; }\n"
+                  "git annex get -- " + " ".join(shlex.quote(p) for p in inputs) + "\n")
+    else:
+        # No inputs: run in the annex if this machine has one, else in ~/work.
+        script = "set -e\nif [ -d ~/lb-data ]; then cd ~/lb-data; else mkdir -p ~/work && cd ~/work; fi\n"
     script += "exec " + shlex.join(command) + "\n"
 
     resources: dict = {"CPU": cpu, "MemoryMB": mem}

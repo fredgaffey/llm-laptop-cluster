@@ -7,9 +7,25 @@ import subprocess
 import urllib.request
 
 
+INVENTORY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "setup", "inventory.ini")
+
+
+def default_addr(inventory: str = INVENTORY) -> str:
+    """The Nomad server from setup/inventory.ini (nomad_server_ip). Nomad listens on
+    Tailscale addresses only, so 127.0.0.1 never works, even on the server itself."""
+    try:
+        for line in open(inventory):
+            line = line.split("#", 1)[0].strip()
+            if line.startswith("nomad_server_ip="):
+                return f"http://{line.split('=', 1)[1].strip()}:4646"
+    except OSError:
+        pass
+    return "http://127.0.0.1:4646"
+
+
 class Nomad:
     def __init__(self, addr: str | None = None, token: str | None = None):
-        self.addr = (addr or os.environ.get("NOMAD_ADDR") or "http://127.0.0.1:4646").rstrip("/")
+        self.addr = (addr or os.environ.get("NOMAD_ADDR") or default_addr()).rstrip("/")
         if token is None:
             token = os.environ.get("NOMAD_TOKEN")
         if token is None:
