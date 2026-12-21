@@ -313,6 +313,21 @@ MAX_ATTEMPTS = 2               # first try + one retry on a different laptop
 TAIL_BYTES = 4000
 NOMAD_PREFIX = "lbs-"          # every Nomad job this service creates; it only ever purges these
 ACTIVE = ("queued", "dispatched", "running")
+# Whole-laptop leases: leased -> dirty -> restoring -> ready (see lease()).
+#   ready -> draining -> leased -> dirty -> restoring -> ready (or needs-reinstall)
+# The decisions after a lease (keep / restore / wipe) are made by lb/lease.py on
+# a master (Mac/deb), which has SSH, Ansible and Claude; this service only
+# keeps the state and says when the pool is full.
+LEASE_DEFAULT_S = 6 * 3600
+LEASE_MAX_S = 7 * 86400        # per grant; --extend pushes the expiry out again
+DRAIN_DEADLINE_S = 3600        # running jobs get this long to finish before Nomad stops them
+STARVED_S = 120                # queued work that can't start on any clean laptop this long = pool full
+LEASE_HELD = ("draining", "leased", "dirty", "restoring", "needs-reinstall")   # no shared jobs there
+OWNER_STATES = ("clean", "dirty", "wipe")
+DECISIONS = ("KEEP", "RESTORE", "WIPE")
+SERVER_WARNING = ("this laptop runs the Nomad server and lb-sched: never stop, reconfigure or "
+                  "upgrade Nomad, lb-sched or Tailscale on it, and don't reboot it, or the whole "
+                  "cluster stops scheduling")
 FINAL = ("done", "failed", "cancelled")
 
 SCHEMA = """
@@ -332,6 +347,10 @@ CREATE TABLE IF NOT EXISTS runs(
   learned_s REAL, exit_code INT, est_run REAL, est_transfer REAL);
 CREATE TABLE IF NOT EXISTS cache(
   node TEXT, key TEXT, bytes INT, updated REAL, PRIMARY KEY(node, key));
+CREATE TABLE IF NOT EXISTS leases(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, node TEXT, owner TEXT, reason TEXT, state TEXT,
+  created REAL, expires REAL, released REAL, restored REAL, note TEXT, by TEXT, warning TEXT,
+  owner_state TEXT, decision TEXT, decision_why TEXT, baseline INT DEFAULT 0);
 """
 
 
@@ -440,6 +459,9 @@ class Scheduler:
         self.nodes: list[Node] = []
         self.node_info: dict[str, dict] = {}   # name -> {"id", "detail", "detail_at"}
         self.stats: dict[str, tuple[float, dict | None]] = {}
+        self.raw_nodes: list[dict] = []
+        self.starved: list[str] = []
+        self.state_dir = os.path.dirname(os.path.abspath(db_path))
         with self.db() as c:
             c.executescript(SCHEMA)
 
@@ -548,11 +570,15 @@ class Scheduler:
     def step(self) -> None:
         now = time.time()
         self.track(now)
-        nodes = self.snapshot(now)
+        all_nodes = self.snapshot(now)
+        self.lease_tick(now)
+        held = self.leased_nodes()
+        nodes = [n for n in all_nodes if n.name not in held]
         with self.lock:
             self.nodes = nodes
         rows = {r["id"]: r for r in self.db().execute("SELECT * FROM jobs WHERE state='queued'")}
-        if not rows or not nodes:
+        if not rows:
+            self.starved = []
             return
         queue = []
         for r in rows.values():
@@ -562,7 +588,9 @@ class Scheduler:
             if any(eligible(j, n) for n in nodes if n.name not in tried):
                 j.avoid = tried
             queue.append(j)
-        for d in plan(queue, nodes, self.history(), now, self.speeds):
+        decisions = plan(queue, nodes, self.history(), now, self.speeds)
+        self.note_starved(decisions, rows, now)
+        for d in decisions:
             r = rows[d.job]
             opts = json.dumps([est_dict(e) for e in d.options])
             if d.node:
@@ -591,6 +619,7 @@ class Scheduler:
     def snapshot(self, now: float) -> list[Node]:
         nomad = self.nomad
         raw = nomad._req("GET", "/v1/nodes?resources=true")
+        self.raw_nodes = raw
         allocs = nomad._req("GET", "/v1/allocations?resources=true&namespace=*") or []
         ours: dict[str, float] = {}
         mine_unplaced: dict[str, list[tuple[float, int, int]]] = {}
@@ -678,6 +707,16 @@ class Scheduler:
                 continue
             if cs not in ("complete", "failed", "lost"):
                 continue
+            if a.get("DesiredStatus") in ("stop", "evict") and cs != "complete":
+                # Stopped by Nomad (node drained for a lease, or lost): not the
+                # job's fault, so it doesn't use up an attempt.
+                self.purge(r["nomad_id"])
+                tried = sorted(set(json.loads(r["tried"] or "[]")) | {r["node"]})
+                self.update(r["id"], ("dispatched", "running"), state="queued", tried=json.dumps(tried),
+                            attempts=max((r["attempts"] or 1) - 1, 0), node=None, nomad_id=None,
+                            alloc_id=None, started=None)
+                log("stopped by Nomad", r["id"], "on", r["node"], "- requeued")
+                continue
             finished = nomad_time(task.get("FinishedAt")) or now
             code = None
             for ev in task.get("Events") or []:
@@ -730,6 +769,244 @@ class Scheduler:
             except Exception as e:      # Nomad restarting, network blip: keep going
                 log("step failed:", repr(e))
             time.sleep(max(0.5, LOOP_S - (time.time() - t)))
+
+
+    # ---------------------------------------------------------------- leases
+    # A lease gives one owner a whole laptop (sudo, system changes, reboots).
+    # Nomad drains it, then it is theirs until release or expiry. Then it is
+    # "dirty" (no shared jobs; the same owner may lease it again as it is)
+    # until lb/lease.py decides KEEP / RESTORE / WIPE and acts.
+    def lease_row(self, node: str):
+        return self.db().execute(
+            f"SELECT * FROM leases WHERE node=? AND state IN ({','.join('?' * len(LEASE_HELD))}) "
+            "ORDER BY id DESC LIMIT 1", (node, *LEASE_HELD)).fetchone()
+
+    def must_lease(self, node: str):
+        r = self.lease_row(node)
+        if r is None:
+            raise NotFound(f"{node} has no lease")
+        return r
+
+    def leased_nodes(self) -> set[str]:
+        return {r["node"] for r in self.db().execute(
+            f"SELECT node FROM leases WHERE state IN ({','.join('?' * len(LEASE_HELD))})", LEASE_HELD)}
+
+    def nomad_node(self, name: str) -> dict:
+        for n in self.nomad._req("GET", "/v1/nodes") or []:
+            if n["Name"] == name:
+                return n
+        raise NotFound(f"no Nomad node called {name!r}")
+
+    def is_server(self, n: dict) -> bool:
+        host = urllib.parse.urlparse(self.nomad.addr).hostname
+        return (n.get("HTTPAddr") or "").split(":")[0] == host
+
+    def set_meta(self, name: str, value: str | None) -> None:
+        try:
+            nid = self.nomad_node(name)["ID"]
+            self.nomad._req("POST", f"/v1/client/metadata?node_id={nid}", {"Meta": {"lb_lease": value}})
+        except Exception as e:      # only a label: never block a lease on it
+            log("meta lb_lease", name, e)
+
+    def set_eligible(self, name: str, yes: bool) -> None:
+        n = self.nomad_node(name)
+        if yes and n.get("Drain"):
+            self.nomad._req("POST", f"/v1/node/{n['ID']}/drain", {"DrainSpec": None, "MarkEligible": True})
+        self.nomad._req("POST", f"/v1/node/{n['ID']}/eligibility",
+                        {"Eligibility": "eligible" if yes else "ineligible"})
+
+    def set_state(self, r, state: str, **cols) -> dict:
+        cols["state"] = state
+        sets = ", ".join(f"{k}=?" for k in cols)
+        self.db().execute(f"UPDATE leases SET {sets} WHERE id=?", [*cols.values(), r["id"]])
+        log("lease", r["node"], r["state"], "->", state, cols.get("note") or "")
+        return self.lease_view(self.db().execute("SELECT * FROM leases WHERE id=?", (r["id"],)).fetchone())
+
+    def lease(self, spec: dict, by: str) -> dict:
+        name = str(spec.get("node") or "")
+        secs = float(spec.get("seconds") or LEASE_DEFAULT_S)
+        if not 60 <= secs <= LEASE_MAX_S:
+            raise ValueError(f"a lease lasts 60 s .. {LEASE_MAX_S // 86400} days (extend it later if needed)")
+        owner = str(spec.get("owner") or by)[:64]
+        reason = str(spec.get("reason") or "")[:300]
+        n = self.nomad_node(name)
+        now = time.time()
+        cur = self.lease_row(name)
+        if cur:
+            if cur["state"] == "dirty" and cur["owner"] == owner:
+                # Same owner again: its setup is still there, no drain needed.
+                self.set_meta(name, owner)
+                return self.set_state(cur, "leased", expires=now + secs, released=None, owner_state=None,
+                                      decision=None, decision_why=None,
+                                      reason=reason or cur["reason"], note="re-leased while dirty")
+            raise ValueError(f"{name} is {cur['state']} (owner {cur['owner']})")
+        warning = SERVER_WARNING if self.is_server(n) else None
+        self.nomad._req("POST", f"/v1/node/{n['ID']}/drain", {
+            "DrainSpec": {"Deadline": int(DRAIN_DEADLINE_S * 1e9), "IgnoreSystemJobs": False},
+            "MarkEligible": False, "Meta": {"message": f"lb-sched lease for {owner}: {reason}"[:200]}})
+        self.set_meta(name, owner)
+        cur = self.db().execute(
+            "INSERT INTO leases (node, owner, reason, state, created, expires, by, warning) VALUES (?,?,?,?,?,?,?,?)",
+            (name, owner, reason, "draining", now, now + secs, by, warning))
+        log("lease", name, "draining for", owner, fmt_s(secs), reason, "(SERVER)" if warning else "")
+        return self.lease_view(self.db().execute("SELECT * FROM leases WHERE id=?", (cur.lastrowid,)).fetchone())
+
+    def extend(self, name: str, secs: float) -> dict:
+        r = self.must_lease(name)
+        if r["state"] not in ("draining", "leased"):
+            raise ValueError(f"{name} is {r['state']}, not leased")
+        if not 60 <= secs <= LEASE_MAX_S:
+            raise ValueError(f"extend by 60 s .. {LEASE_MAX_S // 86400} days")
+        return self.set_state(r, r["state"], expires=max(r["expires"], time.time()) + secs,
+                              note=f"extended by {fmt_s(secs)}")
+
+    def release(self, name: str, owner_state: str | None = None, note: str = "released") -> dict:
+        r = self.must_lease(name)
+        if owner_state is not None and owner_state not in OWNER_STATES:
+            raise ValueError(f"state must be one of {OWNER_STATES}")
+        if r["state"] not in ("draining", "leased"):
+            return self.lease_view(r)
+        self.set_meta(name, f"dirty (was {r['owner']})")
+        return self.set_state(r, "dirty", released=time.time(), owner_state=owner_state,
+                              note=note + (f", owner says {owner_state}" if owner_state else ", owner said nothing"))
+
+    def decide(self, name: str, decision: str, why: str) -> dict:
+        r = self.must_lease(name)
+        if decision not in DECISIONS:
+            raise ValueError(f"decision must be one of {DECISIONS}")
+        if r["state"] != "dirty":
+            raise ValueError(f"{name} is {r['state']}, not dirty")
+        if decision == "WIPE":
+            return self.needs_reinstall(name, why, decision="WIPE")
+        return self.set_state(r, "dirty", decision=decision, decision_why=str(why)[:1000],
+                              note=f"decided {decision}")
+
+    def restoring(self, name: str) -> dict:
+        r = self.must_lease(name)
+        if r["state"] in ("draining", "leased"):
+            raise ValueError(f"{name} is still leased to {r['owner']}: release it first")
+        return self.set_state(r, "restoring", note="restore started")
+
+    def probe(self, name: str, timeout: float = 120) -> dict:
+        """The health-check part that goes through Nomad: client ready, and a
+        tiny pinned job runs there. Nomad eligibility goes on for this; lb-sched
+        still places no shared jobs there while the lease row is 'restoring'.
+        On failure the node goes back to ineligible."""
+        r = self.must_lease(name)
+        if r["state"] != "restoring":
+            raise ValueError(f"{name} is {r['state']}, not restoring")
+        n = self.nomad_node(name)
+        if n.get("Status") != "ready":
+            return {"ok": False, "error": f"Nomad client is {n.get('Status')}"}
+        self.set_eligible(name, True)
+        nomad_id = f"{NOMAD_PREFIX}probe-{name}-{secrets.token_hex(2)}"
+        row = {"id": nomad_id, "name": "lb-probe", "kind": "lb-probe", "origin": "lb-sched",
+               "command": json.dumps(["bash", "-c", "echo probe-ok $(hostname) $(nproc)"]),
+               "cpu": 100, "mem": 64, "gpu": 0, "inputs": "{}", "battery_ok": 1}
+        job = nomad_job(row, name, nomad_id)
+        job["Job"]["Constraints"] = [c for c in job["Job"]["Constraints"] if c["LTarget"] != "${meta.accepts}"]
+        result = {"ok": False, "error": "probe job did not finish in time"}
+        try:
+            self.nomad.submit(job)
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                allocs = self.nomad._req("GET", f"/v1/job/{nomad_id}/allocations") or []
+                a = max(allocs, key=lambda x: x.get("CreateIndex", 0)) if allocs else None
+                if a and a.get("ClientStatus") in ("complete", "failed", "lost"):
+                    out = self.logs(a["ID"], "stdout")
+                    ok = a["ClientStatus"] == "complete" and "probe-ok" in out
+                    result = {"ok": ok, "output": out.strip()[-200:]}
+                    if not ok:
+                        result["error"] = f"probe job {a['ClientStatus']}"
+                    break
+                time.sleep(2)
+        finally:
+            self.purge(nomad_id)
+            if not result["ok"]:
+                self.set_eligible(name, False)
+        return result
+
+    def ready(self, name: str, why: str = "") -> dict:
+        r = self.must_lease(name)
+        if r["state"] != "restoring":
+            raise ValueError(f"{name} is {r['state']}, not restoring")
+        n = self.nomad_node(name)
+        if n.get("Status") != "ready":
+            raise ValueError(f"{name}'s Nomad client is {n.get('Status')}, not ready")
+        self.set_eligible(name, True)
+        self.set_meta(name, None)
+        return self.set_state(r, "ready", restored=time.time(), note=("back in the pool: " + why)[:500])
+
+    def needs_reinstall(self, name: str, why: str, decision: str | None = None) -> dict:
+        r = self.must_lease(name)
+        try:
+            self.set_eligible(name, False)
+        except Exception as e:
+            log("ineligible", name, e)
+        self.set_meta(name, "needs-reinstall")
+        cols = {"decision": decision, "decision_why": str(why)[:1000]} if decision else {}
+        # TODO(reinstall): boot the laptop's USB stick once (efibootmgr --bootnext)
+        # and reboot; it reinstalls and comes back as itself; then onboard again.
+        return self.set_state(r, "needs-reinstall", note=("needs reinstall: " + str(why))[:500], **cols)
+
+    def baseline_path(self, r) -> str:
+        d = os.path.join(self.state_dir, "leases")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        return os.path.join(d, f"{r['id']}-{r['node']}.baseline")
+
+    def put_baseline(self, name: str, text: str) -> dict:
+        r = self.must_lease(name)
+        with open(self.baseline_path(r), "w") as f:
+            f.write(text)
+        self.db().execute("UPDATE leases SET baseline=1 WHERE id=?", (r["id"],))
+        return {"node": name, "lease": r["id"], "bytes": len(text)}
+
+    def get_baseline(self, name: str) -> str:
+        r = self.must_lease(name)
+        p = self.baseline_path(r)
+        if not os.path.exists(p):
+            raise NotFound(f"no baseline for {name}'s lease")
+        return open(p).read()
+
+    def lease_tick(self, now: float) -> None:
+        """draining -> leased once Nomad has finished draining; expiry -> dirty."""
+        rows = self.db().execute("SELECT * FROM leases WHERE state IN ('draining','leased')").fetchall()
+        if not rows:
+            return
+        by_name = {n["Name"]: n for n in (self.raw_nodes or [])}
+        for r in rows:
+            try:
+                if r["expires"] < now:
+                    self.release(r["node"], note="expired")
+                elif r["state"] == "draining" and r["node"] in by_name and not by_name[r["node"]].get("Drain"):
+                    self.set_state(r, "leased", note="drained")
+            except Exception as e:
+                log("lease tick", r["node"], e)
+
+    def note_starved(self, decisions: list[Decision], rows: dict, now: float) -> None:
+        """Pool full = a queued job, waiting over STARVED_S, that could not
+        start now on any clean laptop (every option has a wait, or none fits)."""
+        self.starved = [d.job for d in decisions if d.node is None
+                        and now - rows[d.job]["submitted"] > STARVED_S
+                        and all(e.wait > 0 for e in d.options)]
+
+    def reclaim_view(self) -> dict:
+        dirty = self.db().execute("SELECT * FROM leases WHERE state='dirty' ORDER BY released").fetchall()
+        return {"pool_full": bool(self.starved), "starved_jobs": list(self.starved),
+                "dirty": [self.lease_view(r) for r in dirty]}
+
+    def lease_view(self, r) -> dict:
+        d = dict(r)
+        d["left_s"] = round(d["expires"] - time.time()) if d["state"] in ("draining", "leased") else None
+        return d
+
+    def leases_view(self, all_: bool = False) -> list[dict]:
+        if all_:
+            rows = self.db().execute("SELECT * FROM leases ORDER BY id DESC LIMIT 100").fetchall()
+        else:
+            rows = self.db().execute(f"SELECT * FROM leases WHERE state IN ({','.join('?' * len(LEASE_HELD))}) "
+                                     "ORDER BY id DESC", LEASE_HELD).fetchall()
+        return [self.lease_view(r) for r in rows]
 
     # ---------------------------------------------------------------- views
     def job_view(self, r, full: bool = False) -> dict:
@@ -850,12 +1127,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(200, res) if res else self.send(404, {"error": "no such job"})
             if method == "GET" and parts == ["nodes"]:
                 return self.send(200, s.nodes_view())
+            if parts[:1] == ["leases"]:
+                body: dict = {}
+                if method == "POST":
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n > 20_000_000:
+                        return self.send(413, {"error": "too big"})
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                if len(parts) == 1:
+                    if method == "POST":
+                        return self.send(201, s.lease(body, who))
+                    if method == "GET":
+                        return self.send(200, s.leases_view("all" in q))
+                node = parts[1] if len(parts) > 1 else ""
+                if method == "DELETE" and len(parts) == 2:
+                    return self.send(200, s.release(node, (q.get("state") or [None])[0]))
+                act = parts[2] if len(parts) == 3 else ""
+                if method == "GET" and act == "baseline":
+                    return self.send(200, {"node": node, "text": s.get_baseline(node)})
+                if method == "POST":
+                    if act == "baseline":
+                        return self.send(200, s.put_baseline(node, str(body.get("text", ""))))
+                    if act == "extend":
+                        return self.send(200, s.extend(node, float(body.get("seconds") or 0)))
+                    if act == "decide":
+                        return self.send(200, s.decide(node, str(body.get("decision")), str(body.get("why", ""))))
+                    if act == "restore":
+                        return self.send(200, s.restoring(node))
+                    if act == "probe":
+                        return self.send(200, s.probe(node))
+                    if act == "ready":
+                        return self.send(200, s.ready(node, str(body.get("why", ""))))
+                    if act == "needs-reinstall":
+                        return self.send(200, s.needs_reinstall(node, str(body.get("why", ""))))
+            if method == "GET" and parts == ["reclaim"]:
+                return self.send(200, s.reclaim_view())
             if method == "GET" and parts == ["history"]:
                 rows = s.db().execute("SELECT * FROM history ORDER BY kind, node").fetchall()
                 return self.send(200, [dict(r) for r in rows])
             return self.send(404, {"error": "unknown path"})
+        except LookupError as e:
+            return self.send(404, {"error": str(e)})
         except (ValueError, TypeError, json.JSONDecodeError) as e:
             return self.send(400, {"error": str(e)})
+        except urllib.error.HTTPError as e:      # Nomad refused (e.g. token lacks node:write)
+            return self.send(502, {"error": f"Nomad said {e.code} {e.reason}"})
 
     def do_GET(self):
         self.route("GET")
@@ -925,6 +1241,13 @@ def cmd_status(args) -> int:
         print(f"{j['id']:<30} {j['state']:<10} {j['priority']:>3} {j['kind'][:16]:<16} {where:<10} {est:>12}  {note}")
     if not jobs:
         print("(no active jobs)")
+    leases = api("GET", "/leases")
+    if leases:
+        print(f"\n{'LEASED':<8} {'STATE':<15} {'OWNER':<18} {'LEFT':>6}  REASON / NOTE")
+        for l in leases:
+            print(f"{l['node']:<8} {l['state']:<15} {l['owner'][:18]:<18} {fmt_s(l['left_s']):>6}  "
+                  f"{(l['reason'] or '')[:40]}" + (f"  [{l['decision']}]" if l.get("decision") else "")
+                  + ("  ** NOMAD SERVER **" if l.get("warning") else ""))
     print(f"\n{'LAPTOP':<8} {'SPEED':>5} {'IDLE':>5} {'CPU FREE':>13} {'MEM FREE':>13}  JOBS")
     for n in nodes:
         print(f"{n['name']:<8} {n['speed']:>5.2f} {n['idle_frac']:>5.0%} {n['cpu_free']:>6}/{n['cpu_total']:<6} "
@@ -952,6 +1275,21 @@ def cmd_wait(args) -> int:
     if j["state"] == "done":
         return int(j.get("exit_code") or 0)
     return int(j.get("exit_code") or 1) or 1
+
+
+def parse_duration(s: str) -> float:
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", s.strip())
+    if not m:
+        raise SystemExit(f"lb-sched: not a duration: {s!r} (e.g. 90m, 6h, 2d)")
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def coord_log(line: str) -> None:
+    """START/STOP lines in ~/usage-coord/log.md (on the Mac), where sessions announce big work."""
+    path = os.path.expanduser("~/usage-coord/log.md")
+    if os.path.isdir(os.path.dirname(path)):
+        with open(path, "a") as f:
+            f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + " " + line + "\n")
 
 
 def cmd_serve(args) -> int:
@@ -990,7 +1328,35 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("id")
     sh = sub.add_parser("show", help="one job as JSON (estimates per laptop, logs)")
     sh.add_argument("id")
+    ls = sub.add_parser("lease", help="a whole laptop for one owner (sudo, system changes); see lb/lease.py")
+    ls.add_argument("node")
+    ls.add_argument("--for", dest="duration", default="6h", help="how long (90m, 6h, 2d; max 7d per grant)")
+    ls.add_argument("--reason", help="what it is for (required for a new lease)")
+    ls.add_argument("--owner", help="who holds it (default: this machine's name)")
+    ls.add_argument("--extend", action="store_true", help="push the expiry out by --for")
+    ls.add_argument("--release", action="store_true", help="end the lease")
+    ls.add_argument("--state", choices=["clean", "dirty", "wipe"], help="with --release: what you left")
+    sub.add_parser("leases", help="current leases as JSON")
+    rc = sub.add_parser("reclaim", help="decide and act on dirty laptops (run on a master: Mac or deb)")
+    rc.add_argument("--force", action="store_true", help="restore now even if the pool isn't full")
+    rc.add_argument("--loop", type=float, metavar="SECONDS", help="keep going, every SECONDS")
+    rs = sub.add_parser("restore", help="restore one dirty laptop now (plays + health check)")
+    rs.add_argument("node")
     args = ap.parse_args(argv)
+    if args.cmd in ("lease", "reclaim", "restore"):
+        from lb import lease as L
+        if args.cmd == "lease":
+            return L.main_lease(args)
+        if args.cmd == "restore":
+            return 0 if L.restore(args.node) else 1
+        while True:
+            L.reclaim_once(force=args.force)
+            if not args.loop:
+                return 0
+            time.sleep(args.loop)
+    if args.cmd == "leases":
+        print(json.dumps(api("GET", "/leases"), indent=1))
+        return 0
     if args.cmd == "serve":
         return cmd_serve(args)
     if args.cmd == "status":
