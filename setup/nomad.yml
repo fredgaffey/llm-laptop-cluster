@@ -1,0 +1,72 @@
+# Nomad cluster for the compute laptops: wombat is the server (nomad_server=true
+# in inventory.ini), every compute laptop is a client. Everything binds to the
+# node's Tailscale address. deb and the Mac are NOT touched (role != compute).
+#
+#   ansible-playbook nomad.yml --limit newlaptop -e @/path/become.yml
+#
+# New laptop: just an inventory line (role=compute). Run the server first
+# if it is also changing (wombat), then the clients.
+
+- name: Nomad on compute laptops
+  hosts: linux
+  become: true
+  vars:
+    nomad_config_dir: /etc/nomad.d
+    nomad_data_dir: /opt/nomad/data
+  tasks:
+    - name: Only compute laptops
+      ansible.builtin.meta: end_host
+      when: role | default('') != 'compute'
+
+    - name: Tailscale address of this node
+      ansible.builtin.command: tailscale ip -4
+      register: ts
+      changed_when: false
+      check_mode: false
+
+    - ansible.builtin.set_fact:
+        ts_ip: "{{ ts.stdout_lines[0] }}"
+
+    - name: Nomad config (server on nomad_server=true, client everywhere)
+      ansible.builtin.template:
+        src: templates/nomad.hcl.j2
+        dest: "{{ nomad_config_dir }}/nomad.hcl"
+        owner: root
+        group: fred
+        mode: "0640"
+      notify: restart nomad
+
+    - name: Nomad enabled and running
+      ansible.builtin.systemd:
+        name: nomad
+        enabled: true
+        state: started
+
+    - name: Flush so the server is up before ACL bootstrap
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for the Nomad server
+      when: nomad_server | default(false) | bool
+      ansible.builtin.uri:
+        url: "http://{{ ts_ip }}:4646/v1/status/leader"
+      register: leader
+      until: leader.status == 200 and leader.json | length > 0
+      retries: 30
+      delay: 2
+
+    # ACLs are on, so the new server needs a one-time bootstrap. The management
+    # token stays on the server (root-only); `sudo jq -r .SecretID` reads it.
+    - name: Bootstrap Nomad ACLs once (token saved on the server)
+      when: nomad_server | default(false) | bool
+      ansible.builtin.shell: >
+        NOMAD_ADDR=http://{{ ts_ip }}:4646 nomad acl bootstrap -json
+        > {{ nomad_config_dir }}/bootstrap.json && chmod 600 {{ nomad_config_dir }}/bootstrap.json
+      args:
+        creates: "{{ nomad_config_dir }}/bootstrap.json"
+
+  handlers:
+    - name: restart nomad
+      ansible.builtin.systemd:
+        name: nomad
+        state: restarted
+        daemon_reload: true

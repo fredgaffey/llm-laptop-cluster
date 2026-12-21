@@ -1,0 +1,79 @@
+# Wired Ethernet for compute laptops (USB 3 RTL8153 gigabit adapters, r8152).
+# Replaces /etc/netplan/90-lb-any-wired.yaml (the Wi-Fi file is never touched).
+# - matches any USB/wired NIC (en*), DHCP, optional: boot never waits for it
+# - route metric 100 < Wi-Fi's 600, so wired wins when present, Wi-Fi is fallback
+# Validates with `netplan generate`; applies only if that succeeds. Run one
+# node at a time (serial: 1) and it checks Tailscale is still reachable.
+#
+#   ansible-playbook wired.yml --limit possum -e @/path/become.yml
+
+- name: Wired Ethernet netplan
+  hosts: linux
+  become: true
+  serial: 1
+  vars:
+    netplan_file: /etc/netplan/90-lb-any-wired.yaml
+  tasks:
+    - name: Only compute laptops
+      ansible.builtin.meta: end_host
+      when: role | default('') != 'compute'
+
+    - name: Netplan for wired Ethernet
+      ansible.builtin.copy:
+        dest: "{{ netplan_file }}"
+        owner: root
+        group: root
+        mode: "0600"
+        backup: true
+        content: |
+          # Managed by load_balancer/setup/wired.yml
+          network:
+            version: 2
+            ethernets:
+              any-wired:
+                match:
+                  name: "en*"
+                dhcp4: true
+                dhcp6: false
+                optional: true
+                dhcp4-overrides:
+                  route-metric: 100
+      register: np
+
+    - name: Validate (does not change the running network)
+      when: np.changed
+      ansible.builtin.command: netplan generate
+      register: gen
+      failed_when: false
+
+    - name: Put the old file back if it does not validate
+      when: np.changed and gen.rc != 0
+      ansible.builtin.copy:
+        src: "{{ np.backup_file }}"
+        dest: "{{ netplan_file }}"
+        remote_src: true
+        mode: "0600"
+
+    - name: Stop on invalid netplan
+      when: np.changed and gen.rc != 0
+      ansible.builtin.fail:
+        msg: "netplan generate failed; previous file restored"
+
+    - name: Apply
+      when: np.changed
+      ansible.builtin.command: netplan apply
+
+    - name: Still reachable over Tailscale?
+      when: np.changed
+      delegate_to: localhost
+      become: false
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 22
+        timeout: 60
+
+    - name: Remove the backup (keeps /etc/netplan clean)
+      when: np.changed and np.backup_file is defined
+      ansible.builtin.file:
+        path: "{{ np.backup_file }}"
+        state: absent
