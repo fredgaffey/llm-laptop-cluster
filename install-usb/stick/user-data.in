@@ -66,6 +66,10 @@ autoinstall:
       mkdir -p /target/opt/lb-install
       cp -r /run/lb/late.d /run/lb/firstboot.d /run/lb/secrets /run/lb/tailscale.tgz /target/opt/lb-install/
       chmod -R go-rwx /target/opt/lb-install
+    # Wi-Fi program. The installer only adds it when it installed over Wi-Fi,
+    # so a laptop installed over a cable/tether came up with no Wi-Fi (emu).
+    # It is in the ISO's own package pool, so this works offline.
+    - curtin in-target --target=/target -- apt-get install -y wpasupplicant || echo "wpasupplicant not installed"
     - |
       for s in /target/opt/lb-install/late.d/*.sh; do
         [ -f "$s" ] || continue
