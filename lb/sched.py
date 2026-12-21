@@ -1745,7 +1745,8 @@ class Scheduler:
         return {"ok": True, "devices": self.db().execute("SELECT COUNT(*) FROM push_subs").fetchone()[0]}
 
     HW_FIELDS = {"load1": float, "temp_c": int, "battery": int, "on_ac": bool,
-                 "mem_avail_gb": float, "disk_free_gb": float}
+                 "mem_avail_gb": float, "disk_free_gb": float,
+                 "mem_total_gb": float}
 
     def put_hw(self, node: str, body: dict) -> dict:
         """A laptop's own report (load, temperature, battery, charger). Unauthenticated
@@ -1785,6 +1786,7 @@ class Scheduler:
                     rep = {}
                 hw = {"load1": rep.get("load1"), "on_ac": rep.get("on_ac"),
                       "battery": rep.get("battery"), "temp_c": rep.get("temp_c"),
+                      "mem_total_gb": rep.get("mem_total_gb"),
                       "mem_avail_gb": rep.get("mem_free_gb"), "disk_free_gb": rep.get("disk_free_gb"),
                       "gpu": rep.get("gpu_stats"), "at": daily[n["name"]]["at"]}
                 hw = {k: v for k, v in hw.items() if v is not None}

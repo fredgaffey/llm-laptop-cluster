@@ -155,6 +155,8 @@ function nodeCard(n) {
     tag = `<span class="tag ${m.state === "ready" ? "good" : "warn"}">maintenance · ${m.state === "ready" ? "READY" : esc(m.state)}</span>`;
   } else if (!n.in_pool) tag = `<span class="tag warn">leased</span>`;
   const coresUsed = ((n.cpu_total - n.cpu_free) / 1000).toFixed(1).replace(/\.0$/, "");
+  const cores = n.cores || n.cpu_total / 1000;
+  const memTotGb = hw.mem_total_gb || null;
   const facts = [];
   if (hw.load1 != null) facts.push(`load ${hw.load1.toFixed(1)}`);
   if (hw.temp_c != null) facts.push(`<span class="${hw.temp_c >= 95 ? "badv" : hw.temp_c >= 85 ? "warnv" : ""}">${hw.temp_c}°C</span>`);
@@ -166,8 +168,10 @@ function nodeCard(n) {
   const stale = hw.age_s != null && hw.age_s > 90 ? ` <span class="stale">(no report ${dur(hw.age_s)})</span>` : "";
   return `<div class="card ${n.in_pool === false && n.role !== "daily" ? "off" : ""}">
     <div class="name"><span>${esc(n.name)}</span>${tag}</div>
-    ${meter("cores booked", coresUsed, n.cores || n.cpu_total / 1000, "")}
-    ${meter("memory booked", ((n.mem_total - n.mem_free) / 1024).toFixed(1), (n.mem_total / 1024).toFixed(0), " GB")}
+    ${hw.load1 != null ? meter("CPU in use (real load)", Math.min(hw.load1, cores).toFixed(1), cores, " cores") : ""}
+    ${hw.mem_avail_gb != null && memTotGb ? meter("memory in use (real)", Math.max(memTotGb - hw.mem_avail_gb, 0).toFixed(1), memTotGb.toFixed(0), " GB") : ""}
+    ${n.role === "daily" && !n.jobs.length ? "" : meter("cores booked by jobs", coresUsed, cores, "")}
+    ${n.role === "daily" && !n.jobs.length ? "" : meter("memory booked by jobs", ((n.mem_total - n.mem_free) / 1024).toFixed(1), (n.mem_total / 1024).toFixed(0), " GB")}
     ${gpu}
     <div class="facts">${facts.join("") ? facts.join(" · ") : "<span>no hardware report</span>"}${stale}</div>
     ${mline}

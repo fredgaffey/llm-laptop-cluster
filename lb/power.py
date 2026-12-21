@@ -57,6 +57,17 @@ def battery_pct() -> int | None:
     return None
 
 
+def mem_total_gb() -> float | None:
+    """Physical memory in GB (Linux sysconf; macOS hw.memsize)."""
+    try:
+        if platform.system() == "Darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5).stdout
+            return round(int(out) / 2**30, 1)
+        return round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30, 1)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def temp_c() -> int | None:
     """Hottest thermal zone (Linux); None elsewhere."""
     best = None

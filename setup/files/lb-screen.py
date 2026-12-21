@@ -79,7 +79,8 @@ def report(name, load, temps, cap, ac, avail, free_disk):
         free_gb = float(sh("df -BG --output=avail / | tail -1").strip().rstrip("G") or 0)
         body = {"load1": float(load[0]), "temp_c": max(temps) // 1000 if temps else None,
                 "battery": int(cap) if cap.isdigit() else None, "on_ac": ac == "on charger",
-                "mem_avail_gb": round(avail, 1), "disk_free_gb": free_gb}
+                "mem_avail_gb": round(avail, 1), "disk_free_gb": free_gb,
+                "mem_total_gb": round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30, 1)}
         req = urllib.request.Request(f"{url}/hw/{name}", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"}, method="POST")
         urllib.request.urlopen(req, timeout=3).read()

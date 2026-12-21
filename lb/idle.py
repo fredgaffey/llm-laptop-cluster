@@ -62,7 +62,7 @@ import urllib.error
 import urllib.request
 
 from lb.nomad import Nomad
-from lb.power import battery_pct, temp_c
+from lb.power import battery_pct, mem_total_gb, temp_c
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONF_DIR = os.path.expanduser("~/.config/lb")
@@ -631,6 +631,7 @@ class Watcher:
                 "on_ac": o.on_ac, "jobs": allocs, "fake": fake, "os": platform.system().lower(),
                 "gpu_stats": gpu_stats(), "load1": round(os.getloadavg()[0], 2),
                 "battery": battery_pct(), "temp_c": temp_c(),
+                "mem_total_gb": mem_total_gb(),
                 "gpu_ok": self.gpu_state[0], "gpu_why": self.gpu_state[1], "gpu_jobs": self.gpu_allocs,
                 "paused_s": round(now - self.policy.paused_since) if self.policy.paused else None}
         try:
