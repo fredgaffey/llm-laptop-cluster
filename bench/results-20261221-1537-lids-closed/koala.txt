@@ -1,0 +1,23 @@
+lid closed
+temp_start 44050
+host koala
+nproc 12
+mem_gb 15
+load_before 0.42
+on_ac 1
+cpu1_gbs 1.82
+py1_mops 13.7
+all_w0 gbs=17.56 temp=77 mhz=1143 load=5.04
+all_w1 gbs=17.55 temp=86 mhz=1258 load=7.78
+all_w2 gbs=16.98 temp=88 mhz=1486 load=9.45
+all_w3 gbs=16.81 temp=89 mhz=1130 load=10.45
+all_w4 gbs=15.56 temp=85 mhz=1214 load=11.06
+all_w5 gbs=13.75 temp=81 mhz=1215 load=11.43
+all_w6 gbs=14.23 temp=82 mhz=1355 load=11.66
+all_w7 gbs=14.52 temp=82 mhz=1040 load=11.79
+all_w8 gbs=13.94 temp=80 mhz=1200 load=11.88
+all_w9 gbs=13.94 temp=80 mhz=998 load=11.93
+disk_write_mbs 628
+disk_read_mbs 781
+disk_free_gb 434
+done 1
