@@ -104,7 +104,14 @@ while sleep 15; do
     systemctl restart wpa_supplicant 2>/dev/null; netplan apply 2>/dev/null
   elif [ "$out" -ge 600 ] && [ "$step" -lt 3 ]; then step=3
     up=$(cut -d. -f1 /proc/uptime); last=$(stat -c %Y /var/lib/lb-netwatch.reboot 2>/dev/null || echo 0)
-    if [ "$up" -ge 900 ] && [ $(( now - last )) -ge 3600 ]; then
+    home=$(W list_networks | awk -F'\t' 'NR==2{print $2}')
+    W scan >/dev/null; sleep 5
+    if [ -n "$home" ] && ! W scan_results | grep -qF "$home"; then
+      # The home Wi-Fi isn't on the air at all: the router is down for everyone.
+      # A reboot fixes nothing; jobs keep running; wait for it.
+      log "down ${out}s: home Wi-Fi '$home' not on the air - house-wide outage, not rebooting"; step=2
+      down_since=$(( now - 300 ))               # look again in ~5 min
+    elif [ "$up" -ge 900 ] && [ $(( now - last )) -ge 3600 ]; then
       freeze_jobs; log "down ${out}s: rebooting"; touch /var/lib/lb-netwatch.reboot; systemctl reboot
     else log "down ${out}s: would reboot, but booted or rebooted for this recently"; fi
   fi
