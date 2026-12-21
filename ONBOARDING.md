@@ -17,13 +17,24 @@ Plays live in `setup/`. The laptop must be on Tailscale (appears as `lb-xxxxxx`)
    - `ansible-playbook wired.yml --limit numbat`   (USB Ethernet netplan; one node at a time)
 5. Check: `ssh wombat` then
    `NOMAD_ADDR=http://100.79.119.47:4646 NOMAD_TOKEN=$(sudo jq -r .SecretID /etc/nomad-acl/bootstrap.json) nomad node status`
-6. Update NODES.md, commit.
+6. Benchmark it for the scheduler's speed table (about 6 min of full CPU; run it while
+   the laptop is otherwise idle, lid as it will normally be):
+   `d=bench/results-$(date +%Y%m%d-%H%M); mkdir -p $d; ssh numbat 'bash -s' < bench/bench.sh > $d/numbat.txt`
+   then copy it to the hub: `ansible-playbook setup/sched.yml -e @/tmp/b.yml` (the hub
+   uses each laptop's newest finished run; until then the laptop counts as speed 1.0).
+   `python3 -m lb.sched status` should list it.
+7. Update NODES.md, commit.
 
 `setup/onboard.sh NAME TS_IP "comment"` does steps 2-4 for you (it asks for no
 password on the command line: it reads `ANSIBLE_BECOME_PASS` from the environment,
 default `password`).
 
 ## Notes
+- The scheduler (lb-sched) runs on the Nomad server laptop; re-run `setup/sched.yml`
+  after changing lb/ or bench/. If the server laptop ever moves, run that play for the
+  new one (its sched.db in /var/lib/lb-sched holds the queue, history and leases).
+- After a whole-laptop lease, `setup/restore.sh NAME` re-runs these plays on one laptop
+  (`python3 -m lb.sched reclaim` / `restore NAME` do it for you).
 - Nomad server: the node with `nomad_server=true` (wombat). Clients find it via
   `nomad_server_ip` in inventory.ini. ACL token: `/etc/nomad-acl/bootstrap.json` on wombat (root).
 - Wired: r8152 USB gigabit gets metric 100 (beats Wi-Fi 600); any other wired link
