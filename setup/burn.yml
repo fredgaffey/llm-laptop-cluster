@@ -1,0 +1,34 @@
+# lb-burn runner on deb: always on and signed in to Claude Code. It asks the ledger
+# (GET /burn/plan) every 2 min and starts burn agents only when the plan says so:
+# late in the week, in the usage Fred isn't using. Tasks come from any machine:
+#   python3 -m lb.burn add "task text" --dir ~/repo   (the folder must exist on deb)
+- name: lb-burn runner (deb)
+  hosts: deb
+  gather_facts: false
+  tasks:
+    - name: Unit
+      ansible.builtin.copy:
+        dest: "/home/{{ ansible_user }}/.config/systemd/user/lb-burn.service"
+        mode: "0644"
+        content: |
+          # Managed by load_balancer/setup/burn.yml
+          [Unit]
+          Description=lb-burn: run queued Claude tasks in spare weekly usage
+          After=network-online.target
+          [Service]
+          WorkingDirectory=%h/random_stuff/load_balancer
+          Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+          ExecStart=/usr/bin/python3 -u -m lb.burn run --live
+          Restart=always
+          RestartSec=60
+          # The agents' heavy commands go to the cluster; keep deb responsive anyway
+          CPUWeight=20
+          [Install]
+          WantedBy=default.target
+      register: unit
+    - name: Enable and (re)start
+      ansible.builtin.shell: |
+        systemctl --user daemon-reload
+        systemctl --user enable lb-burn.service
+        systemctl --user {{ 'restart' if unit.changed else 'start' }} lb-burn.service
+      changed_when: unit.changed

@@ -177,6 +177,7 @@
     - name: Login sessions (Fred's desktop, his SSH) at the top CPU weight
       when: role == 'daily'
       block:
+        - ansible.builtin.file: {path: /etc/systemd/system/session-.scope.d, state: directory, mode: "0755"}
         - ansible.builtin.copy:
             dest: /etc/systemd/system/session-.scope.d/lb-fred-first.conf
             content: |

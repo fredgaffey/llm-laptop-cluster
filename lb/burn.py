@@ -174,6 +174,14 @@ When done, write RESULT.md: what you did, what works, what is left."""
 
 def start_task(t: dict, live: bool) -> subprocess.Popen | None:
     base = os.path.expanduser(t["dir"] or "~")
+    # Tasks run on the runner's host (deb): the folder must exist there, or the agent
+    # would work in an empty directory.
+    if t["dir"] and not os.path.isdir(base):
+        print(f"SKIP task {t['id']}: {t['dir']} does not exist on {os.uname().nodename}", flush=True)
+        if live:
+            _api("POST", "/burn/tasks", {"id": t["id"], "state": "failed", "finished": time.time(),
+                                         "result": f"{t['dir']} not on {os.uname().nodename}"})
+        return None
     wt = os.path.join(BURN_ROOT, f"t{t['id']}")
     plan_cmd = ["claude", "-p", PLAN_PROMPT.format(text=t["text"], wt=wt), "--model", "opus",
                 "--permission-mode", "auto"]
