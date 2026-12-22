@@ -92,6 +92,7 @@ class Job:
     daily: bool = False                    # may run on the idle-only daily laptops (Mac, deb)
     only: str = ""                         # --node X: run only on this laptop (debugging/repro)
     exclusive: bool = False                # --exclusive: a whole laptop to itself (timing runs)
+    filler: bool = False                   # BOINC-style filler: only spare room, stopped for any real job
 
 
 def eligible(job: Job, node: Node) -> bool:
@@ -430,6 +431,8 @@ SNAP_WAIT_MIN_RUN_S = 15 * 60   # ... if it had run this long (else restarting e
 PEAK_RE = re.compile(r"^lb: peak memory (\d+) MB", re.M)
 CPU_RE = re.compile(r"^lb: cpu (\d+) core-seconds over (\d+) s", re.M)   # ... and its average cores   # printed by lb.submit's guard at the end
 LEARNED_BOOKING = True          # book what a kind really uses; the guard freezes a job if the laptop runs short
+FILLER_HOLD_S = 120             # after a filler gives way, the new job gets the laptop this long
+FILLER_FEED_S = 60              # how often the scheduler tops up the filler jobs (filler.json)
 REAL_MEM_HEADROOM_MB = 1024    # placement leaves this much of a laptop's measured free RAM untouched
 MEM_LEARN_MIN_RUNS = 3          # past successful runs of a kind before --mem is learned / checked
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
@@ -617,7 +620,8 @@ def job_from_row(r) -> Job:
                os=(r["os"] if "os" in r.keys() else None) or "linux",
                arch=(r["arch"] if "arch" in r.keys() else None) or "any",
                daily=bool(r["daily"]) if "daily" in r.keys() else False,
-               only=(r["only"] if "only" in r.keys() else None) or "")
+               only=(r["only"] if "only" in r.keys() else None) or "",
+               filler=bool(r["filler"]) if "filler" in r.keys() else False)
 
 
 def est_dict(e: Estimate | None) -> dict | None:
@@ -697,7 +701,7 @@ class Scheduler:
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"), ("cannot_at", "TEXT DEFAULT '{}'"),
                               ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
-                              ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0"),
+                              ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0"), ("filler", "INT DEFAULT 0"),
                               ("cores_used", "REAL"), ("back_by", "REAL")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
@@ -823,7 +827,9 @@ class Scheduler:
                    retries=num("retries", 0, 0, MAX_RETRIES), daily=int(bool(spec.get("daily"))),
                    grp=(str(spec["group"])[:64] if spec.get("group") else None),
                    only=(str(spec["node"])[:64] if spec.get("node") else None),
-                   exclusive=int(bool(spec.get("exclusive"))))
+                   exclusive=int(bool(spec.get("exclusive"))), filler=int(bool(spec.get("filler"))))
+        if row["filler"]:
+            row["priority"] = -100
         self.db().execute(f"INSERT INTO jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                           list(row.values()))
         log("queued", job_id, "kind", kind, "prio", row["priority"], "by", submitter)
@@ -1006,6 +1012,7 @@ class Scheduler:
         all_nodes = self.snapshot(now)
         self.lease_tick(now)
         self.maint_tick(now)
+        self.feed_fillers(now)
         held = self.leased_nodes() | set(self.maint_nodes())
         avail = self.daily_available(now)
         gpu_has, gpu_ok = self.daily_gpu(now)
@@ -1036,16 +1043,31 @@ class Scheduler:
         # Real memory: a laptop can't take more than it has free right now, measured
         # (booked figures can be off either way; this is the safety net for booking
         # learned peaks below instead of what jobs ask for).
+        measured: dict[str, int] = {}
         for n in nodes:
             hw = self.hw.get(n.name) or {}
             if n.role != "daily" and hw.get("mem_avail_gb") is not None and now - (hw.get("at") or 0) < 180:
                 # BOINC's memory counts as free: its governor pauses it (tasks leave
                 # memory) as soon as a new lb job starts or free RAM runs low
                 avail_mb = (hw["mem_avail_gb"] + (hw.get("boinc_mem_gb") or 0)) * 1024
-                n.mem_free = min(n.mem_free, int(avail_mb) - REAL_MEM_HEADROOM_MB)
+                measured[n.name] = int(avail_mb) - REAL_MEM_HEADROOM_MB
+                n.mem_free = min(n.mem_free, measured[n.name])
                 # ...and its cores (lowest priority, CPUWeight=1): not "work Nomad can't see"
                 if hw.get("nice_cores") and n.cores:
                     n.idle_frac = min(1.0, n.idle_frac + hw["nice_cores"] / n.cores)
+        # Fillers (BOINC): real jobs see the room fillers hold as free (a filler is
+        # stopped for them); fillers get only what is really free, after real jobs.
+        fill_rows = {jid: r for jid, r in rows.items() if "filler" in r.keys() and r["filler"]}
+        for jid in fill_rows:
+            del rows[jid]
+        fill_on: dict[str, list] = {}
+        for fr in self.db().execute("SELECT * FROM jobs WHERE filler=1 AND state IN ('dispatched','running')"):
+            fill_on.setdefault(fr["node"], []).append(fr)
+        real = {n.name: (n.cpu_free, n.mem_free) for n in nodes}
+        for n in nodes:
+            for fr in fill_on.get(n.name, []):
+                n.cpu_free += fr["cpu"]
+                n.mem_free = min(n.mem_free + (fr["mem_book"] or fr["mem"]), measured.get(n.name, 1 << 30))
         fits: dict[str, int | None] = {}
         self._book: dict[str, int] = {}
         self._book_cpu: dict[str, int] = {}
@@ -1077,8 +1099,39 @@ class Scheduler:
             # Laptops the job said it can't run on (exit 75): never, even if nowhere else is free.
             j.avoid |= self.cannot_now(r, now)
             queue.append(j)
-        decisions = plan(queue, nodes, self.history(), now, self.speeds, self.usage(now))
+        decisions = plan(queue, nodes, self.history(), now, self.speeds, self.usage(now)) if queue else []
         self.note_starved(decisions, rows, now)
+        # Real jobs placed where they need a filler's room: that filler gives way first.
+        by_id = {j.id: j for j in queue}
+        placed: dict[str, list[int]] = {}
+        for d in decisions:
+            if d.node:
+                j = by_id[d.job]
+                c = whole(j, next(n for n in nodes if n.name == d.node))
+                t = placed.setdefault(d.node, [0, 0])
+                t[0] += c.cpu
+                t[1] += c.mem
+        hold = getattr(self, "_filler_hold", {})
+        self._filler_hold = hold
+        for node, (c, m) in placed.items():
+            if fill_on.get(node) and (c > real.get(node, (0, 0))[0] or m > real.get(node, (0, 0))[1]):
+                self.drop_fillers(node, "a job needs its room")
+                hold[node] = now + FILLER_HOLD_S
+                fill_on.pop(node)
+        for jid, r in fill_rows.items():
+            node = r["only"]
+            n = next((x for x in nodes if x.name == node), None)
+            cpu_free, mem_free = real.get(node, (0, 0))
+            cores = min(r["cpu"], int(cpu_free // CPU_PER_CORE) * CPU_PER_CORE)
+            mem = min(r["mem"], mem_free - 1024)
+            if n is None or fill_on.get(node) or node in placed or hold.get(node, 0) > now \
+                    or cores < CPU_PER_CORE or mem < 512:
+                self.update(jid, ("queued",), why="filler: waits for spare cores on " + str(node))
+                continue
+            self._book[jid] = mem
+            self._book_cpu[jid] = cores
+            decisions.append(Decision(job=jid, node=node, est=None))
+            rows[jid] = r
         gpu_placed: set[str] = set()
         todo: list[tuple] = []
         for d in decisions:
@@ -1546,6 +1599,49 @@ class Scheduler:
                 pass
             out[r["node"]] = d
         return out
+
+    def drop_fillers(self, node: str, reason: str) -> list[str]:
+        """Stop the filler jobs on a laptop (a real job needs the room) and put them
+        back in the queue. Not a failure, no attempt used: a filler's work (BOINC)
+        keeps its own checkpoints."""
+        moved = []
+        for r in self.db().execute("SELECT * FROM jobs WHERE node=? AND filler=1 AND state IN ('dispatched','running')",
+                                   (node,)).fetchall():
+            if self.update(r["id"], ("dispatched", "running"), state="queued", node=None, nomad_id=None,
+                           alloc_id=None, started=None, attempts=max((r["attempts"] or 1) - 1, 0),
+                           held_for=None, why=f"filler: gave way on {node} ({reason})"):
+                if r["nomad_id"]:
+                    self.purge(r["nomad_id"])
+                moved.append(r["id"])
+                log("filler gave way", r["id"], "on", node, "-", reason)
+        return moved
+
+    def feed_fillers(self, now: float) -> None:
+        """Keep one filler job per laptop named in <state>/filler.json:
+            {"command": ["/usr/local/bin/lb-boinc-run"], "mem": 3072,
+             "nodes": {"possum": 9, "dingo": 8}}          # laptop -> most cores
+        A laptop taken out of the file loses its filler."""
+        if now - getattr(self, "_fed_at", 0) < FILLER_FEED_S:
+            return
+        self._fed_at = now
+        try:
+            cfg = json.load(open(os.path.join(self.state_dir, "filler.json")))
+        except (OSError, ValueError):
+            cfg = {}
+        want = {str(k): int(v) for k, v in (cfg.get("nodes") or {}).items() if int(v) > 0}
+        have: dict[str, list] = {}
+        for r in self.db().execute("SELECT id, only, state FROM jobs WHERE filler=1 AND state IN ('queued','dispatched','running')"):
+            have.setdefault(r["only"], []).append(r)
+        for node, rs in have.items():
+            if node not in want:
+                for r in rs:
+                    self.cancel(r["id"])
+        for node, cores in want.items():
+            if node not in have:
+                self.enqueue({"command": cfg.get("command") or ["/usr/local/bin/lb-boinc-run"],
+                              "kind": "boinc", "name": f"boinc-{node}", "filler": True, "node": node,
+                              "cpu": cores * CPU_PER_CORE, "mem": int(cfg.get("mem") or 3072),
+                              "owner": "boinc", "group": "boinc", "est_s": 12 * 3600}, "lb-sched")
 
     def preempt(self, node: str, reason: str, which: str = "cpu") -> dict:
         """The user of a daily laptop is back for real: take our jobs off it.

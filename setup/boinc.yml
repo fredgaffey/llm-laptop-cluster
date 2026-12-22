@@ -1,7 +1,9 @@
-# BOINC as filler on the compute laptops (never deb or the Mac): it gets only what lb
-# jobs leave over. lb-boinc-gov (files/lb-boinc-gov.sh) sets its cores every 10 s and
-# pauses it for new jobs, low memory and heat; systemd gives it the lowest CPU and IO
-# weight and a memory ceiling as a backstop.
+# BOINC as filler on the compute laptops (never deb or the Mac), run THROUGH lb-sched:
+# the scheduler keeps one filler job per laptop (filler.json, play below), priority
+# -100, booked only on really free cores, and stops it the moment a real job needs the
+# room. The filler job (files/lb-boinc-run.sh) tells lb-boinc-gov how many cores BOINC
+# may use; the governor also pauses BOINC for low memory and heat. systemd gives BOINC
+# the lowest CPU and IO weight and a memory ceiling as a backstop.
 # Projects are joined from ~/.config/lb/boinc-projects on the machine running this
 # (one "URL ACCOUNT_KEY" per line; never printed). No file: installed, not attached.
 #   ansible-playbook boinc.yml -e @become.yml
@@ -57,6 +59,10 @@
           MAX_PCT={{ boinc_max_pct }}
           HOT_C={{ boinc_hot_c }}
       register: conf
+    - name: Where filler jobs leave word (any job user may write; sticky)
+      ansible.builtin.file: {path: /var/lib/lb-boinc, state: directory, mode: "1777"}
+    - name: Filler job command
+      ansible.builtin.copy: {src: files/lb-boinc-run.sh, dest: /usr/local/bin/lb-boinc-run, mode: "0755"}
     - name: Governor program
       ansible.builtin.copy: {src: files/lb-boinc-gov.sh, dest: /usr/local/bin/lb-boinc-gov, mode: "0755"}
       register: gov
@@ -102,3 +108,16 @@
     - name: Apply now
       ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/lb-emu-noboost.conf
       changed_when: false
+
+# The scheduler's filler list: laptop -> most cores BOINC may use there (70% of each;
+# none on emu). Remove a laptop to take BOINC off it; delete the file to stop BOINC.
+- hosts: wombat
+  become: true
+  tasks:
+    - name: filler.json for lb-sched
+      ansible.builtin.copy:
+        dest: /var/lib/lb-sched/filler.json
+        owner: lb-sched
+        content: |
+          {"command": ["/usr/local/bin/lb-boinc-run"], "mem": 3072,
+           "nodes": {"wombat": 5, "possum": 9, "dingo": 8, "koala": 8, "numbat": 8}}

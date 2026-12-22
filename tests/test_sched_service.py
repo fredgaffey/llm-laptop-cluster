@@ -242,6 +242,45 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.s._book_cpu.get(jid), 1500)
         self.assertEqual(self.row(jid)["cpu"], 4000)                # its cap stays what it asked
 
+    def _filler_on_fast(self, cores):
+        with open(os.path.join(self.s.state_dir, "filler.json"), "w") as f:
+            json.dump({"command": ["boinc"], "mem": 1000, "nodes": {"fast": cores}}, f)
+        self.s.step()
+        r = self.s.db().execute("SELECT * FROM jobs WHERE filler=1").fetchone()
+        self.assertEqual((r["state"], r["node"], r["priority"]), ("dispatched", "fast", -100))
+        self.nomad.start(r["nomad_id"])
+        self.s.step()
+        return r["id"]
+
+    def test_filler_keeps_running_when_a_job_fits_beside_it(self):
+        fid = self._filler_on_fast(2)
+        jid = self.s.enqueue({"command": ["x"], "cpu": 1000, "mem": 1000, "node": "fast"}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.row(jid)["state"], "dispatched")
+        self.assertEqual(self.row(fid)["state"], "running")
+
+    def test_filler_gives_way_to_a_job_that_needs_its_room(self):
+        fid = self._filler_on_fast(3)
+        jid = self.s.enqueue({"command": ["x"], "cpu": 3000, "mem": 1000, "node": "fast"}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.row(jid)["state"], "dispatched")
+        f = self.row(fid)
+        self.assertEqual((f["state"], f["attempts"]), ("queued", 0))     # requeued, no attempt used
+        self.assertIn("gave way", f["why"])
+        self.s.step()
+        self.assertEqual(self.row(fid)["state"], "queued")               # held while the job settles
+
+    def test_filler_only_takes_room_that_is_really_free(self):
+        self.s.step()
+        self.s.put_hw("fast", {"mem_avail_gb": 1.0})     # measured: 1 GB free on fast
+        with open(os.path.join(self.s.state_dir, "filler.json"), "w") as f:
+            json.dump({"nodes": {"fast": 2}}, f)
+        self.s._fed_at = 0
+        self.s.step()
+        r = self.s.db().execute("SELECT state, why FROM jobs WHERE filler=1").fetchone()
+        self.assertEqual(r["state"], "queued")
+        self.assertIn("spare cores", r["why"])
+
     def _tight_ram(self, boinc_gb):
         self.s.step()                                   # learn the laptops first
         for n in self.s.all_nodes:
