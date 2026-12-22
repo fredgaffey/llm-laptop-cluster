@@ -113,7 +113,9 @@ def main() -> None:
     body = {"sid": sid, "host": socket.gethostname().split(".")[0], "cwd": cwd, "project": project(cwd),
             "tmux": tmux_target(), "state": "working"}
     if ev == "UserPromptSubmit":
-        body["prompt"] = h.get("prompt")
+        p = (h.get("prompt") or "").strip()
+        if p and not p.startswith("<"):          # <task-notification> etc. are not Fred's prompts
+            body["prompt"] = p
     elif ev == "Stop":
         chat = read_chat(h.get("transcript_path") or "")
         last = next((m["text"] for m in reversed(chat) if m["role"] == "assistant"), None)

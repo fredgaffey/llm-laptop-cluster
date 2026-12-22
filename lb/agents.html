@@ -2,113 +2,223 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Agents</title>
 <link rel="manifest" href="/pwa/manifest.webmanifest">
 <link rel="icon" href="/pwa/icon-192.png">
 <meta name="theme-color" content="#151515">
 <style>
   :root {
-    --good: #2f7d4f;
+    --good: #2f7d4f; --warn: #b7791f;
     --bg: #f6f5f2; --card: #ffffff; --ink: #1d1d1b; --muted: #6b6a66; --line: #e4e2dc; --accent: #2b59c3; --bad: #c0392b;
-    --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --other: #9a9892;
+    --me: #2b59c3; --me-ink: #ffffff; --code: #f0eee9;
   }
   @media (prefers-color-scheme: dark) {
-    :root { --good: #5cbf83; --bg: #151515; --card: #1f1f1f; --ink: #ecebe7; --muted: #9a9892; --line: #2e2e2c; --accent: #7ea2ff; --bad: #ef6b5b;
-            --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --other: #6b6a66; }
+    :root { --good: #5cbf83; --warn: #e0a84a; --bg: #151515; --card: #1f1f1f; --ink: #ecebe7; --muted: #9a9892; --line: #2e2e2c;
+            --accent: #7ea2ff; --bad: #ef6b5b; --me: #3b5fb8; --me-ink: #f4f6ff; --code: #2a2a28; }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink);
-         font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
-  header { display: flex; align-items: baseline; gap: 16px; padding: 22px 24px 8px; flex-wrap: wrap; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--ink); display: flex; flex-direction: column;
+         font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 14px 20px 10px; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
   h1 { font-size: 20px; margin: 0; font-weight: 650; }
-  h2 { font-size: 15px; margin: 0 0 8px; font-weight: 650; }
   .tabs { display: flex; gap: 4px; }
   .tabs a { padding: 5px 12px; border-radius: 999px; color: var(--muted); text-decoration: none; border: 1px solid var(--line); font-size: 13px; }
   .tabs a.on { color: var(--ink); border-color: var(--accent); font-weight: 600; }
-  .sub { color: var(--muted); font-size: 13px; }
-  main { padding: 6px 24px 40px; display: grid; gap: 14px; max-width: 1200px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
-  #agents .muted { opacity: .65; }
-  .agent { border-top: 1px solid #8883; padding: 6px 0; }
-  .agent summary { cursor: pointer; list-style: none; }
-  .agent .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: #999; }
-  .agent .dot.busy { background: #2a9d4b; } .agent .dot.stale { background: #d08a00; }
-  .chat { max-height: 420px; overflow: auto; margin: 6px 0; font-size: 13px; }
-  .chat .m { padding: 4px 8px; margin: 3px 0; border-radius: 6px; white-space: pre-wrap; word-break: break-word; }
-  .chat .user { background: #4a90e222; } .chat .assistant { background: #8882; }
-  .agent textarea { width: 100%; box-sizing: border-box; min-height: 54px; font: inherit; }
-  .act { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 999px; border: 1px solid var(--line);
-         background: var(--card); color: var(--ink); cursor: pointer; margin: 4px 6px 0 0; }
-  .agent div { margin-top: 2px; }
+  .muted { color: var(--muted); }
+  .app { flex: 1; display: grid; grid-template-columns: minmax(260px, 340px) 1fr; min-height: 0; }
+  /* session list */
+  #list { overflow: auto; border-right: 1px solid var(--line); }
+  .sess { padding: 10px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .sess:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  .sess.on { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .sess .top { display: flex; align-items: center; gap: 6px; }
+  .sess .top b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sess .meta { font-size: 12px; color: var(--muted); }
+  .sess .snip { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #999; flex: none; }
+  .dot.busy { background: var(--good); } .dot.stale { background: var(--warn); }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: #fff; }
+  /* chat */
+  #pane { display: flex; flex-direction: column; min-height: 0; }
+  #phead { padding: 10px 18px; border-bottom: 1px solid var(--line); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  #phead b { font-size: 16px; }
+  #back { display: none; font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 8px; padding: 4px 10px; }
+  #chat { flex: 1; overflow: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: min(760px, 88%); padding: 9px 13px; border-radius: 14px; overflow-wrap: anywhere; }
+  .msg.user { align-self: flex-end; background: var(--me); color: var(--me-ink); border-bottom-right-radius: 4px; white-space: pre-wrap; }
+  .msg.assistant { align-self: flex-start; background: var(--card); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+  .msg.board { align-self: flex-end; background: color-mix(in srgb, var(--warn) 18%, var(--card)); border: 1px dashed var(--warn); white-space: pre-wrap; }
+  .when { font-size: 11px; color: var(--muted); margin: 2px 4px; }
+  .when.r { align-self: flex-end; } .when.l { align-self: flex-start; }
+  .msg p { margin: 0 0 8px; } .msg p:last-child { margin-bottom: 0; }
+  .msg ul, .msg ol { margin: 4px 0 8px; padding-left: 22px; }
+  .msg h3, .msg h4 { margin: 8px 0 4px; font-size: 15px; }
+  .msg code { background: var(--code); padding: 1px 5px; border-radius: 4px; font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .msg pre { background: var(--code); padding: 8px 10px; border-radius: 8px; overflow: auto; margin: 6px 0; }
+  .msg pre code { background: none; padding: 0; white-space: pre; }
+  .msg table { border-collapse: collapse; margin: 6px 0; font-size: 13px; display: block; overflow: auto; }
+  .msg th, .msg td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
+  .msg a { color: var(--accent); }
+  #compose { border-top: 1px solid var(--line); padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); display: flex; gap: 8px; align-items: flex-end; }
+  #compose textarea { flex: 1; min-height: 42px; max-height: 160px; resize: vertical; font: inherit; padding: 9px 11px; border-radius: 10px;
+                      border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+  #compose button { font: inherit; padding: 9px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer; }
+  #compose button.send { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .msg .rule { font-size: 12px; font-weight: 600; color: var(--accent); border-top: 1px solid var(--line); padding-top: 6px; margin: 10px 0 4px; }
+  .msg .rule.end { padding: 0; margin: 6px 0; }
+  .empty { margin: auto; text-align: center; color: var(--muted); padding: 30px; }
+  @media (max-width: 760px) {
+    .app { grid-template-columns: 1fr; }
+    .app.chatting #list { display: none; } .app:not(.chatting) #pane { display: none; }
+    #back { display: inline-block; }
+    header { padding: 10px 14px 8px; } h1 { font-size: 17px; }
+    .msg { max-width: 94%; }
+    #compose { flex-wrap: wrap; } #compose textarea { flex-basis: 100%; }
+    #compose button { flex: 1; }
+  }
 </style>
 </head>
 <body>
-<header><h1>Laptop cluster</h1><nav class="tabs"><a href="/dash">Laptops</a><a href="/spend">Claude spend</a><a class="on" href="/board">Agents</a></nav><div class="sub" id="when">Claude sessions on the Mac and deb, newest first. Tap one for its chat.</div></header>
-<main><div class="card"><div id="agents"><p class="muted">loading…</p></div></div></main>
+<header><h1>Laptop cluster</h1><nav class="tabs"><a href="/dash">Laptops</a><a href="/spend">Claude spend</a><a class="on" href="/board">Agents</a></nav></header>
+<div class="app" id="app">
+  <div id="list"><p class="empty">loading…</p></div>
+  <div id="pane"><div class="empty">Pick a session on the left to see its chat.</div></div>
+</div>
 <script>
 const SAFE = s => String(s).replace(/[^A-Za-z0-9._-]/g, "");
 const ESC = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-let CAN = false;
-// ------------------------------------------------------------ agent board (lb/agents.py)
-const AG = {open: new Set(), chats: {}};
-const ago = s => s < 90 ? `${s}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${Math.round(s / 3600)}h`;
-async function agentsTick() {
-  if (!CAN) return;
-  const box = document.getElementById("agents");
-  if (document.activeElement && box.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA") return;
-  let list;
-  try { list = await fetch("/agents", {cache: "no-store"}).then(r => r.json()); } catch (e) { return; }
-  if (!Array.isArray(list)) return;
-    await Promise.all([...AG.open].map(loadChat));
-  box.innerHTML = list.length ? list.map(agentRow).join("") : "<p class=muted>No Claude sessions in the last day.</p>";
+const ago = s => s < 90 ? `${s}s` : s < 5400 ? `${Math.round(s / 60)}m` : s < 172800 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`;
+let CAN = false, LIST = [], SEL = null, CHAT = null;
+
+// Markdown, enough for Claude's replies: escapes everything first, then adds tags.
+function inline(t) {
+  return t.replace(/`([^`]+)`/g, "<code>$1</code>")
+          .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+          .replace(/(^|[\s(])\*([^*\s][^*]*)\*/g, "$1<i>$2</i>")
+          .replace(/(https?:\/\/[^\s<)]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
 }
-async function loadChat(sid) {
-  try { AG.chats[sid] = await fetch(`/agents/${SAFE(sid)}/chat`, {cache: "no-store"}).then(r => r.json()); } catch (e) {}
-}
-function agentRow(a) {
-  const sid = SAFE(a.sid), open = AG.open.has(a.sid);
-  const dot = a.busy ? "busy" : a.state === "stale" ? "stale" : "";
-  const what = a.busy ? "working" : a.state;
-  const jobs = a.jobs.length ? ` · ${a.jobs.length} cluster job${a.jobs.length > 1 ? "s" : ""}` : "";
-  const pend = a.pending ? ` · ${a.pending} message waiting` : "";
-  const head = `<span class="dot ${dot}"></span><b>${ESC(a.project)}</b> <span class=muted>on ${ESC(a.host)}${a.tmux ? " · tmux " + ESC(a.tmux) : ""} · ${what} ${ago(a.age_s)} ago${jobs}${pend}</span>
-    <div>${ESC((a.last_prompt || a.title || "").slice(0, 160))}</div>`;
-  let body = "";
-  if (open) {
-    const c = AG.chats[a.sid] || {chat: []};
-    const msgs = (c.chat || []).map(m => `<div class="m ${m.role === "user" ? "user" : "assistant"}">${ESC(m.text)}</div>`).join("")
-      || "<p class=muted>The chat arrives when the agent next finishes a turn.</p>";
-    body = `<div class="chat" id="chat-${sid}">${msgs}</div>
-      <textarea id="msg-${sid}" placeholder="Message this agent (it gets it at its next step, or its next prompt if idle)"></textarea>
-      <span class="acts"><button class="act" onclick="agentSend('${sid}')">Send</button>
-      <button class="act" onclick="agentSend('${sid}', 'Fred asks for a short status update: what you are doing, what is left, anything blocked. Two or three lines.')">Ask for update</button></span>`;
+function md(src) {
+  const lines = ESC(src).split("\n"), out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (/^```/.test(l)) {                                   // code block
+      const code = []; i++;
+      while (i < lines.length && !/^```/.test(lines[i])) code.push(lines[i++]);
+      i++; out.push(`<pre><code>${code.join("\n")}</code></pre>`); continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {   // table
+      const row = r => r.trim().replace(/^\||\|$/g, "").split("|").map(c => inline(c.trim()));
+      const head = row(l); i += 2; const body = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) body.push(row(lines[i++]));
+      out.push(`<table><tr>${head.map(c => `<th>${c}</th>`).join("")}</tr>${body.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`);
+      continue;
+    }
+    const lm = l.match(/^\s*([-*]|\d+\.)\s+(.*)/);
+    if (lm) {                                               // list
+      const ordered = /\d/.test(lm[1]), items = [];
+      while (i < lines.length) {
+        const m = lines[i].match(/^\s*([-*]|\d+\.)\s+(.*)/);
+        if (m) { items.push(inline(m[2])); i++; }
+        else if (/^\s{2,}\S/.test(lines[i]) && items.length) { items[items.length - 1] += "<br>" + inline(lines[i].trim()); i++; }
+        else break;
+      }
+      out.push(`<${ordered ? "ol" : "ul"}>${items.map(x => `<li>${x}</li>`).join("")}</${ordered ? "ol" : "ul"}>`); continue;
+    }
+    const h = l.match(/^(#{1,4})\s+(.*)/);
+    if (h) { out.push(`<h${h[1].length < 3 ? 3 : 4}>${inline(h[2])}</h${h[1].length < 3 ? 3 : 4}>`); i++; continue; }
+    if (!l.trim()) { i++; continue; }
+    const ins = l.match(/^`?(★[^`─]*?)\s*─+`?$/);           // "★ Insight ────" opening rule
+    if (ins) { out.push(`<div class="rule">${ins[1]}</div>`); i++; continue; }
+    if (/^`?─{8,}`?$/.test(l.trim())) { out.push(`<div class="rule end"></div>`); i++; continue; }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !/^```|^\s*([-*]|\d+\.)\s|^#{1,4}\s|^\s*\|/.test(lines[i])) para.push(inline(lines[i++]));
+    if (para.length) out.push(`<p>${para.join("<br>")}</p>`); else { out.push(`<p>${inline(l)}</p>`); i++; }
   }
-  return `<details class="agent" ${open ? "open" : ""} ontoggle="agentToggle('${sid}', this.open)"><summary>${head}</summary>${body}</details>`;
+  return out.join("");
 }
-async function agentToggle(sid, isOpen) {
-  if (isOpen === AG.open.has(sid)) return;
-  if (isOpen) { AG.open.add(sid); await loadChat(sid); } else AG.open.delete(sid);
-  agentsTick().then(() => { const c = document.getElementById("chat-" + sid); if (c) c.scrollTop = c.scrollHeight; });
+const clock = ts => { const d = new Date(ts); return isNaN(d) ? "" : d.toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"}); };
+
+const real = t => t && !t.trim().startsWith("<") ? t : "";
+const snip = a => (real(a.last_prompt) || real(a.title) || (a.summary || "").split("\n")[0] || "").slice(0, 140);
+async function loadList() {
+  try { LIST = await fetch("/agents", {cache: "no-store"}).then(r => r.json()); } catch (e) { return; }
+  if (!Array.isArray(LIST)) return;
+  const el = document.getElementById("list");
+  el.innerHTML = LIST.length ? LIST.map(a => {
+    const dot = a.busy ? "busy" : a.state === "stale" ? "stale" : "";
+    const jobs = a.jobs.length ? ` · ${a.jobs.length} job${a.jobs.length > 1 ? "s" : ""}` : "";
+    return `<div class="sess ${a.sid === SEL ? "on" : ""}" onclick="openChat('${SAFE(a.sid)}')">
+      <div class="top"><span class="dot ${dot}"></span><b>${ESC(a.project)}</b>${a.pending ? `<span class="badge">${a.pending}</span>` : ""}<span class="meta">${ago(a.age_s)}</span></div>
+      <div class="meta">${ESC(a.host)}${a.tmux ? " · " + ESC(a.tmux) : ""} · ${a.busy ? "working" : ESC(a.state)}${jobs}</div>
+      <div class="snip">${ESC(snip(a))}</div></div>`;
+  }).join("") : `<p class="empty">No Claude sessions in the last day.</p>`;
 }
-async function agentSend(sid, preset) {
-  const ta = document.getElementById("msg-" + sid), text = preset || (ta && ta.value.trim());
-  if (!text) return;
-  try {
-    const r = await fetch(`/agents/${sid}/message`, {method: "POST", headers: {"Content-Type": "application/json"},
-                                                     body: JSON.stringify({text})});
-    if (!r.ok) { alert((await r.json().catch(() => ({}))).error || "failed"); return; }
-    if (ta && !preset) ta.value = "";
-    if (ta) ta.blur();
-  } catch (e) { alert("can't reach the scheduler: " + e.message); }
-  agentsTick();
+async function openChat(sid) {
+  SEL = sid;
+  document.getElementById("app").classList.add("chatting");
+  await loadChat(true);
+  loadList();
 }
+async function loadChat(scroll) {
+  if (!SEL) return;
+  const pane = document.getElementById("pane");
+  if (pane.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA" && document.activeElement.value) {
+    // typing: refresh the messages only
+  }
+  try { CHAT = await fetch(`/agents/${SAFE(SEL)}/chat`, {cache: "no-store"}).then(r => r.json()); } catch (e) { return; }
+  const a = LIST.find(x => x.sid === SEL) || {};
+  const box = document.getElementById("chat");
+  const atBottom = !box || box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  const msgs = (CHAT.chat || []).map(m => m.role === "user"
+      ? `<div class="msg user">${ESC(m.text)}</div><div class="when r">${clock(m.ts)}</div>`
+      : `<div class="msg assistant">${md(m.text)}</div><div class="when l">${clock(m.ts)}</div>`).join("");
+  const sent = (CHAT.messages || []).slice().reverse().map(m =>
+      `<div class="msg board">${ESC(m.text)}</div><div class="when r">via board, ${m.delivered ? "delivered" : "waiting for the agent's next step"}</div>`).join("");
+  const body = msgs + sent || `<div class="empty">The chat arrives when this agent next finishes a turn.</div>`;
+  if (!box) {
+    pane.innerHTML = `<div id="phead"><button id="back" onclick="closeChat()">‹ Back</button>
+        <b>${ESC(CHAT.project || a.project)}</b><span class="muted" id="psub"></span></div>
+      <div id="chat">${body}</div>
+      <div id="compose"><textarea id="ta" placeholder="Message this agent: it gets it at its next step (or with its next prompt if idle)"></textarea>
+        <button onclick="send()" class="send">Send</button>
+        <button onclick="send('Fred asks for a short status update: what you are doing, what is left, anything blocked. Two or three lines.')">Ask for update</button></div>`;
+  } else {
+    pane.querySelector("#phead b").textContent = CHAT.project || a.project || "";
+    box.innerHTML = body;
+  }
+  document.getElementById("psub").textContent =
+    `${a.host || CHAT.host || ""}${(a.tmux || CHAT.tmux) ? " · tmux " + (a.tmux || CHAT.tmux) : ""} · ${a.busy ? "working" : (a.state || "")}`;
+  const c = document.getElementById("chat");
+  if (scroll || atBottom) c.scrollTop = c.scrollHeight;
+}
+function closeChat() {
+  SEL = null;
+  document.getElementById("app").classList.remove("chatting");
+  document.getElementById("pane").innerHTML = `<div class="empty">Pick a session to see its chat.</div>`;
+  loadList();
+}
+async function send(preset) {
+  const ta = document.getElementById("ta"), text = preset || ta.value.trim();
+  if (!text || !SEL) return;
+  const r = await fetch(`/agents/${SAFE(SEL)}/message`, {method: "POST", headers: {"Content-Type": "application/json"},
+                                                          body: JSON.stringify({text})}).catch(e => null);
+  if (!r || !r.ok) { alert(r ? ((await r.json().catch(() => ({}))).error || "failed") : "can't reach the scheduler"); return; }
+  if (!preset) ta.value = "";
+  loadChat(true);
+}
+document.addEventListener("keydown", e => {
+  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && document.activeElement.id === "ta") send();
+});
 fetch("/whoami", {cache: "no-store"}).then(r => r.json()).then(w => {
   CAN = !!w.can_act;
-  if (CAN) agentsTick();
-  else document.getElementById("agents").innerHTML = "<p class=muted>Open this through Tailscale (wombat.taile532f2.ts.net/board) while logged in to see the agents.</p>";
+  if (!CAN) { document.getElementById("list").innerHTML = `<p class="empty">Open this through Tailscale while logged in to see the agents.</p>`; return; }
+  loadList();
+  setInterval(loadList, 15000);
+  setInterval(() => loadChat(false), 15000);
 });
-setInterval(agentsTick, 15000);
 </script>
 </body>
 </html>

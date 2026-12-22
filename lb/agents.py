@@ -105,6 +105,8 @@ def board(db, now: float | None = None) -> list[dict]:
     out = []
     for r in db.execute("SELECT * FROM agents WHERE last_seen > ? ORDER BY last_seen DESC", (now - SHOW_S,)):
         a = dict(r)
+        if a["state"] == "ended" and now - a["last_seen"] > 3600:
+            continue
         a.pop("chat", None)                 # GET /agents/<sid>/chat has it
         if a["state"] == "working" and now - a["last_seen"] > 15 * 60:
             a["state"] = "stale"            # no beat for 15 min mid-turn: closed or stuck

@@ -109,7 +109,7 @@
       ansible.builtin.shell: |
         cd /var/lib/boinc-client
         boinccmd --acct_mgr info | grep -qi scienceunited && { echo kept; exit 0; }
-        boinccmd --join_acct_mgr https://scienceunited.org/ "$SU_EMAIL" "$SU_PASS"
+        timeout 120 boinccmd --join_acct_mgr https://scienceunited.org/ "$SU_EMAIL" "$SU_PASS"
         echo joined
       register: su
       changed_when: "'joined' in su.stdout"
