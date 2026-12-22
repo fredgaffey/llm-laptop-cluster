@@ -8,12 +8,14 @@
 - hosts: "linux:!deb"
   become: true
   vars:
-    boinc_max_pct: "{{ 25 if inventory_hostname == 'emu' else 70 }}"
+    boinc_max_pct: "{{ 0 if inventory_hostname == 'emu' else 70 }}"   # emu: runs hot, spare its battery (Fred)
     boinc_hot_c: "{{ 75 if inventory_hostname == 'emu' else 85 }}"
     projects_file: "{{ lookup('env', 'HOME') }}/.config/lb/boinc-projects"
   tasks:
     - name: BOINC client
       ansible.builtin.apt: {name: [boinc-client], state: present, install_recommends: false}
+    - name: Drop-in folder
+      ansible.builtin.file: {path: /etc/systemd/system/boinc-client.service.d, state: directory, mode: "0755"}
     - name: Lowest priority, memory ceiling (backstop to the governor)
       ansible.builtin.copy:
         dest: /etc/systemd/system/boinc-client.service.d/lb.conf
@@ -86,3 +88,16 @@
         done <<'LIST'
         {{ lookup('ansible.builtin.file', projects_file) }}
         LIST
+
+# emu runs hot (87-91 C under load) and its battery is down to 64% of design: no turbo
+# boost, for lb jobs too (Fred, 22 Dec 2026)
+- hosts: emu
+  become: true
+  tasks:
+    - name: No turbo boost on emu
+      ansible.builtin.copy:
+        dest: /etc/tmpfiles.d/lb-emu-noboost.conf
+        content: "w /sys/devices/system/cpu/cpufreq/boost - - - - 0\n"
+    - name: Apply now
+      ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/lb-emu-noboost.conf
+      changed_when: false
