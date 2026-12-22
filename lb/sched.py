@@ -252,8 +252,11 @@ def estimates(job: Job, nodes: list[Node], hist: History, now: float,
 
 
 def whole(job: Job, n: Node) -> Job:
-    """An --exclusive job, as seen on laptop n: it needs every core and all memory."""
-    return dataclasses.replace(job, cpu=n.cpu_total, mem=n.mem_total) if job.exclusive else job
+    """An --exclusive job, as seen on laptop n: it needs every core (so nothing else
+    is placed beside it) and the memory it asked for. Booking all of mem_total never
+    fit once placement capped free memory at the measured free RAM minus headroom
+    (22 Dec 2026: hbc2js perf jobs waited forever on idle laptops)."""
+    return dataclasses.replace(job, cpu=n.cpu_total) if job.exclusive else job
 
 
 @dataclasses.dataclass

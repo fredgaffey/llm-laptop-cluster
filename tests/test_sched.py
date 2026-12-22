@@ -167,6 +167,13 @@ class EligibleTest(unittest.TestCase):
         self.assertEqual(p["x"], "emu")
         self.assertEqual(p["y"], "possum")       # y can't share emu with x
 
+    def test_exclusive_fits_when_measured_free_ram_is_below_the_total(self):
+        # placement caps mem_free at measured free RAM minus headroom: an idle 16 GB
+        # laptop shows ~14.8 GB free, and a 14 GB exclusive job must still start there
+        idle = node("numbat", cores=8, mem=15703, mem_free=13858)
+        p = placed(plan([job(id="x", exclusive=True, mem=13500)], [idle], History(), NOW))
+        self.assertEqual(p.get("x"), "numbat")
+
     def test_room_held_for_gpu_job_while_gpu_busy(self):
         deb = node("deb", gpu=True, mem=16000, role="daily", cpu_ok=True, gpu_ok=False)
         cpu = [job(id=f"c{i}", mem=5000, daily=True, submitted=NOW - 100 + i) for i in range(3)]
