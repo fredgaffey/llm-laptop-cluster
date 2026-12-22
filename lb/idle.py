@@ -621,7 +621,8 @@ class Watcher:
                 "idle_s": o.idle_s, "idle_source": src, "cpu_pct": o.cpu_pct,
                 "mem_free_gb": o.mem_free_gb, "disk_free_gb": o.disk_free_gb, "gpu": o.gpu,
                 "on_ac": o.on_ac, "jobs": allocs, "fake": fake, "os": platform.system().lower(),
-                "gpu_stats": gpu_stats(), "load1": round(os.getloadavg()[0], 2),
+                "gpu_stats": gpu_stats(), "load1": round(o.cpu_pct / 100 * (os.cpu_count() or 1), 2),   # busy cores, measured
+                # (not os.getloadavg(): on macOS it counts waiting threads, so an idle Mac read 7 of 10)
                 "battery": battery_pct(), "temp_c": temp_c(),
                 "mem_total_gb": mem_total_gb(),
                 "gpu_ok": self.gpu_state[0], "gpu_why": self.gpu_state[1], "gpu_jobs": self.gpu_allocs,
