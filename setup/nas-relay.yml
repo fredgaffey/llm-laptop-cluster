@@ -4,7 +4,11 @@
 #   https://<relay's tailnet address>:5001          (DSM admin page)
 # Only on the relay's tailnet address, so only Fred's own machines see it.
 #
-# Since 22 Dec 2026 the relay is dingo (the NAS cable is in dingo's Dell dock, so
+# Since 22 Dec 2026 (afternoon) the NAS is on the home network: LAN 2 into the UniFi
+# router, 10.0.1.43 (LAN 1 still has a fixed 192.168.50.101 from the Mac's dock, so
+# it can't be used there). Every laptop reaches it directly; dingo's relay is for
+# tailnet machines away from home (deb, the Mac).
+# Earlier the relay was dingo (the NAS cable is in dingo's Dell dock, so
 # the NAS stays up when deb and the Mac leave the house). Before that it was deb.
 # dingo plays deb's old role on that one adapter (matched by its hardware address,
 # so the dock never hands out addresses if it is ever plugged into the home
@@ -12,7 +16,7 @@
 - hosts: dingo
   become: true
   vars:
-    nas_ip: 10.42.0.210
+    nas_ip: 10.0.1.43     # the NAS on the home network (its LAN 2 port; DHCP from the UniFi router)
     nas_mac: "02:00:00:00:00:01"
     dock_mac: "02:00:00:00:00:02"
     listen_ip: "{{ ansible_host }}"
@@ -32,11 +36,11 @@
         dest: "/etc/systemd/system/lb-nas-relay-{{ item }}.service"
         content: |
           [Unit]
-          Description=Relay NAS port {{ item }} to the tailnet ({{ inventory_hostname }} {{ listen_ip }} -> NAS on {{ dock_if }})
+          Description=Relay NAS port {{ item }} to the tailnet ({{ inventory_hostname }} {{ listen_ip }} -> NAS {{ nas_ip }})
           After=tailscaled.service network-online.target
           Wants=network-online.target
           [Service]
-          ExecStart=/usr/bin/socat TCP-LISTEN:{{ item }},bind={{ listen_ip }},reuseaddr,fork,nodelay TCP6:[{{ nas_ll }}%%{{ dock_if }}]:{{ item }},nodelay
+          ExecStart=/usr/bin/socat TCP-LISTEN:{{ item }},bind={{ listen_ip }},reuseaddr,fork,nodelay TCP4:{{ nas_ip }}:{{ item }},nodelay
           Restart=always
           RestartSec=5
           [Install]
