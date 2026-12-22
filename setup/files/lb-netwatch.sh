@@ -77,6 +77,11 @@ home_tried=0
 reported=0
 down_since=0; step=0
 while sleep 15; do
+  # Wi-Fi power saving stays off (a driver reload or re-join turns it back on)
+  for w in $(ls /sys/class/net | grep '^wl'); do
+    iw dev "$w" get power_save 2>/dev/null | grep -q ': on' && iw dev "$w" set power_save off 2>/dev/null \
+      && log "Wi-Fi power saving was back on ($w): off again"
+  done
   gw=$(ip -4 route show default | awk '{print $3; exit}')
   if [ -n "$gw" ] && ping -c1 -W3 "$gw" >/dev/null 2>&1 || ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then
     if [ "$(ssid_now)" = lb-rescue ] && [ $(( $(date +%s) - home_tried )) -ge 300 ]; then
