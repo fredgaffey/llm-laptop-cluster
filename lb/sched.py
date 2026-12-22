@@ -701,7 +701,7 @@ class Scheduler:
                               ("attempt_log", "TEXT DEFAULT '[]'"), ("daily", "INT DEFAULT 0"),
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"), ("cannot_at", "TEXT DEFAULT '{}'"),
                               ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
-                              ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0"), ("filler", "INT DEFAULT 0"),
+                              ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0"), ("filler", "INT DEFAULT 0"), ("cpu_book", "INT"),
                               ("cores_used", "REAL"), ("back_by", "REAL")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
@@ -1014,6 +1014,8 @@ class Scheduler:
         self.maint_tick(now)
         self.feed_fillers(now)
         held = self.leased_nodes() | set(self.maint_nodes())
+        for node in set(self.maint_nodes()):     # draining for maintenance: a filler never ends by itself
+            self.drop_fillers(node, "laptop going into maintenance")
         avail = self.daily_available(now)
         gpu_has, gpu_ok = self.daily_gpu(now)
         for n in all_nodes:
@@ -1066,7 +1068,7 @@ class Scheduler:
         real = {n.name: (n.cpu_free, n.mem_free) for n in nodes}
         for n in nodes:
             for fr in fill_on.get(n.name, []):
-                n.cpu_free += fr["cpu"]
+                n.cpu_free += fr["cpu_book"] or fr["cpu"]     # what it was booked at, not asked for
                 n.mem_free = min(n.mem_free + (fr["mem_book"] or fr["mem"]), measured.get(n.name, 1 << 30))
         fits: dict[str, int | None] = {}
         self._book: dict[str, int] = {}
@@ -1173,7 +1175,7 @@ class Scheduler:
             log("dispatch", r["id"], "to", d.node, "failed:", e)
             return
         ok = self.update(r["id"], ("queued",), state="dispatched", node=d.node, nomad_id=nomad_id,
-                         alloc_id=None, attempts=attempt, dispatched=time.time(), held_for=None, mem_book=book,
+                         alloc_id=None, attempts=attempt, dispatched=time.time(), held_for=None, mem_book=book, cpu_book=book_cpu,
                          estimate=json.dumps(est_dict(d.est)), estimates=opts)
         if not ok:      # cancelled while we were sending it
             self.purge(nomad_id)
@@ -1598,6 +1600,38 @@ class Scheduler:
             except ValueError:
                 pass
             out[r["node"]] = d
+        return out
+
+    def bump(self, job_id: str, who: str) -> dict:
+        """Run this queued job next: top priority, and whatever held it back (a hold
+        for a snapshot, a booked slot) dropped. It still needs a laptop with room."""
+        r = self.db().execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not r:
+            raise LookupError("no such job")
+        if r["state"] != "queued":
+            raise ValueError(f"{job_id} is {r['state']}, not queued")
+        self.update(job_id, ("queued",), priority=100, held_for=None, back_by=None,
+                    why=f"moved to the front by {who}")
+        log("bumped", job_id, "by", who)
+        self.wake.set()
+        return {"id": job_id, "priority": 100}
+
+    def again(self, job_id: str, who: str) -> dict:
+        """Run a finished, failed or cancelled job again: a new job, same command and sizes."""
+        r = self.db().execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not r:
+            raise LookupError("no such job")
+        if r["state"] not in FINAL:
+            raise ValueError(f"{job_id} is still {r['state']}")
+        spec = {"command": json.loads(r["command"]), "kind": r["kind"], "name": r["name"],
+                "cpu": r["cpu"], "mem": r["mem"], "gpu": bool(r["gpu"]), "est_s": r["est_s"],
+                "priority": r["priority"], "origin": r["origin"], "battery_ok": bool(r["battery_ok"]),
+                "inputs": json.loads(r["inputs"] or "{}"), "needs": json.loads(r["needs"] or "{}"),
+                "owner": r["owner"], "os": r["os"], "arch": r["arch"], "daily": bool(r["daily"]),
+                "group": r["grp"], "node": r["only"], "exclusive": bool(r["exclusive"]),
+                "cpu_limit": r["cpu_limit"] or "cores", "timeout_s": r["timeout_s"]}
+        out = self.enqueue({k: v for k, v in spec.items() if v is not None}, who)
+        log("again", job_id, "->", out["id"], "by", who)
         return out
 
     def drop_fillers(self, node: str, reason: str) -> list[str]:
@@ -2499,8 +2533,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def tailnet_user(self) -> str | None:
+        """The dashboard's login: `tailscale serve` on this laptop proxies
+        https://wombat.<tailnet>.ts.net to us and adds Tailscale-User-Login. Trusted
+        only when the request comes from that proxy (our own address), and only for
+        logins listed in <state>/dash_users.json."""
+        login = self.headers.get("Tailscale-User-Login", "")
+        if not login or self.client_address[0] not in (self.server.server_address[0], "127.0.0.1"):
+            return None
+        try:
+            allowed = json.load(open(os.path.join(self.server.sched.state_dir, "dash_users.json")))
+        except (OSError, ValueError):
+            return None
+        return f"dash:{login}" if login in allowed else None
+
     def authed(self) -> str | None:
-        who = self.server.check_token(self.headers.get("X-Nomad-Token", ""))
+        who = self.server.check_token(self.headers.get("X-Nomad-Token", "")) or self.tailnet_user()
         if who is None:
             self.send(401, {"error": "send a valid Nomad ACL token in X-Nomad-Token"})
         return who
@@ -2510,6 +2558,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parts = [p for p in url.path.split("/") if p]
         if parts == ["health"]:
             return self.send(200, {"ok": True})
+        if parts == ["whoami"]:      # the dashboard: show its buttons only if they will work
+            return self.send(200, {"login": self.headers.get("Tailscale-User-Login") or None,
+                                   "can_act": self.tailnet_user() is not None})
         # Read-only dashboard and laptops' hardware reports: no token (Tailscale-only listener).
         if method == "GET" and parts in (["dash"], []):
             raw = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dash.html"), "rb").read()
@@ -2661,6 +2712,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if method == "DELETE":
                     res = s.cancel(parts[1])
                     return self.send(200, res) if res else self.send(404, {"error": "no such job"})
+            if method == "POST" and len(parts) == 3 and parts[0] == "jobs" and parts[2] in ("bump", "again"):
+                return self.send(200, s.bump(parts[1], who) if parts[2] == "bump" else s.again(parts[1], who))
             if method == "GET" and len(parts) == 3 and parts[0] == "jobs" and parts[2] == "logs":
                 kind = (q.get("type") or ["stdout"])[0]
                 att = (q.get("attempt") or [""])[0]

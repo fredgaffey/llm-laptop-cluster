@@ -242,6 +242,27 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.s._book_cpu.get(jid), 1500)
         self.assertEqual(self.row(jid)["cpu"], 4000)                # its cap stays what it asked
 
+    def test_bump_moves_a_queued_job_to_the_front(self):
+        jid = self.s.enqueue({"command": ["x"], "priority": -5}, "t")["id"]
+        self.s.db().execute("UPDATE jobs SET held_for='x' WHERE id=?", (jid,)); self.s.db().commit()
+        self.s.bump(jid, "dash:fred")
+        r = self.row(jid)
+        self.assertEqual((r["priority"], r["held_for"]), (100, None))
+        self.s.step()
+        with self.assertRaises(ValueError):          # only queued jobs
+            self.s.bump(jid, "dash:fred")
+
+    def test_again_reruns_a_finished_job_with_the_same_command(self):
+        jid = self.s.enqueue({"command": ["echo", "hi"], "cpu": 2000, "mem": 1500, "group": "g"}, "t")["id"]
+        with self.assertRaises(ValueError):          # still queued
+            self.s.again(jid, "dash:fred")
+        self.s.cancel(jid)
+        new = self.s.again(jid, "dash:fred")["id"]
+        r = self.row(new)
+        self.assertNotEqual(new, jid)
+        self.assertEqual((json.loads(r["command"]), r["cpu"], r["mem"], r["grp"], r["state"]),
+                         (["echo", "hi"], 2000, 1500, "g", "queued"))
+
     def _filler_on_fast(self, cores):
         with open(os.path.join(self.s.state_dir, "filler.json"), "w") as f:
             json.dump({"command": ["boinc"], "mem": 1000, "nodes": {"fast": cores}}, f)
@@ -269,6 +290,17 @@ class ServiceTest(unittest.TestCase):
         self.assertIn("gave way", f["why"])
         self.s.step()
         self.assertEqual(self.row(fid)["state"], "queued")               # held while the job settles
+
+    def test_filler_booked_below_its_ask_is_credited_back_at_its_booking(self):
+        self.s.step()
+        self.s.put_hw("fast", {"mem_avail_gb": 6.0})
+        with open(os.path.join(self.s.state_dir, "filler.json"), "w") as f:
+            json.dump({"mem": 1000, "nodes": {"fast": 8}}, f)          # asks more cores than fast has
+        self.s._fed_at = 0
+        self.s.step()
+        r = self.s.db().execute("SELECT * FROM jobs WHERE filler=1").fetchone()
+        # booked at the 4 cores fast has, not the 8 asked: step() credits back cpu_book
+        self.assertEqual((r["state"], r["cpu"], r["cpu_book"]), ("dispatched", 8000, 4000))
 
     def test_filler_only_takes_room_that_is_really_free(self):
         self.s.step()

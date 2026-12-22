@@ -28,6 +28,25 @@
   #pushbox { font-size: 14px; color: var(--muted); margin: 0; padding: 4px 24px 14px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   #pushbox button { font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line);
                     background: var(--card); color: var(--ink); cursor: pointer; }
+  /* controls (shown only to a logged-in tailnet user: /whoami) */
+  .acts { float: right; display: inline-flex; gap: 4px; margin-left: 8px; }
+  .act { font: inherit; font-size: 12px; line-height: 1; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line);
+         background: var(--card); color: var(--muted); cursor: pointer; text-decoration: none; }
+  .act:hover { color: var(--ink); border-color: var(--accent); }
+  .act.bad:hover { color: var(--bad); border-color: var(--bad); }
+  .tblwrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  /* phones: one column, less padding, the wide job columns hidden, bigger tap targets */
+  @media (max-width: 600px) {
+    header, .totals, #pushbox, #alerts { padding-left: 12px; padding-right: 12px; }
+    .grid, .usage { padding: 0 12px; grid-template-columns: 1fr; }
+    section { padding-left: 12px !important; padding-right: 12px !important; }
+    .totals { gap: 14px; } .tot b { font-size: 18px; }
+    th, td { padding: 6px 6px; font-size: 13px; }
+    .hide-sm { display: none; }
+    td.err { max-width: 60vw; }
+    .act { padding: 8px 11px; font-size: 14px; }
+    svg.chart { height: 180px; }
+  }
   :root {
     --bg: #f6f5f2; --card: #ffffff; --ink: #1d1d1b; --muted: #6b6a66; --line: #e4e2dc;
     --good: #2f7d4f; --warn: #b7791f; --bad: #c0392b; --accent: #2b59c3; --bar: #dfe6f7;
@@ -183,7 +202,8 @@ function nodeCard(n) {
     tag = `<span class="tag ${st === "idle" ? "good" : "warn"}">daily · ${esc(st)}</span>`;
   } else if (n.maint && n.maint.state !== "scheduled") {
     const m = n.maint;
-    tag = `<span class="tag ${m.state === "ready" ? "good" : "warn"}">maintenance · ${m.state === "ready" ? "READY" : esc(m.state)}</span>`;
+    tag = /^inactive/.test(m.task || "") ? `<span class="tag warn">inactive${m.state === "draining" ? " · finishing jobs" : ""}</span>`
+        : `<span class="tag ${m.state === "ready" ? "good" : "warn"}">maintenance · ${m.state === "ready" ? "READY" : esc(m.state)}</span>`;
   } else if (!n.in_pool) tag = `<span class="tag warn">leased</span>`;
   const coresUsed = ((n.cpu_total - n.cpu_free) / 1000).toFixed(1).replace(/\.0$/, "");
   const cores = n.cores || n.cpu_total / 1000;
@@ -208,16 +228,48 @@ function nodeCard(n) {
     ${mline}
     ${(n.setup_problems || []).length ? `<div class="jobs"><span class="warnv">⚠ setup: ${n.setup_problems.map(esc).join(", ")}</span> <span class="muted">(python3 -m lb.doctor --fix ${esc(n.name)})</span></div>` : ""}
     ${n.reboot_pending ? `<div class="jobs">↻ reboot pending (updates): python3 -m lb.rollreboot</div>` : ""}
-    <div class="jobs">${n.jobs.length} job${n.jobs.length === 1 ? "" : "s"}${n.jobs.length ? `<ul>${n.jobs.map(j => `<li title="${esc(j)}">${esc(j)}</li>`).join("")}</ul>` : ""}</div>
+    <div class="jobs">${nodeActions(n)}${n.jobs.length} job${n.jobs.length === 1 ? "" : "s"}${n.jobs.length ? `<ul>${n.jobs.map(j => `<li title="${esc(j)}">${esc(j)}</li>`).join("")}</ul>` : ""}</div>
   </div>`;
 }
 // Times by the hub's clock: this device's clock may be off (a Mac ran an hour slow).
 let SKEW = 0;
 const hubNow = () => Date.now() / 1000 + SKEW;
+// ------------------------------------------------------------ controls
+let CAN = false;      // this browser is a logged-in tailnet user the scheduler trusts
+fetch("/whoami", {cache: "no-store"}).then(r => r.json()).then(w => { CAN = !!w.can_act; if (CAN) tick(); }).catch(() => {});
+async function act(method, url, body, ask) {
+  if (ask && !confirm(ask)) return;
+  try {
+    const r = await fetch(url, {method, headers: {"Content-Type": "application/json"},
+                                body: body ? JSON.stringify(body) : undefined});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) alert(j.error || ("failed: " + r.status));
+  } catch (e) { alert("can't reach the scheduler: " + e.message); }
+  tick();
+}
+const SAFE = s => String(s).replace(/[^A-Za-z0-9._-]/g, "");
+function jobActions(j) {
+  if (!CAN || !j.id) return "";
+  const id = SAFE(j.id), b = [];
+  if (j.state === "queued") b.push(`<button class="act" title="Run next (top priority)" onclick="act('POST','/jobs/${id}/bump')">▲</button>`);
+  if (["queued", "dispatched", "running"].includes(j.state))
+    b.push(`<button class="act bad" title="Stop and cancel" onclick="act('DELETE','/jobs/${id}',null,'Stop ${id}?')">■</button>`);
+  else b.push(`<button class="act" title="Run again" onclick="act('POST','/jobs/${id}/again',null,'Run ${id} again?')">↻</button>`);
+  b.push(`<a class="act" title="Output" href="/jobs/${id}/logs" target="_blank">log</a>`);
+  return `<span class="acts">${b.join("")}</span>`;
+}
+function nodeActions(n) {
+  if (!CAN || n.role === "daily" || n.down) return "";
+  const name = SAFE(n.name), m = n.maint;
+  if (m && /^inactive/.test(m.task || ""))
+    return `<span class="acts"><button class="act" title="Take jobs again" onclick="act('POST','/maint/${m.id}/cancel',{note:'active again (dashboard)'})">▶ make active</button></span>`;
+  if (m) return "";
+  return `<span class="acts"><button class="act" title="No new jobs here; running ones finish" onclick="act('POST','/maint',{node:'${name}',task:'inactive (dashboard)',lead_s:0},'Make ${name} inactive? Running jobs finish; no new ones start.')">⏸ inactive</button></span>`;
+}
 function jobTable(rows, finished) {
   if (!rows.length) return `<div class="empty">${finished ? "nothing finished recently" : "nothing running or queued"}</div>`;
   const now = hubNow();
-  return `<table><tr><th>Job</th><th>State</th><th>Owner</th><th>Kind</th><th>Laptop</th>
+  return `<div class="tblwrap"><table><tr><th>Job</th><th>State</th><th class="hide-sm">Owner</th><th class="hide-sm">Kind</th><th>Laptop</th>
     <th style="text-align:right">${finished ? "Ran" : "Time"}</th>${finished ? "<th>Exit / note</th>" : "<th>Note</th>"}</tr>` +
     rows.map(j => {
       const t = finished ? dur(j.run_s) : j.state === "running" && j.started ? dur(now - j.started)
@@ -229,9 +281,9 @@ function jobTable(rows, finished) {
                     j.attempts > 1 ? "attempt " + j.attempts : ""].filter(Boolean).join(" · ");
       const note = finished ? (j.state === "done" ? "exit 0" : esc(j.error || ("exit " + j.exit_code)))
                  : j.state === "queued" ? esc(j.why || j.error || "") : esc(live);
-      return `<tr><td>${esc(j.id)}</td><td class="st-${j.state}">${j.state}</td><td>${esc(j.owner)}</td>
-        <td>${esc(j.kind)}</td><td>${esc(j.node || "")}</td><td class="num">${t}</td><td class="err">${note}</td></tr>`;
-    }).join("") + `</table>`;
+      return `<tr><td>${esc(j.id)}${jobActions(j)}</td><td class="st-${j.state}">${j.state}</td><td class="hide-sm">${esc(j.owner)}</td>
+        <td class="hide-sm">${esc(j.kind)}</td><td>${esc(j.node || "")}</td><td class="num">${t}</td><td class="err">${note}</td></tr>`;
+    }).join("") + `</table></div>`;
 }
 async function tick() {
   try {
