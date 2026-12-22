@@ -556,6 +556,10 @@ class Watcher:
         fake = read_fake()
         if fake:
             apply_fake(o, fake)
+        if getattr(self, "mode", "auto") == "on":
+            # Fred switched this laptop "on" (dashboard): treat him as away, so jobs aren't
+            # paused for keyboard use. Heat, battery, low memory and his GPU work still count.
+            o.idle_s = max(o.idle_s, self.cfg["idle_after_s"] + 1)
         have_jobs = bool(allocs) or (allocs is None and self.policy.paused)
         d = self.policy.step(now, o, have_jobs)
         if d.action == "pause" or (d.state in ("paused", "preempting") and pids - self.paused_pids):
@@ -635,7 +639,12 @@ class Watcher:
                 "gpu_ok": self.gpu_state[0], "gpu_why": self.gpu_state[1], "gpu_jobs": self.gpu_allocs,
                 "paused_s": round(now - self.policy.paused_since) if self.policy.paused else None}
         try:
-            self.post(f"/daily/{self.node}", body)
+            res = self.post(f"/daily/{self.node}", body)
+            mode = res.get("mode", "auto") if isinstance(res, dict) else "auto"
+            if mode != getattr(self, "mode", "auto"):
+                log(f"mode from lb-sched: {mode}")
+                self.last_sent = None           # report the new state straight away
+            self.mode = mode
             self.last_report, self.last_sent = now, key
         except Exception as e:
             if now - self.last_report > 60:

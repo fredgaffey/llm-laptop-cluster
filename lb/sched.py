@@ -1066,6 +1066,8 @@ class Scheduler:
         for fr in self.db().execute("SELECT * FROM jobs WHERE filler=1 AND state IN ('dispatched','running')"):
             fill_on.setdefault(fr["node"], []).append(fr)
         real = {n.name: (n.cpu_free, n.mem_free) for n in nodes}
+        # plan on copies: the shared Node records (status, dashboard) keep the real free room
+        nodes = [dataclasses.replace(n) if n.name in fill_on else n for n in nodes]
         for n in nodes:
             for fr in fill_on.get(n.name, []):
                 n.cpu_free += fr["cpu_book"] or fr["cpu"]     # what it was booked at, not asked for
@@ -1561,11 +1563,42 @@ class Scheduler:
                           (node, state, int(avail), reason, json.dumps(body)[:4000], now))
         if old is None or old["state"] != state or bool(old["available"]) != avail:
             log("daily", node, state, "available" if avail else "not available", reason)
-        return {"node": node, "state": state, "available": avail}
+        return {"node": node, "state": state, "available": avail, "mode": self.daily_modes().get(node, "auto")}
+
+    def daily_modes(self) -> dict[str, str]:
+        """Fred's switch per daily laptop (dashboard): auto (idle-only, the default),
+        on (take jobs even while he uses it; its watcher stops pausing them) or off
+        (no jobs at all). Kept in <state>/daily_mode.json."""
+        try:
+            return {k: v for k, v in json.load(open(os.path.join(self.state_dir, "daily_mode.json"))).items()
+                    if v in ("on", "off")}
+        except (OSError, ValueError):
+            return {}
+
+    def set_daily_mode(self, node: str, mode: str, who: str) -> dict:
+        with self.lock:
+            daily = {n.name for n in self.all_nodes if n.role == "daily"}
+        if node not in daily:
+            raise ValueError(f"node must be a daily laptop: {sorted(daily)}")
+        if mode not in ("auto", "on", "off"):
+            raise ValueError("mode: auto | on | off")
+        modes = self.daily_modes()
+        modes.pop(node, None)
+        if mode != "auto":
+            modes[node] = mode
+        path = os.path.join(self.state_dir, "daily_mode.json")
+        with open(path + ".tmp", "w") as f:
+            json.dump(modes, f)
+        os.replace(path + ".tmp", path)
+        log("daily mode", node, mode, "by", who)
+        moved = self.preempt(node, f"switched off by {who}", "all")["requeued"] if mode == "off" else []
+        self.wake.set()
+        return {"node": node, "mode": mode, "requeued": moved}
 
     def daily_available(self, now: float) -> set[str]:
+        off = {k for k, v in self.daily_modes().items() if v == "off"}
         return {r["node"] for r in self.db().execute(
-            "SELECT node FROM daily WHERE available=1 AND at > ?", (now - DAILY_STALE_S,))}
+            "SELECT node FROM daily WHERE available=1 AND at > ?", (now - DAILY_STALE_S,))} - off
 
     def daily_gpu(self, now: float) -> tuple[set[str], set[str]]:
         """(daily laptops with an NVIDIA GPU, those whose GPU can take a --gpu job now).
@@ -1581,7 +1614,7 @@ class Scheduler:
                 continue
             if rep.get("gpu_stats"):
                 has.add(r["node"])
-                if rep.get("gpu_ok") and r["node"] not in busy:
+                if rep.get("gpu_ok") and r["node"] not in busy and self.daily_modes().get(r["node"]) != "off":
                     ok.add(r["node"])
         return has, ok
 
@@ -2467,6 +2500,7 @@ class Scheduler:
             nodes = list(self.all_nodes or self.nodes)
             pool = {n.name for n in self.nodes}
         daily = self.daily_view()
+        modes = self.daily_modes()
         mine: dict[str, list[str]] = {}
         held: dict[str, list[str]] = {}
         for r in self.db().execute("SELECT id, node, held_for, state FROM jobs WHERE state IN ('queued','dispatched','running')"):
@@ -2480,8 +2514,9 @@ class Scheduler:
                  "nomad_allocs": len(n.running), "jobs": mine.get(n.name, []),
                  "waiting_for_it": held.get(n.name, []), "cached": sorted(n.cached),
                  "os": n.os, "arch": n.arch, "role": n.role, "in_pool": n.name in pool,
-                 "daily": daily.get(n.name, {"state": "no-report", "available": False,
-                                             "reason": "no idle watcher report yet"})
+                 "daily": dict(daily.get(n.name, {"state": "no-report", "available": False,
+                                                  "reason": "no idle watcher report yet"}),
+                               mode=modes.get(n.name, "auto"))
                  if n.role == "daily" else None} for n in nodes]
 
 
@@ -2760,6 +2795,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(200, s.put_bench(parts[1], str(body.get("text", ""))))
                 if parts[0] == "daily" and len(parts) == 2:
                     return self.send(200, s.daily_report(parts[1], body))
+                if parts[0] == "daily" and parts[2] == "mode":
+                    return self.send(200, s.set_daily_mode(parts[1], str(body.get("mode", "")), who))
                 if parts[0] == "daily" and parts[2] == "preempt":
                     return self.send(200, s.preempt(parts[1], str(body.get("reason", "")),
                                                     str(body.get("which") or "cpu")))

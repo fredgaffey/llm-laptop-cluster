@@ -34,6 +34,7 @@
          background: var(--card); color: var(--muted); cursor: pointer; text-decoration: none; }
   .act:hover { color: var(--ink); border-color: var(--accent); }
   .act.bad:hover { color: var(--bad); border-color: var(--bad); }
+  .act.cur { color: var(--ink); border-color: var(--accent); font-weight: 650; cursor: default; }
   .tblwrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   /* phones: one column, less padding, the wide job columns hidden, bigger tap targets */
   @media (max-width: 600px) {
@@ -259,7 +260,13 @@ function jobActions(j) {
   return `<span class="acts">${b.join("")}</span>`;
 }
 function nodeActions(n) {
-  if (!CAN || n.role === "daily" || n.down) return "";
+  if (!CAN || n.down) return "";
+  if (n.role === "daily") {     // deb / the Mac: auto (idle-only) | on (even while used) | off
+    const cur = (n.daily && n.daily.mode) || "auto", name = SAFE(n.name);
+    const tip = {auto: "Jobs only while you're away from it", on: "Jobs even while you use it (no pausing)", off: "No jobs; moves its jobs away now"};
+    return `<span class="acts">` + ["auto", "on", "off"].map(m =>
+      `<button class="act${m === cur ? " cur" : ""}" title="${tip[m]}" ${m === cur ? "disabled" : `onclick="act('POST','/daily/${name}/mode',{mode:'${m}'}${m === "off" ? `,null,'Switch ${name} off? Its jobs move elsewhere now.'` : ""})"`}>${m}</button>`).join("") + `</span>`;
+  }
   const name = SAFE(n.name), m = n.maint;
   if (m && /^inactive/.test(m.task || ""))
     return `<span class="acts"><button class="act" title="Take jobs again" onclick="act('POST','/maint/${m.id}/cancel',{note:'active again (dashboard)'})">▶ make active</button></span>`;

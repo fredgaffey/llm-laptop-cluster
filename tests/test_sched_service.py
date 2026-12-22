@@ -478,6 +478,21 @@ class DailyTest(unittest.TestCase):
         self.assertFalse(view["deb"]["in_pool"])
         self.assertIsNone(view["slow"]["daily"])
 
+    def test_switch_off_moves_jobs_away_and_keeps_them_off(self):
+        self.s.daily_report("deb", {"state": "idle", "available": True})
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100, "daily": True}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.row(jid)["node"], "deb")
+        out = self.s.set_daily_mode("deb", "off", "dash:fred")
+        self.assertEqual(out["requeued"], [jid])
+        self.assertEqual(self.s.daily_report("deb", {"state": "idle", "available": True})["mode"], "off")
+        self.s.step()
+        self.assertEqual(self.row(jid)["node"], "slow")
+        self.s.set_daily_mode("deb", "auto", "dash:fred")
+        self.assertEqual(self.s.daily_report("deb", {"state": "idle", "available": True})["mode"], "auto")
+        with self.assertRaises(ValueError):
+            self.s.set_daily_mode("slow", "off", "dash:fred")    # only daily laptops
+
     def test_active_user_keeps_jobs_off(self):
         self.s.daily_report("deb", {"state": "active", "available": False, "reason": "user active"})
         jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
