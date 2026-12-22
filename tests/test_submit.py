@@ -158,3 +158,29 @@ class SchedClientTest(unittest.TestCase):
         spec = json.loads(out.getvalue())
         self.assertEqual((spec["kind"], spec["est_s"], spec["priority"], spec["needs"], spec["command"]),
                          ("unit", 30.0, 5, {"deps@1": 1_000_000_000}, ["pytest", "-q"]))
+
+
+class WrapperSetETest(unittest.TestCase):
+    """The job wrapper runs under `set -e`: a `X=$(cmd)` whose cmd fails ends it before
+    the job starts, silently, on every laptop where cmd fails (22 Dec: a missing
+    ~/.config/lb/job-cpuweight made every compute-laptop job exit 1 in 0 s)."""
+
+    def test_every_command_substitution_assignment_has_a_fallback(self):
+        import base64, re
+        from unittest import mock
+        from lb import submit
+        # The memory guard is its own `bash -c` without set -e: leave it out
+        with mock.patch.object(submit, "oom_guard", lambda *a, **k: "true"):
+            blob = json.dumps(submit.build_job(name="t", command=["true"], origin="x"))
+        scripts = []
+        for m in re.findall(r"[A-Za-z0-9+/=]{200,}", blob):
+            try:
+                t = base64.b64decode(m).decode()
+            except Exception:
+                continue
+            if "set -e" in t:
+                scripts.append(t)
+        self.assertTrue(scripts, "wrapper script not found in the job")
+        bad = [l.strip() for s in scripts for l in s.splitlines()
+               if re.match(r"\s*\w+=\$\(", l) and "||" not in l]
+        self.assertEqual(bad, [], "under set -e these end the wrapper when the command fails")
