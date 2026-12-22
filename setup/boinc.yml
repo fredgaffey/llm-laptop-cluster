@@ -56,6 +56,7 @@
         content: |
           MAX_PCT={{ boinc_max_pct }}
           HOT_C={{ boinc_hot_c }}
+      register: conf
     - name: Governor program
       ansible.builtin.copy: {src: files/lb-boinc-gov.sh, dest: /usr/local/bin/lb-boinc-gov, mode: "0755"}
       register: gov
@@ -74,7 +75,7 @@
           [Install]
           WantedBy=multi-user.target
     - name: Start BOINC and its governor
-      ansible.builtin.systemd: {name: "{{ item }}", enabled: true, state: "{{ 'restarted' if (dropin.changed or gov.changed) else 'started' }}", daemon_reload: true}
+      ansible.builtin.systemd: {name: "{{ item }}", enabled: true, state: "{{ 'restarted' if (dropin.changed or gov.changed or conf.changed) else 'started' }}", daemon_reload: true}
       loop: [boinc-client, lb-boinc-gov]
     - name: Join projects (keys never logged)
       when: lookup('ansible.builtin.fileglob', projects_file) | length > 0
