@@ -2912,6 +2912,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(201, s.maint_add(body, who))
                 if method == "POST" and len(parts) == 3:
                     return self.send(200, s.maint_set(int(parts[1]), parts[2], str(body.get("note", ""))))
+            if parts and parts[0] == "agents":          # agent board (lb/agents.py)
+                from lb import agents as AG
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 400_000:
+                    return self.send(413, {"error": "too big"})
+                body = json.loads(self.rfile.read(n) or b"{}") if method == "POST" else {}
+                if method == "POST" and parts == ["agents", "beat"]:
+                    return self.send(200, AG.beat(s.db(), body))
+                if method == "GET" and parts == ["agents"]:
+                    return self.send(200, AG.board(s.db()))
+                if method == "GET" and len(parts) == 3 and parts[2] == "chat":
+                    return self.send(200, AG.chat(s.db(), parts[1]))
+                if method == "POST" and len(parts) == 3 and parts[2] == "message":
+                    return self.send(200, AG.message(s.db(), parts[1], body.get("text"), body.get("from") or who))
             if method == "GET" and parts == ["reclaim"]:
                 return self.send(200, s.reclaim_view())
             if method == "GET" and parts == ["history"]:
