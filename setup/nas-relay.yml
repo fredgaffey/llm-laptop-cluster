@@ -1,40 +1,81 @@
-# The family NAS (gaffeynas, Synology, SMB) is cabled straight into deb's
-# enp7s0 (NetworkManager "shared": deb is 10.42.0.1, the NAS gets 10.42.0.210).
-# For now deb relays it to the tailnet, so the laptops can store backups there:
-#   smb://100.114.229.124/GaffeyShared   (deb's tailnet address, port 445)
-#   https://100.114.229.124:5001          (DSM admin page)
-# Only on deb's tailnet address, so only Fred's own machines see it.
-# Later: something better (a Tailscale subnet route, or the NAS on the switch).
-- hosts: deb
+# The family NAS (gaffeynas, Synology, SMB) hangs off one laptop by cable, and that
+# laptop relays it to the tailnet so every laptop can reach it:
+#   smb://<relay's tailnet address>/GaffeyShared   (port 445)
+#   https://<relay's tailnet address>:5001          (DSM admin page)
+# Only on the relay's tailnet address, so only Fred's own machines see it.
+#
+# Since 22 Dec 2026 the relay is dingo (the NAS cable is in dingo's Dell dock, so
+# the NAS stays up when deb and the Mac leave the house). Before that it was deb.
+# dingo plays deb's old role on that one adapter (matched by its hardware address,
+# so the dock never hands out addresses if it is ever plugged into the home
+# network): dingo is 10.42.0.1 and the NAS gets 10.42.0.210, as it had on deb.
+- hosts: dingo
   become: true
   vars:
     nas_ip: 10.42.0.210
-    listen_ip: 100.114.229.124
+    nas_mac: "02:00:00:00:00:01"
+    dock_mac: "02:00:00:00:00:02"
+    listen_ip: "{{ ansible_host }}"
+    # The relay talks to the NAS on its automatic IPv6 address (fixed: built from its
+    # hardware address), so it works even while the NAS has no IPv4 lease - it kept
+    # quiet for minutes after the cable moved from deb (22 Dec 2026).
+    dock_if: "enx{{ dock_mac | replace(':', '') }}"
+    nas_ll: "fe80::211:32ff:fe2f:4ddd"
     ports: [445, 5001]
   tasks:
     - name: socat
-      ansible.builtin.apt:
-        name: socat
-        state: present
+      ansible.builtin.apt: {name: socat, state: present}
+    - name: The NAS cable (05- sorts before netplan's 10-, so this adapter gets this file)
+      ansible.builtin.copy:
+        dest: /etc/systemd/network/05-lb-nas-dock.network
+        content: |
+          # Managed by load_balancer/setup/nas-relay.yml
+          [Match]
+          MACAddress={{ dock_mac }}
+          [Network]
+          Address=10.42.0.1/24
+          DHCPServer=yes
+          IPMasquerade=ipv4
+          ConfigureWithoutCarrier=yes
+          LinkLocalAddressing=ipv6
+          [DHCPServer]
+          PoolOffset=100
+          PoolSize=50
+          DNS=1.1.1.1 8.8.8.8
+          [DHCPServerStaticLease]
+          MACAddress={{ nas_mac }}
+          Address={{ nas_ip }}
+      register: netf
+    - name: Apply (bounce the link so the NAS asks for its address straight away)
+      when: netf.changed
+      ansible.builtin.shell: |
+        I=$(ip -br link | awk -v m="{{ dock_mac }}" '$3==m{print $1}')
+        networkctl reload
+        [ -n "$I" ] && { ip link set "$I" down; sleep 2; ip link set "$I" up; networkctl reconfigure "$I"; }
+        echo "${I:-no dock adapter plugged in}"
     - name: Relay services
       ansible.builtin.copy:
         dest: "/etc/systemd/system/lb-nas-relay-{{ item }}.service"
         content: |
           [Unit]
-          Description=Relay NAS port {{ item }} to the tailnet (deb {{ listen_ip }} -> {{ nas_ip }})
+          Description=Relay NAS port {{ item }} to the tailnet ({{ inventory_hostname }} {{ listen_ip }} -> NAS on {{ dock_if }})
           After=tailscaled.service network-online.target
           Wants=network-online.target
           [Service]
-          ExecStart=/usr/bin/socat TCP-LISTEN:{{ item }},bind={{ listen_ip }},reuseaddr,fork,nodelay TCP:{{ nas_ip }}:{{ item }},nodelay
+          ExecStart=/usr/bin/socat TCP-LISTEN:{{ item }},bind={{ listen_ip }},reuseaddr,fork,nodelay TCP6:[{{ nas_ll }}%%{{ dock_if }}]:{{ item }},nodelay
           Restart=always
           RestartSec=5
           [Install]
           WantedBy=multi-user.target
       loop: "{{ ports }}"
     - name: Start them
-      ansible.builtin.systemd:
-        name: "lb-nas-relay-{{ item }}.service"
-        enabled: true
-        state: restarted
-        daemon_reload: true
+      ansible.builtin.systemd: {name: "lb-nas-relay-{{ item }}.service", enabled: true, state: restarted, daemon_reload: true}
       loop: "{{ ports }}"
+
+- hosts: deb
+  become: true
+  tasks:
+    - name: deb's old relay off (the NAS isn't on deb's cable any more)
+      ansible.builtin.systemd: {name: "lb-nas-relay-{{ item }}.service", enabled: false, state: stopped}
+      loop: [445, 5001]
+      failed_when: false
