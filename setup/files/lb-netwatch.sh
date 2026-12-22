@@ -73,10 +73,24 @@ try_home() {     # from the rescue hotspot back to the home Wi-Fi; stay there if
   fi
   log "home Wi-Fi still not working: back to the rescue hotspot"; W select_network "$(rescue_id)" >/dev/null; return 1
 }
+unblock() {      # a soft radio block (airplane mode) cuts a headless laptop off: never keep one
+  local r
+  for r in /sys/class/rfkill/rfkill*; do
+    [ "$(cat "$r/type" 2>/dev/null)" = wlan ] && [ "$(cat "$r/soft" 2>/dev/null)" = 1 ] || continue
+    echo 0 >"$r/soft" && log "Wi-Fi was blocked (rfkill/airplane mode): unblocked"
+  done
+}
+wifi_up() {      # radio on, interface up, the netplan Wi-Fi service (re)started, DHCP again
+  local i=$1
+  unblock; ip link set "$i" up 2>/dev/null
+  systemctl restart "netplan-wpa-$i.service" 2>/dev/null || systemctl restart wpa_supplicant 2>/dev/null
+  sleep 8; networkctl reconfigure "$i" 2>/dev/null
+}
 home_tried=0
 reported=0
 down_since=0; step=0
 while sleep 15; do
+  unblock
   # Wi-Fi power saving stays off (a driver reload or re-join turns it back on)
   for w in $(ls /sys/class/net | grep '^wl'); do
     iw dev "$w" get power_save 2>/dev/null | grep -q ': on' && iw dev "$w" set power_save off 2>/dev/null \
@@ -101,17 +115,23 @@ while sleep 15; do
   fi
   if [ "$out" -ge 60 ] && [ "$step" -lt 1 ]; then step=1
     log "down ${out}s: re-joining the Wi-Fi ($ifc)"
-    wpa_cli -i "$ifc" reassociate >/dev/null 2>&1; networkctl reconfigure "$ifc" 2>/dev/null
+    wifi_up "$ifc"
   elif [ "$out" -ge 180 ] && [ "$step" -lt 2 ]; then step=2
     drv=$(basename "$(readlink "/sys/class/net/$ifc/device/driver/module" 2>/dev/null)")
     log "down ${out}s: reloading Wi-Fi driver $drv"
     [ -n "$drv" ] && { modprobe -r "$drv"; sleep 3; modprobe "$drv"; sleep 5; }
-    systemctl restart wpa_supplicant 2>/dev/null; netplan apply 2>/dev/null
+    # the reload removes the interface: the Wi-Fi service stops with it (possum,
+    # 22 Dec 2026: left with no Wi-Fi at all). Bring both back.
+    ifc=$(ls /sys/class/net | grep -m1 '^wl'); [ -n "$ifc" ] && wifi_up "$ifc"
+    netplan apply 2>/dev/null
   elif [ "$out" -ge 600 ] && [ "$step" -lt 3 ]; then step=3
     up=$(cut -d. -f1 /proc/uptime); last=$(stat -c %Y /var/lib/lb-netwatch.reboot 2>/dev/null || echo 0)
     home=$(W list_networks | awk -F'\t' 'NR==2{print $2}')
-    W scan >/dev/null; sleep 5
-    if [ -n "$home" ] && ! W scan_results | grep -qF "$home"; then
+    unblock; ip link set "$ifc" up 2>/dev/null
+    seen=$(iw dev "$ifc" scan 2>/dev/null | grep -c '^\s*SSID:')
+    # Only my own working radio can say the home Wi-Fi is gone: if it sees no network
+    # at all, the fault is here (possum's blocked radio "saw" an outage), so reboot.
+    if [ -n "$home" ] && [ "${seen:-0}" -gt 0 ] && ! iw dev "$ifc" scan 2>/dev/null | grep -qF "SSID: $home"; then
       # The home Wi-Fi isn't on the air at all: the router is down for everyone.
       # A reboot fixes nothing; jobs keep running; wait for it.
       log "down ${out}s: home Wi-Fi '$home' not on the air - house-wide outage, not rebooting"; step=2

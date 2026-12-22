@@ -50,6 +50,14 @@
     - name: netwatch program (joins the hotspot)
       ansible.builtin.copy: {src: files/lb-netwatch.sh, dest: /usr/local/bin/lb-netwatch, mode: "0755"}
       notify: restart lb-netwatch
+    - name: Never restore a radio block at boot (possum came up with Wi-Fi blocked, 22 Dec 2026)
+      ansible.builtin.systemd: {name: "{{ item }}", masked: true}
+      loop: [systemd-rfkill.service, systemd-rfkill.socket]
+    - name: Clear any saved "blocked" radio state
+      ansible.builtin.shell: |
+        for f in /var/lib/systemd/rfkill/*; do [ -f "$f" ] && echo 0 > "$f"; done
+        for r in /sys/class/rfkill/rfkill*; do [ "$(cat $r/type)" = wlan ] && echo 0 > $r/soft; done; true
+      changed_when: false
     - name: peerwatch service
       ansible.builtin.copy:
         dest: /etc/systemd/system/lb-peerwatch.service
