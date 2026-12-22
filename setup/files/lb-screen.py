@@ -84,7 +84,7 @@ def report(name, load, temps, cap, ac, avail, free_disk):
         try:    # BOINC (filler, setup/boinc.yml): its cores and memory are free for lb jobs
             b = json.load(open("/run/lb/boinc.json"))
             if time.time() - b.get("at", 0) < 60:
-                body.update(nice_cores=b.get("nice_cores"), boinc_mem_gb=b.get("boinc_mem_gb"))
+                body.update(boinc_mem_gb=b.get("boinc_mem_gb"))
         except (OSError, ValueError):
             pass
         req = urllib.request.Request(f"{url}/hw/{name}", data=json.dumps(body).encode(),
