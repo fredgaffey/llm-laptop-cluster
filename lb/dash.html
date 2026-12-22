@@ -29,15 +29,6 @@
   #pushbox button { font: inherit; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line);
                     background: var(--card); color: var(--ink); cursor: pointer; }
   /* controls (shown only to a logged-in tailnet user: /whoami) */
-  #agents .muted { opacity: .65; }
-  .agent { border-top: 1px solid #8883; padding: 6px 0; }
-  .agent summary { cursor: pointer; list-style: none; }
-  .agent .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: #999; }
-  .agent .dot.busy { background: #2a9d4b; } .agent .dot.stale { background: #d08a00; }
-  .chat { max-height: 420px; overflow: auto; margin: 6px 0; font-size: 13px; }
-  .chat .m { padding: 4px 8px; margin: 3px 0; border-radius: 6px; white-space: pre-wrap; word-break: break-word; }
-  .chat .user { background: #4a90e222; } .chat .assistant { background: #8882; }
-  .agent textarea { width: 100%; box-sizing: border-box; min-height: 54px; font: inherit; }
   .acts { float: right; display: inline-flex; gap: 4px; margin-left: 8px; }
   .act { font: inherit; font-size: 12px; line-height: 1; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line);
          background: var(--card); color: var(--muted); cursor: pointer; text-decoration: none; }
@@ -126,7 +117,7 @@
 </style>
 </head>
 <body>
-<header><h1>Laptop cluster</h1><nav class="tabs"><a class="on" href="/dash">Laptops</a><a href="/spend">Claude spend</a></nav><div class="sub" id="when">loading…</div></header>
+<header><h1>Laptop cluster</h1><nav class="tabs"><a class="on" href="/dash">Laptops</a><a href="/spend">Claude spend</a><a href="/board">Agents</a></nav><div class="sub" id="when">loading…</div></header>
 <div id="alerts" role="alert" aria-live="assertive"></div>
 <div id="pushbox"></div>
 <section style="padding-top:0"><h2>Claude usage</h2></section>
@@ -155,7 +146,6 @@
   </div></div>
 </details>
 <div class="tip" id="tip"></div>
-<section id="agentsec" hidden><h2>Agents</h2><div id="agents"></div></section>
 <section><h2>Laptops</h2></section>
 <div class="totals" id="totals"></div>
 <div class="grid" id="nodes"></div>
@@ -247,7 +237,7 @@ let SKEW = 0;
 const hubNow = () => Date.now() / 1000 + SKEW;
 // ------------------------------------------------------------ controls
 let CAN = false;      // this browser is a logged-in tailnet user the scheduler trusts
-fetch("/whoami", {cache: "no-store"}).then(r => r.json()).then(w => { CAN = !!w.can_act; if (CAN) { tick(); agentsTick(); } }).catch(() => {});
+fetch("/whoami", {cache: "no-store"}).then(r => r.json()).then(w => { CAN = !!w.can_act; if (CAN) tick(); }).catch(() => {});
 async function act(method, url, body, ask) {
   if (ask && !confirm(ask)) return;
   try {
@@ -259,61 +249,7 @@ async function act(method, url, body, ask) {
   tick();
 }
 const SAFE = s => String(s).replace(/[^A-Za-z0-9._-]/g, "");
-const ESC = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-// ------------------------------------------------------------ agent board (lb/agents.py)
-const AG = {open: new Set(), chats: {}};
-const ago = s => s < 90 ? `${s}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${Math.round(s / 3600)}h`;
-async function agentsTick() {
-  if (!CAN) return;
-  const box = document.getElementById("agents");
-  if (document.activeElement && box.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA") return;
-  let list;
-  try { list = await fetch("/agents", {cache: "no-store"}).then(r => r.json()); } catch (e) { return; }
-  if (!Array.isArray(list)) return;
-  document.getElementById("agentsec").hidden = false;
-  await Promise.all([...AG.open].map(loadChat));
-  box.innerHTML = list.length ? list.map(agentRow).join("") : "<p class=muted>No Claude sessions in the last day.</p>";
-}
-async function loadChat(sid) {
-  try { AG.chats[sid] = await fetch(`/agents/${SAFE(sid)}/chat`, {cache: "no-store"}).then(r => r.json()); } catch (e) {}
-}
-function agentRow(a) {
-  const sid = SAFE(a.sid), open = AG.open.has(a.sid);
-  const dot = a.busy ? "busy" : a.state === "stale" ? "stale" : "";
-  const what = a.busy ? "working" : a.state;
-  const jobs = a.jobs.length ? ` · ${a.jobs.length} cluster job${a.jobs.length > 1 ? "s" : ""}` : "";
-  const pend = a.pending ? ` · ${a.pending} message waiting` : "";
-  const head = `<span class="dot ${dot}"></span><b>${ESC(a.project)}</b> <span class=muted>on ${ESC(a.host)}${a.tmux ? " · tmux " + ESC(a.tmux) : ""} · ${what} ${ago(a.age_s)} ago${jobs}${pend}</span>
-    <div>${ESC((a.last_prompt || a.title || "").slice(0, 160))}</div>`;
-  let body = "";
-  if (open) {
-    const c = AG.chats[a.sid] || {chat: []};
-    const msgs = (c.chat || []).map(m => `<div class="m ${m.role === "user" ? "user" : "assistant"}">${ESC(m.text)}</div>`).join("")
-      || "<p class=muted>The chat arrives when the agent next finishes a turn.</p>";
-    body = `<div class="chat" id="chat-${sid}">${msgs}</div>
-      <textarea id="msg-${sid}" placeholder="Message this agent (it gets it at its next step, or its next prompt if idle)"></textarea>
-      <span class="acts"><button class="act" onclick="agentSend('${sid}')">Send</button>
-      <button class="act" onclick="agentSend('${sid}', 'Fred asks for a short status update: what you are doing, what is left, anything blocked. Two or three lines.')">Ask for update</button></span>`;
-  }
-  return `<details class="agent" ${open ? "open" : ""} ontoggle="agentToggle('${sid}', this.open)"><summary>${head}</summary>${body}</details>`;
-}
-async function agentToggle(sid, isOpen) {
-  if (isOpen === AG.open.has(sid)) return;
-  if (isOpen) { AG.open.add(sid); await loadChat(sid); } else AG.open.delete(sid);
-  agentsTick().then(() => { const c = document.getElementById("chat-" + sid); if (c) c.scrollTop = c.scrollHeight; });
-}
-async function agentSend(sid, preset) {
-  const ta = document.getElementById("msg-" + sid), text = preset || (ta && ta.value.trim());
-  if (!text) return;
-  try {
-    const r = await fetch(`/agents/${sid}/message`, {method: "POST", headers: {"Content-Type": "application/json"},
-                                                     body: JSON.stringify({text})});
-    if (!r.ok) { alert((await r.json().catch(() => ({}))).error || "failed"); return; }
-    if (ta && !preset) ta.value = "";
-    if (ta) ta.blur();
-  } catch (e) { alert("can't reach the scheduler: " + e.message); }
-  agentsTick();
-}
+
 function jobActions(j) {
   if (!CAN || !j.id) return "";
   const id = SAFE(j.id), b = [];
@@ -761,7 +697,6 @@ async function learnTick() {
 learnTick(); setInterval(learnTick, 120000);
 loadTick(); setInterval(loadTick, 60000);
 tick(); setInterval(tick, 5000);
-setInterval(agentsTick, 15000);
 usageTick(); setInterval(usageTick, 30000);
 </script>
 </body>

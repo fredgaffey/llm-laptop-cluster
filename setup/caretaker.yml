@@ -16,8 +16,7 @@
         shell: /bin/bash
     - ansible.builtin.file: {path: /var/lib/lb-ops, mode: "0700", owner: lb-ops, group: lb-ops}
     - name: Claude Code for lb-ops (native installer; updates itself)
-      become_user: lb-ops
-      ansible.builtin.shell: curl -fsSL https://claude.ai/install.sh | bash
+      ansible.builtin.shell: sudo -u lb-ops -H bash -c 'cd ~ && curl -fsSL https://claude.ai/install.sh | bash'
       args:
         creates: /var/lib/lb-ops/.local/bin/claude
     - ansible.builtin.file: {path: /var/lib/lb-ops/.config/lb, state: directory, mode: "0700", owner: lb-ops, group: lb-ops}

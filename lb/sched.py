@@ -2668,8 +2668,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
-        if method == "GET" and parts == ["spend"]:
-            raw = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "spend.html"), "rb").read()
+        if method == "GET" and parts in (["spend"], ["board"]):
+            page = "spend.html" if parts == ["spend"] else "agents.html"
+            raw = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), page), "rb").read()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
