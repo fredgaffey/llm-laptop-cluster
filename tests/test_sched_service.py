@@ -296,6 +296,14 @@ class ServiceTest(unittest.TestCase):
         jid, _ = self._lost_after(60)
         self.assertFalse(self.row(jid)["back_by"])
 
+    def test_snapshots_unwanted_only_for_finished_or_unknown_jobs(self):
+        live = self.s.enqueue({"command": ["x"]}, "t")["id"]
+        gone = self.s.enqueue({"command": ["x"]}, "t")["id"]
+        self.s.db().execute("UPDATE jobs SET state='failed' WHERE id=?", (gone,))
+        self.s.db().commit()
+        self.assertEqual(sorted(self.s.snapshots_unwanted("fast", [live, gone, "nosuch-1"])["drop"]),
+                         sorted([gone, "nosuch-1"]))
+
     def test_peak_recorded_from_guard_line(self):
         self.assertEqual(sched.PEAK_RE.findall("x\nlb: peak memory 812 MB (booked 4000 MB)\n"), ["812"])
 

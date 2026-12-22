@@ -190,6 +190,38 @@ def prune_empty(root: str) -> None:
                 pass
 
 
+def orphan_snapshots(url: str | None, dry_run: bool) -> list[str]:
+    """Memory snapshots (~/.cache/lb/snap/<job>) whose job lb-sched says is over:
+    remove them. Only ones untouched for 30 min and with no live process."""
+    root = os.path.join(HOME, ".cache", "lb", "snap")
+    if not url or not os.path.isdir(root):
+        return []
+    now, ids = time.time(), []
+    for d in os.listdir(root):
+        p = os.path.join(root, d)
+        if not os.path.isdir(p) or now - os.path.getmtime(p) < 1800:
+            continue
+        try:
+            os.kill(int(open(os.path.join(p, "pid")).read()), 0)
+            continue                                   # its job is still running
+        except (OSError, ValueError):
+            pass
+        ids.append(d)
+    if not ids:
+        return []
+    try:
+        name = os.uname().nodename.split(".")[0]
+        req = urllib.request.Request(f"{url}/inspect/{name}/snapdirs", data=json.dumps({"jobs": ids}).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        drop = json.loads(urllib.request.urlopen(req, timeout=10).read()).get("drop") or []
+    except Exception:
+        return []
+    for d in drop:
+        if d in ids and not dry_run:
+            shutil.rmtree(os.path.join(root, d), ignore_errors=True)
+    return [d for d in drop if d in ids]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="lb-janitor")
     ap.add_argument("--dry-run", action="store_true", help="list what would go; delete nothing")
@@ -216,8 +248,9 @@ def main(argv: list[str] | None = None) -> int:
               "deleted_mb": round(sum(i["bytes"] for i in todo) / 2**20),
               "biggest": [{"path": i["path"], "mb": round(i["bytes"] / 2**20), "age_d": round(i["age_d"], 1)}
                           for i in sorted(todo, key=lambda i: -i["bytes"])[:15]]}
-    print(json.dumps(report, indent=1))
     url = os.environ.get("LB_SCHED_URL")
+    report["snapshots_removed"] = orphan_snapshots(url, args.dry_run)
+    print(json.dumps(report, indent=1))
     if url and mode != "skip" and not args.dry_run:
         try:
             name = os.uname().nodename.split(".")[0]

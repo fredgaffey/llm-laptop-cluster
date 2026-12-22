@@ -2112,6 +2112,18 @@ class Scheduler:
                     and now - r["started"] >= SNAP_WAIT_MIN_RUN_S
                     and not (r["only"] if "only" in keys else None))
 
+    def snapshots_unwanted(self, node: str, ids: list[str]) -> dict:
+        """The janitor on `node` lists its memory snapshots: which can go (the job
+        finished, failed, was cancelled, or is unknown). A job frozen and then not
+        resumed - too big for the laptop, or cancelled while frozen - left its
+        snapshot behind: 140 GB on four laptops (22 Dec 2026)."""
+        drop = []
+        for i in ids:
+            r = self.db().execute("SELECT state FROM jobs WHERE id=?", (i,)).fetchone()
+            if r is None or r["state"] in ("done", "failed", "cancelled"):
+                drop.append(i)
+        return {"drop": drop}
+
     def snapshots_back(self, node: str, ids: list[str]) -> dict:
         """lb-netwatch on `node` is back online with snapshots of these jobs: resume
         them there. Jobs that waited for `node` but have none run anywhere, fresh."""
