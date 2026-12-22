@@ -163,36 +163,23 @@ class Policy:
             if not away:
                 return Decision("active", False, f"user active (idle {o.idle_s:.0f}s < {c['idle_after_s']}s)")
             return Decision("idle", True, f"user away {o.idle_s:.0f}s")
-        if away and not blocked:
-            self.pressure_since = None
-            if self.paused:
-                self.paused_since = None
-                return Decision("idle", True, f"user away {o.idle_s:.0f}s again: jobs resumed", "resume")
-            return Decision("idle", True, f"user away {o.idle_s:.0f}s, jobs running")
-        # The user is back (or the machine stopped being fit): jobs stop at once.
-        action = None
-        if not self.paused:
-            self.paused_since = now
-            action = "pause"
-        heavy = None
         if blocked:
-            heavy = "; ".join(blocked)
-        elif not away and o.cpu_pct >= c["heavy_cpu_pct"]:
-            heavy = f"user CPU {o.cpu_pct:.0f}% (>= {c['heavy_cpu_pct']}%)"
-        if heavy:
+            # The machine stopped being fit (low RAM or disk, on battery): give the
+            # jobs a little while, then move them elsewhere.
             if self.pressure_since is None:
                 self.pressure_since = now
             if now - self.pressure_since >= c["heavy_for_s"]:
-                return Decision("preempting", False,
-                                f"{heavy} for {now - self.pressure_since:.0f}s", "preempt")
-        else:
-            self.pressure_since = None
-        paused_for = now - self.paused_since
-        if paused_for >= c["max_pause_s"]:
-            return Decision("preempting", False, f"paused {paused_for / 60:.0f} min, user still around",
-                            "preempt")
-        why = heavy or f"user active (idle {o.idle_s:.0f}s), light use (CPU {o.cpu_pct:.0f}%)"
-        return Decision("paused", False, f"{why}; jobs paused {paused_for:.0f}s", action)
+                return Decision("preempting", False, f"{'; '.join(blocked)} for {now - self.pressure_since:.0f}s",
+                                "preempt")
+            return Decision("blocked", False, "; ".join(blocked))
+        self.pressure_since = None
+        if away:
+            return Decision("idle", True, f"user away {o.idle_s:.0f}s, jobs running")
+        # The user is back: the jobs keep running. They sit at CPUWeight 1 against the
+        # desktop session's 10000 (setup/daily.yml), so the kernel gives Fred's apps
+        # the CPU first; nothing is frozen. No new jobs start until he's away again.
+        return Decision("active", False, f"user active (idle {o.idle_s:.0f}s): jobs run at the lowest CPU "
+                                         "priority, no new ones")
 
     def preempted(self) -> None:
         """Jobs were taken away: start afresh."""
@@ -569,8 +556,9 @@ class Watcher:
             self.paused_pids |= pids
             if d.action == "pause":
                 log(f"pause: {len(pids)} processes of {len(allocs or [])} jobs stopped ({d.reason})")
-        elif self.first and d.state == "idle" and pids:
-            # Started (or restarted) while our jobs sat stopped: let them go on.
+        elif self.first and pids:
+            # Started (or restarted) while our jobs sat stopped (older versions froze
+            # them for keyboard use): let them go on.
             signal_all(pids, signal.SIGCONT)
         elif d.action == "resume":
             signal_all(self.paused_pids | pids, signal.SIGCONT)

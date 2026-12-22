@@ -32,55 +32,27 @@ class PolicyTest(unittest.TestCase):
         p = Policy({"idle_after_s": 60})
         self.assertTrue(p.step(0, Obs(idle_s=61), False).available)
 
-    def test_return_pauses_at_once_then_resumes_when_away_again(self):
+    def test_return_keeps_jobs_running_but_takes_no_new_ones(self):
         self.assertEqual(self.p.step(0, Obs(idle_s=AWAY), True).state, "idle")
-        d = self.p.step(2, Obs(idle_s=1, cpu_pct=10), True)
-        self.assertEqual((d.state, d.available, d.action), ("paused", False, "pause"))
-        d = self.p.step(4, Obs(idle_s=3, cpu_pct=10), True)
-        self.assertEqual((d.state, d.action), ("paused", None))       # only once
-        # light use for a while: stays paused
-        d = self.p.step(600, Obs(idle_s=100, cpu_pct=15), True)
-        self.assertEqual(d.state, "paused")
-        d = self.p.step(1300, Obs(idle_s=AWAY), True)
-        self.assertEqual((d.state, d.available, d.action), ("idle", True, "resume"))
-        self.assertFalse(self.p.paused)
+        d = self.p.step(2, Obs(idle_s=1, cpu_pct=90), True)          # Fred back, even busy
+        self.assertEqual((d.state, d.available, d.action), ("active", False, None))   # no freezing
+        d = self.p.step(3600, Obs(idle_s=1, cpu_pct=90), True)       # for an hour: still not moved
+        self.assertIsNone(d.action)
+        d = self.p.step(4300, Obs(idle_s=AWAY), True)
+        self.assertEqual((d.state, d.available, d.action), ("idle", True, None))
 
-    def test_heavy_cpu_for_30s_preempts(self):
-        self.p.step(0, Obs(idle_s=1, cpu_pct=90), True)                  # pause
-        self.assertEqual(self.p.step(10, Obs(idle_s=1, cpu_pct=90), True).state, "paused")
-        self.assertEqual(self.p.step(29, Obs(idle_s=1, cpu_pct=90), True).action, None)
-        d = self.p.step(31, Obs(idle_s=1, cpu_pct=90), True)
-        self.assertEqual((d.state, d.action), ("preempting", "preempt"))
-        self.assertIn("CPU", d.reason)
-
-    def test_cpu_spike_resets(self):
-        self.p.step(0, Obs(idle_s=1, cpu_pct=90), True)
-        self.p.step(20, Obs(idle_s=1, cpu_pct=5), True)                   # back to light
-        self.assertEqual(self.p.step(40, Obs(idle_s=1, cpu_pct=90), True).state, "paused")
-        self.assertEqual(self.p.step(70, Obs(idle_s=1, cpu_pct=90), True).action, "preempt")
-
-    def test_low_ram_or_gpu_preempts_even_when_away(self):
+    def test_unfit_machine_moves_jobs_after_a_while(self):
         p = Policy()
-        self.assertEqual(p.step(0, Obs(idle_s=AWAY, mem_free_gb=2), True).action, "pause")
+        d = p.step(0, Obs(idle_s=AWAY, mem_free_gb=2), True)
+        self.assertEqual((d.state, d.action), ("blocked", None))
         self.assertEqual(p.step(31, Obs(idle_s=AWAY, mem_free_gb=2), True).action, "preempt")
+        p = Policy()        # a short dip doesn't
+        p.step(0, Obs(idle_s=AWAY, mem_free_gb=2), True)
+        p.step(20, Obs(idle_s=AWAY), True)
+        self.assertIsNone(p.step(40, Obs(idle_s=AWAY, mem_free_gb=2), True).action)
         p = Policy()        # CPU jobs keep running beside Fred's GPU work
         p.step(0, Obs(idle_s=AWAY, gpu="python pid 9, 6 GB"), True)
-        d = p.step(30, Obs(idle_s=AWAY, gpu="python pid 9, 6 GB"), True)
-        self.assertIsNone(d.action)
-
-    def test_long_pause_preempts(self):
-        self.p.step(0, Obs(idle_s=1, cpu_pct=5), True)
-        self.assertEqual(self.p.step(1799, Obs(idle_s=300, cpu_pct=5), True).state, "paused")
-        d = self.p.step(1800, Obs(idle_s=300, cpu_pct=5), True)
-        self.assertEqual((d.state, d.action), ("preempting", "preempt"))
-        self.p.preempted()
-        self.assertEqual(self.p.step(1802, Obs(idle_s=302), False).state, "active")
-
-    def test_jobs_gone_resets(self):
-        self.p.step(0, Obs(idle_s=1), True)
-        self.assertTrue(self.p.paused)
-        self.p.step(5, Obs(idle_s=1), False)
-        self.assertFalse(self.p.paused)
+        self.assertIsNone(p.step(30, Obs(idle_s=AWAY, gpu="python pid 9, 6 GB"), True).action)
 
     def test_fake(self):
         o = apply_fake(Obs(idle_s=3, cpu_pct=1), {"idle_s": 900, "cpu_pct": 95})

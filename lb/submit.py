@@ -416,7 +416,8 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
         props.insert(0, f"-p CPUQuota={max(int(round(cpu_limit * 100)), 10)}%")
     script += ("export XDG_RUNTIME_DIR=/run/user/$(id -u)\n"
                "if [ -S \"$XDG_RUNTIME_DIR/systemd/private\" ] && command -v systemd-run >/dev/null; then\n"
-               f"  exec nice -n \"$N\" systemd-run --user --scope --quiet --collect {' '.join(props)} -- "
+               "  W=$(cat ~/.config/lb/job-cpuweight 2>/dev/null)\n"     # daily laptops: 1 (Fred first)
+               f"  exec nice -n \"$N\" systemd-run --user --scope --quiet --collect {' '.join(props)} ${{W:+-p CPUWeight=$W}} -- "
                + "bash -c " + shlex.quote("echo 800 >/proc/self/oom_score_adj 2>/dev/null\n"
                                          + oom_guard(mem, None if gpu else snap, resume, book_mb)) + " lb-guard " + shlex.join(command) + "\nfi\n")
     script += "exec nice -n \"$N\" " + shlex.join(command) + "\n"

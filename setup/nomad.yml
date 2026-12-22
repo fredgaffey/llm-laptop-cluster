@@ -164,6 +164,34 @@
         content: "10\n"
         mode: "0644"
 
+    # Fred's apps first, by the kernel (no freezing): his login sessions get the
+    # highest CPU weight, cluster jobs (in his user manager) the lowest. nice alone
+    # does nothing here: it only ranks processes inside one cgroup.
+    - name: Daily laptop jobs at CPU weight 1 (lb.submit's script reads this)
+      when: role == 'daily'
+      become: false
+      ansible.builtin.copy:
+        dest: "/home/{{ ansible_user }}/.config/lb/job-cpuweight"
+        content: "1\n"
+        mode: "0644"
+    - name: Login sessions (Fred's desktop, his SSH) at the top CPU weight
+      when: role == 'daily'
+      block:
+        - ansible.builtin.copy:
+            dest: /etc/systemd/system/session-.scope.d/lb-fred-first.conf
+            content: |
+              # Managed by load_balancer/setup/nomad.yml: Fred's sessions win the CPU
+              # over cluster jobs (CPUWeight 1, under user@.service)
+              [Scope]
+              CPUWeight=10000
+        - name: Apply to sessions already open
+          ansible.builtin.shell: |
+            systemctl daemon-reload
+            for s in $(systemctl list-units --type=scope --no-legend 'session-*.scope' | awk '{print $1}'); do
+              systemctl set-property --runtime "$s" CPUWeight=10000
+            done
+          changed_when: false
+
     - name: lb-idle user service
       when: role == 'daily'
       become: false
