@@ -1,0 +1,88 @@
+# BOINC as filler on the compute laptops (never deb or the Mac): it gets only what lb
+# jobs leave over. lb-boinc-gov (files/lb-boinc-gov.sh) sets its cores every 10 s and
+# pauses it for new jobs, low memory and heat; systemd gives it the lowest CPU and IO
+# weight and a memory ceiling as a backstop.
+# Projects are joined from ~/.config/lb/boinc-projects on the machine running this
+# (one "URL ACCOUNT_KEY" per line; never printed). No file: installed, not attached.
+#   ansible-playbook boinc.yml -e @become.yml
+- hosts: "linux:!deb"
+  become: true
+  vars:
+    boinc_max_pct: "{{ 25 if inventory_hostname == 'emu' else 70 }}"
+    boinc_hot_c: "{{ 75 if inventory_hostname == 'emu' else 85 }}"
+    projects_file: "{{ lookup('env', 'HOME') }}/.config/lb/boinc-projects"
+  tasks:
+    - name: BOINC client
+      ansible.builtin.apt: {name: [boinc-client], state: present, install_recommends: false}
+    - name: Lowest priority, memory ceiling (backstop to the governor)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/boinc-client.service.d/lb.conf
+        content: |
+          # Managed by load_balancer/setup/boinc.yml
+          [Service]
+          Nice=19
+          CPUWeight=1
+          IOWeight=1
+          MemoryHigh=35%
+          MemoryMax=40%
+      register: dropin
+    - name: Preferences (governor rewrites max_ncpus_pct)
+      ansible.builtin.copy:
+        dest: /var/lib/boinc-client/global_prefs_override.xml
+        owner: boinc
+        group: boinc
+        force: false
+        content: |
+          <global_preferences>
+            <run_if_user_active>1</run_if_user_active>
+            <run_on_batteries>0</run_on_batteries>
+            <max_ncpus_pct>10</max_ncpus_pct>
+            <cpu_usage_limit>100</cpu_usage_limit>
+            <suspend_cpu_usage>0</suspend_cpu_usage>
+            <leave_apps_in_memory>0</leave_apps_in_memory>
+            <ram_max_used_busy_pct>35</ram_max_used_busy_pct>
+            <ram_max_used_idle_pct>35</ram_max_used_idle_pct>
+            <disk_max_used_gb>20</disk_max_used_gb>
+            <disk_min_free_gb>50</disk_min_free_gb>
+            <work_buf_min_days>0.1</work_buf_min_days>
+            <work_buf_additional_days>0.25</work_buf_additional_days>
+            <cpu_scheduling_period_minutes>60</cpu_scheduling_period_minutes>
+          </global_preferences>
+    - name: Governor settings
+      ansible.builtin.copy:
+        dest: /etc/lb/boinc.conf
+        content: |
+          MAX_PCT={{ boinc_max_pct }}
+          HOT_C={{ boinc_hot_c }}
+    - name: Governor program
+      ansible.builtin.copy: {src: files/lb-boinc-gov.sh, dest: /usr/local/bin/lb-boinc-gov, mode: "0755"}
+      register: gov
+    - name: Governor service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-boinc-gov.service
+        content: |
+          [Unit]
+          Description=lb: BOINC gets only what lb jobs leave over
+          After=boinc-client.service
+          Wants=boinc-client.service
+          [Service]
+          ExecStart=/usr/local/bin/lb-boinc-gov
+          Restart=always
+          RestartSec=5
+          [Install]
+          WantedBy=multi-user.target
+    - name: Start BOINC and its governor
+      ansible.builtin.systemd: {name: "{{ item }}", enabled: true, state: "{{ 'restarted' if (dropin.changed or gov.changed) else 'started' }}", daemon_reload: true}
+      loop: [boinc-client, lb-boinc-gov]
+    - name: Join projects (keys never logged)
+      when: lookup('ansible.builtin.fileglob', projects_file) | length > 0
+      no_log: true
+      ansible.builtin.shell: |
+        cd /var/lib/boinc-client
+        have=$(boinccmd --get_project_status | awk '/master URL/{print $3}')
+        while read -r url key; do
+          [ -z "$url" ] || [ "${url#\#}" != "$url" ] && continue
+          echo "$have" | grep -qxF "$url" || boinccmd --project_attach "$url" "$key"
+        done <<'LIST'
+        {{ lookup('ansible.builtin.file', projects_file) }}
+        LIST

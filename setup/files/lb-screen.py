@@ -81,6 +81,12 @@ def report(name, load, temps, cap, ac, avail, free_disk):
                 "battery": int(cap) if cap.isdigit() else None, "on_ac": ac == "on charger",
                 "mem_avail_gb": round(avail, 1), "disk_free_gb": free_gb,
                 "mem_total_gb": round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30, 1)}
+        try:    # BOINC (filler, setup/boinc.yml): its cores and memory are free for lb jobs
+            b = json.load(open("/run/lb/boinc.json"))
+            if time.time() - b.get("at", 0) < 60:
+                body.update(nice_cores=b.get("nice_cores"), boinc_mem_gb=b.get("boinc_mem_gb"))
+        except (OSError, ValueError):
+            pass
         req = urllib.request.Request(f"{url}/hw/{name}", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"}, method="POST")
         urllib.request.urlopen(req, timeout=3).read()

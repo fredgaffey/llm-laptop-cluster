@@ -242,6 +242,19 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.s._book_cpu.get(jid), 1500)
         self.assertEqual(self.row(jid)["cpu"], 4000)                # its cap stays what it asked
 
+    def _tight_ram(self, boinc_gb):
+        self.s.step()                                   # learn the laptops first
+        for n in self.s.all_nodes:
+            self.s.put_hw(n.name, {"mem_avail_gb": 2.0, "boinc_mem_gb": boinc_gb})
+        jid = self.s.enqueue({"command": ["x"], "kind": "k", "mem": 4000}, "t")["id"]
+        self.s.step()
+        return self.row(jid)["state"]
+
+    def test_boinc_memory_counts_as_free(self):
+        self.assertEqual(self._tight_ram(0), "queued")        # 2 GB really free: a 4 GB job waits
+        self.s.db().execute("DELETE FROM jobs"); self.s.db().commit()
+        self.assertNotEqual(self._tight_ram(6.0), "queued")   # BOINC holds 6 GB it will give back
+
     def test_pressure_pause_resumes_same_mem_booked_in_full(self):
         jid = self.s.enqueue({"command": ["x"], "kind": "k", "mem": 3000, "est_s": 100}, "t")["id"]
         self.s.step()

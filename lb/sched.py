@@ -1039,7 +1039,13 @@ class Scheduler:
         for n in nodes:
             hw = self.hw.get(n.name) or {}
             if n.role != "daily" and hw.get("mem_avail_gb") is not None and now - (hw.get("at") or 0) < 180:
-                n.mem_free = min(n.mem_free, int(hw["mem_avail_gb"] * 1024) - REAL_MEM_HEADROOM_MB)
+                # BOINC's memory counts as free: its governor pauses it (tasks leave
+                # memory) as soon as a new lb job starts or free RAM runs low
+                avail_mb = (hw["mem_avail_gb"] + (hw.get("boinc_mem_gb") or 0)) * 1024
+                n.mem_free = min(n.mem_free, int(avail_mb) - REAL_MEM_HEADROOM_MB)
+                # ...and its cores (lowest priority, CPUWeight=1): not "work Nomad can't see"
+                if hw.get("nice_cores") and n.cores:
+                    n.idle_frac = min(1.0, n.idle_frac + hw["nice_cores"] / n.cores)
         fits: dict[str, int | None] = {}
         self._book: dict[str, int] = {}
         self._book_cpu: dict[str, int] = {}
@@ -2235,7 +2241,7 @@ class Scheduler:
 
     HW_FIELDS = {"load1": float, "temp_c": int, "battery": int, "on_ac": bool,
                  "mem_avail_gb": float, "disk_free_gb": float,
-                 "mem_total_gb": float}
+                 "mem_total_gb": float, "nice_cores": float, "boinc_mem_gb": float}
 
     def put_hw(self, node: str, body: dict) -> dict:
         """A laptop's own report (load, temperature, battery, charger). Unauthenticated
