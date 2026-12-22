@@ -84,7 +84,7 @@ def parse_event(ev: dict) -> dict | None:
 def probe(config_dir: str) -> dict | None:
     """One tiny Haiku prompt; return the parsed rate_limit_event, if any."""
     os.makedirs(PROBE_DIR, exist_ok=True)
-    env = dict(os.environ, CLAUDE_CONFIG_DIR=os.path.expanduser(config_dir))
+    env = dict(os.environ, CLAUDE_CONFIG_DIR=os.path.expanduser(config_dir), LB_NO_AGENTHOOK="1")
     p = subprocess.run(
         ["claude", "-p", "Reply with one word: ok", "--model", "haiku",
          "--output-format", "stream-json", "--verbose"],
@@ -817,7 +817,7 @@ def reporter(url: str, every: int, token: str) -> None:
                 pass
             try:
                 os.makedirs(PROBE_DIR, exist_ok=True)
-                env = dict(os.environ, CLAUDE_CONFIG_DIR=os.path.expanduser(a["config_dir"]))
+                env = dict(os.environ, CLAUDE_CONFIG_DIR=os.path.expanduser(a["config_dir"]), LB_NO_AGENTHOOK="1")
                 p = subprocess.run(["claude", "-p", "Reply with one word: ok", "--model", "haiku",
                                     "--output-format", "stream-json", "--verbose"],
                                    cwd=PROBE_DIR, env=env, capture_output=True, text=True, timeout=120)

@@ -95,6 +95,8 @@ def deliver(msgs: list[dict]) -> str:
 
 
 def main() -> None:
+    if os.environ.get("LB_NO_AGENTHOOK"):        # the usage meter's probe and other tool runs
+        return
     h = json.load(sys.stdin)
     ev, sid = h.get("hook_event_name"), h.get("session_id")
     if not sid:
