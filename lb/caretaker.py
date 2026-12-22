@@ -1,0 +1,140 @@
+"""lb-caretaker: a small Claude on wombat that looks after the cluster while the Mac
+and deb are away. Run by a systemd timer every 10 minutes (setup/caretaker.yml), as
+user lb-ops, whose long-lived Claude token (/etc/lb/claude.token) no job can read.
+
+Costs nothing while the cluster is healthy: this script only calls Claude when
+lb-sched has an alert it hasn't looked at in the last hour, or for one short check-up
+a day. It leaves room for Fred: no run while his 5-hour use is over 70% or the week
+over 90%. Claude may only read the cluster's state and use lb.sched (cancel, maint,
+forgive...) and restart the cluster's own services on wombat; anything bigger it
+reports on the agent board.
+
+    python3 -m lb.caretaker            # one check (what the timer runs)
+    python3 -m lb.caretaker --force    # call Claude now, alerts or not
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+SCHED = os.environ.get("LB_SCHED", "http://100.79.119.47:7490")
+LEDGER = os.environ.get("LB_LEDGER", "http://100.79.119.47:7480")
+STATE = os.path.expanduser("~/caretaker.json")
+RECHECK_S = 3600          # the same alert again after an hour at most
+DAILY_S = 24 * 3600
+FIVE_MAX, WEEK_MAX = 70.0, 90.0
+SID = "caretaker-wombat"
+
+PROMPT = """You are the caretaker of Fred's laptop compute cluster (lb-sched on wombat, 6 Ubuntu
+laptops: wombat possum dingo koala emu numbat). Fred and his main machines may be away;
+you run unattended. Reason: {why}
+
+Current alerts (JSON): {alerts}
+
+Look at the cluster (python3 -m lb.sched status; curl -s {sched}/cluster; curl -s {sched}/alerts;
+journalctl -u <service> -n 50 --no-pager; systemctl status <service>) and fix what you safely can:
+- cancel or requeue clearly stuck jobs (python3 -m lb.sched cancel <id>)
+- put a misbehaving laptop into maintenance or forgive it (python3 -m lb.sched maint ... / forgive)
+- restart the cluster's own services on wombat (sudo systemctl restart lb-sched | nomad | lb-ledger)
+Never edit code or config, never touch other people's jobs' data, never reboot, never use git.
+If the fix needs more than that, say exactly what is wrong and what should be done.
+Be brief: end with 2-4 lines saying what you found and what you did."""
+
+
+def get(url: str, token: str | None = None, body: dict | None = None) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
+                                 method="POST" if body is not None else "GET",
+                                 headers={"Content-Type": "application/json"})
+    if token:
+        req.add_header("X-Nomad-Token", token)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+def nomad_token() -> str:
+    return open(os.path.expanduser("~/.config/lb/nomad.token")).read().strip()
+
+
+def load_state() -> dict:
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {}
+
+
+def decide(alerts: list[dict], state: dict, usage: dict, now: float, force: bool) -> str | None:
+    """Why to call Claude now, or None. Pure: tested."""
+    five, week = usage.get("five"), usage.get("week")
+    if not force and ((five or 0) > FIVE_MAX or (week or 0) > WEEK_MAX):
+        return None
+    if force:
+        return "Fred asked for a check now."
+    seen = state.get("seen", {})
+    new = [a for a in alerts if now - seen.get(a.get("key", ""), 0) > RECHECK_S]
+    if new:
+        return "new or unhandled alerts: " + "; ".join(a.get("text", a.get("key", "?")) for a in new)
+    if now - state.get("daily", 0) > DAILY_S:
+        return "the daily check-up (nothing is alerting; look for quiet problems: stuck queues, idle laptops, failures)"
+    return None
+
+
+def usage_now() -> dict:
+    try:
+        a = (get(LEDGER + "/usage").get("accounts") or {}).get("default") or {}
+        return {"five": (a.get("five_hour") or {}).get("pct"), "week": (a.get("seven_day") or {}).get("pct")}
+    except Exception:
+        return {"five": None, "week": None}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="lb-caretaker")
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args(argv)
+    now = time.time()
+    state = load_state()
+    alerts = get(SCHED + "/alerts").get("alerts") or []
+    why = decide(alerts, state, usage_now(), now, args.force)
+    if not why:
+        return 0
+    token = nomad_token()
+    beat = {"sid": SID, "host": socket.gethostname(), "cwd": os.getcwd(), "project": "caretaker"}
+    try:
+        inbox = get(SCHED + "/agents/beat", token, {**beat, "state": "working", "prompt": why}).get("messages") or []
+    except Exception:
+        inbox = []
+    prompt = PROMPT.format(why=why, alerts=json.dumps(alerts)[:6000], sched=SCHED)
+    if inbox:
+        prompt += "\n\nMessages for you from the agent board:\n" + "\n".join(
+            f"- from {m.get('sender')}: {m.get('text')}" for m in inbox)
+    allowed = ["Bash(python3 -m lb.sched:*)", f"Bash(curl -s {SCHED}:*)", "Bash(journalctl:*)",
+               "Bash(systemctl status:*)", "Bash(sudo systemctl restart lb-sched)",
+               "Bash(sudo systemctl restart nomad)", "Bash(sudo systemctl restart lb-ledger)", "Read"]
+    env = dict(os.environ, CLAUDE_CODE_OAUTH_TOKEN=open("/etc/lb/claude.token").read().strip(),
+               LB_NO_AGENTHOOK="1")
+    p = subprocess.run([os.path.expanduser("~/.local/bin/claude"), "-p", prompt, "--model", "sonnet",
+                        "--max-turns", "25", "--allowedTools", *allowed],
+                       env=env, capture_output=True, text=True, timeout=1800, cwd="/opt/lb")
+    out = (p.stdout or p.stderr or "").strip()
+    print(out[-4000:])
+    state.setdefault("seen", {}).update({a.get("key", ""): now for a in alerts})
+    if "daily" in why or not alerts:
+        state["daily"] = now
+    json.dump(state, open(STATE, "w"))
+    try:
+        get(SCHED + "/agents/beat", token, {**beat, "state": "idle", "summary": out[-1500:],
+                                            "chat": [{"role": "user", "text": why},
+                                                     {"role": "assistant", "text": out[-4000:]}],
+                                            "take": False})
+    except Exception:
+        pass
+    return 0 if p.returncode == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

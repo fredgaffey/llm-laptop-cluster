@@ -1,0 +1,71 @@
+# lb-caretaker on wombat (lb/caretaker.py): a small Claude that looks after the cluster
+# while the Mac and deb are away. Runs as its own user, lb-ops, so cluster jobs (which
+# run as fred) can't read its Claude token. The token itself is copied by hand, never
+# by this play (see the end of this file).
+- name: lb-caretaker
+  hosts: wombat
+  become: true
+  gather_facts: false
+  tasks:
+    - name: User lb-ops
+      ansible.builtin.user:
+        name: lb-ops
+        system: true
+        home: /var/lib/lb-ops
+        create_home: true
+        shell: /bin/bash
+    - ansible.builtin.file: {path: /var/lib/lb-ops, mode: "0700", owner: lb-ops, group: lb-ops}
+    - name: Claude Code for lb-ops (native installer; updates itself)
+      become_user: lb-ops
+      ansible.builtin.shell: curl -fsSL https://claude.ai/install.sh | bash
+      args:
+        creates: /var/lib/lb-ops/.local/bin/claude
+    - ansible.builtin.file: {path: /var/lib/lb-ops/.config/lb, state: directory, mode: "0700", owner: lb-ops, group: lb-ops}
+    - name: The agents' scheduler token for lb-ops (same one the Mac and deb use)
+      ansible.builtin.copy:
+        src: "{{ lookup('env', 'HOME') }}/.config/lb/nomad.token"
+        dest: /var/lib/lb-ops/.config/lb/nomad.token
+        owner: lb-ops
+        mode: "0600"
+      no_log: true
+    - name: lb-ops may restart the cluster's own services, nothing else
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/lb-ops
+        mode: "0440"
+        validate: visudo -cf %s
+        content: |
+          # Managed by load_balancer/setup/caretaker.yml
+          lb-ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart lb-sched, /usr/bin/systemctl restart nomad, /usr/bin/systemctl restart lb-ledger
+    - name: Unit and timer
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.n }}"
+        mode: "0644"
+        content: "{{ item.c }}"
+      loop:
+        - n: lb-caretaker.service
+          c: |
+            [Unit]
+            Description=lb-caretaker: Claude looks at lb-sched alerts (calls Claude only when needed)
+            After=network-online.target
+            [Service]
+            Type=oneshot
+            User=lb-ops
+            WorkingDirectory=/opt/lb
+            Environment=PYTHONPATH=/opt/lb HOME=/var/lib/lb-ops
+            ExecStart=/usr/bin/python3 -m lb.caretaker
+            TimeoutStartSec=40min
+        - n: lb-caretaker.timer
+          c: |
+            [Unit]
+            Description=lb-caretaker every 10 minutes
+            [Timer]
+            OnBootSec=5min
+            OnActiveSec=2min
+            OnUnitActiveSec=10min
+            [Install]
+            WantedBy=timers.target
+    - name: Start the timer
+      ansible.builtin.systemd: {name: lb-caretaker.timer, enabled: true, state: started, daemon_reload: true}
+
+# The Claude token (long-lived, from `claude setup-token`) goes to /etc/lb/claude.token,
+# owner lb-ops, mode 0400. Copied once from the Mac without printing it.
