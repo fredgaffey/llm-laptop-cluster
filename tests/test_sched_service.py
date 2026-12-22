@@ -252,6 +252,37 @@ class ServiceTest(unittest.TestCase):
         with self.assertRaises(ValueError):          # only queued jobs
             self.s.bump(jid, "dash:fred")
 
+    def test_edit_changes_a_queued_job_in_place(self):
+        jid = self.s.enqueue({"command": ["x"], "owner": "asr", "mem": 1000, "nodes_hint": None}, "t")["id"]
+        with self.assertRaises(ValueError):          # owner must match
+            self.s.edit(jid, {"owner": "other", "mem": 2000}, "t")
+        with self.assertRaises(ValueError):          # unknown field
+            self.s.edit(jid, {"owner": "asr", "priority": 50}, "t")
+        with self.assertRaises(ValueError):          # bad size
+            self.s.edit(jid, {"owner": "asr", "mem": 5}, "t")
+        out = self.s.edit(jid, {"owner": "asr", "mem": 2000, "est_s": 60, "command": ["y", "z"], "group": "g2"}, "t")
+        r = self.row(jid)
+        self.assertEqual((r["mem"], r["est_s"], json.loads(r["command"]), r["grp"]), (2000, 60, ["y", "z"], "g2"))
+        self.assertEqual(out["changed"], ["command", "est_s", "group", "mem"])
+        self.s.step()                                # dispatched: no longer editable
+        with self.assertRaises(ValueError):
+            self.s.edit(jid, {"owner": "asr", "mem": 3000}, "t")
+
+    def test_move_reorders_an_owners_queue(self):
+        ids = [self.s.enqueue({"command": ["x"], "owner": "asr"}, "t")["id"] for _ in range(4)]
+        def order():
+            return [r["id"] for r in self.s.db().execute(
+                "SELECT id FROM jobs WHERE state='queued' ORDER BY priority DESC, submitted, id")]
+        self.s.edit(ids[3], {"owner": "asr", "before": ids[0]}, "t")
+        self.assertEqual(order(), [ids[3], ids[0], ids[1], ids[2]])
+        self.s.edit(ids[0], {"owner": "asr", "before": ids[2]}, "t")      # between two jobs
+        self.assertEqual(order(), [ids[3], ids[1], ids[0], ids[2]])
+        self.s.edit(ids[3], {"owner": "asr", "after": ids[2]}, "t")
+        self.assertEqual(order(), [ids[1], ids[0], ids[2], ids[3]])
+        other = self.s.enqueue({"command": ["x"], "owner": "someone"}, "t")["id"]
+        with self.assertRaises(ValueError):          # not across owners
+            self.s.edit(ids[1], {"owner": "asr", "before": other}, "t")
+
     def test_again_reruns_a_finished_job_with_the_same_command(self):
         jid = self.s.enqueue({"command": ["echo", "hi"], "cpu": 2000, "mem": 1500, "group": "g"}, "t")["id"]
         with self.assertRaises(ValueError):          # still queued

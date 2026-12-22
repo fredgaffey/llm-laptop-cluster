@@ -1646,6 +1646,72 @@ class Scheduler:
         self.wake.set()
         return {"id": job_id, "priority": 100}
 
+    EDITABLE = {"name": "name", "kind": "kind", "group": "grp", "cpu": "cpu", "mem": "mem",
+                "est_s": "est_s", "timeout_s": "timeout_s", "command": "command"}
+
+    def edit(self, job_id: str, body: dict, who: str) -> dict:
+        """Change a queued job in place (same id and history): its command, sizes,
+        estimate, kind or group, and/or its place in its owner's queue ("before" or
+        "after" another queued job of the same owner and priority). The body must name
+        the job's owner: a guard against editing someone else's job by mistake."""
+        r = self.db().execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not r:
+            raise LookupError("no such job")
+        if body.get("owner") != r["owner"]:
+            raise ValueError(f"{job_id} belongs to owner {r['owner']!r}: pass owner={r['owner']!r} to edit it")
+        if r["state"] != "queued":
+            raise ValueError(f"{job_id} is {r['state']}: only queued jobs can be edited")
+        unknown = set(body) - set(self.EDITABLE) - {"owner", "before", "after"}
+        if unknown:
+            raise ValueError(f"can't edit {sorted(unknown)}; editable: {sorted(self.EDITABLE)}, before, after")
+        lims = {"cpu": (100, 200000, int), "mem": (32, 1000000, int), "est_s": (0.1, 30 * 86400, float),
+                "timeout_s": (1, TIMEOUT_MAX_S, float)}
+        cols: dict = {}
+        for k, col in self.EDITABLE.items():
+            if k not in body:
+                continue
+            v = body[k]
+            if k in lims:
+                lo, hi, typ = lims[k]
+                v = typ(v)
+                if not lo <= v <= hi:
+                    raise ValueError(f"{k}: {lo}..{hi}")
+            elif k == "command":
+                if not (isinstance(v, list) and v and all(isinstance(x, str) for x in v)):
+                    raise ValueError("command: a non-empty list of strings")
+                v = json.dumps(v)
+            else:
+                v = str(v)[:64] if v else None
+                if k in ("name", "kind") and not v:
+                    raise ValueError(f"{k} can't be empty")
+            cols[col] = v
+        if body.get("before") and body.get("after"):
+            raise ValueError("before or after, not both")
+        ref = body.get("before") or body.get("after")
+        if ref:
+            t = self.db().execute("SELECT * FROM jobs WHERE id=?", (ref,)).fetchone()
+            if not t or t["state"] != "queued" or t["owner"] != r["owner"]:
+                raise ValueError(f"{ref}: not a queued job of owner {r['owner']!r}")
+            if t["priority"] != r["priority"]:
+                raise ValueError(f"{ref} has priority {t['priority']}, this job {r['priority']}: "
+                                 "order only counts within one priority")
+            # Queue order within a priority is the submitted time: sit between the
+            # reference job and its neighbour on that side.
+            op, agg = ("<", "MAX") if body.get("before") else (">", "MIN")
+            nb = self.db().execute(f"SELECT {agg}(submitted) FROM jobs WHERE state='queued' AND owner=? "
+                                   f"AND priority=? AND id NOT IN (?, ?) AND submitted {op} ?",
+                                   (r["owner"], r["priority"], job_id, ref, t["submitted"])).fetchone()[0]
+            step = -1.0 if body.get("before") else 1.0
+            cols["submitted"] = (t["submitted"] + nb) / 2 if nb is not None else t["submitted"] + step
+        if not cols:
+            raise ValueError("nothing to change")
+        if not self.update(job_id, ("queued",), **cols):
+            raise ValueError(f"{job_id} left the queue meanwhile")
+        log("edited", job_id, "by", who, sorted(cols))
+        self.wake.set()
+        return {"id": job_id, "changed": sorted(k for k, c in self.EDITABLE.items() if c in cols)
+                + (["order"] if "submitted" in cols else [])}
+
     def again(self, job_id: str, who: str) -> dict:
         """Run a finished, failed or cancelled job again: a new job, same command and sizes."""
         r = self.db().execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -2741,6 +2807,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if method == "GET":
                     r = s.db().execute("SELECT * FROM jobs WHERE id=?", (parts[1],)).fetchone()
                     return self.send(200, s.job_view(r, full=True)) if r else self.send(404, {"error": "no such job"})
+                if method == "PATCH":
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n > 200_000:
+                        return self.send(413, {"error": "too big"})
+                    return self.send(200, s.edit(parts[1], json.loads(self.rfile.read(n) or b"{}"), who))
                 if method == "DELETE":
                     res = s.cancel(parts[1])
                     return self.send(200, res) if res else self.send(404, {"error": "no such job"})
@@ -2862,6 +2933,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self.route("DELETE")
+
+    def do_PATCH(self):
+        self.route("PATCH")
 
 
 # ---------------------------------------------------------------- client
@@ -3202,6 +3276,19 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("cancel", help="cancel queued or running job(s)")
     c.add_argument("id", nargs="?")
     c.add_argument("--group", help="every unfinished job in this batch")
+    ed = sub.add_parser("edit", help="change a queued job in place (same id): sizes, estimate, kind, group, command")
+    ed.add_argument("id")
+    ed.add_argument("--owner", help="the job's owner (default: as lb.submit works it out)")
+    for f, t in (("name", str), ("kind", str), ("group", str), ("cpu", int), ("mem", int), ("est", float),
+                 ("timeout", float)):
+        ed.add_argument(f"--{f}", type=t)
+    ed.add_argument("new_command", nargs=argparse.REMAINDER, help="-- new command")
+    mv = sub.add_parser("move", help="reorder your queue: put a queued job before/after another of yours")
+    mv.add_argument("id")
+    g = mv.add_mutually_exclusive_group(required=True)
+    g.add_argument("--before")
+    g.add_argument("--after")
+    mv.add_argument("--owner", help="the job's owner (default: as lb.submit works it out)")
     sh = sub.add_parser("show", help="one job as JSON (estimates per laptop, logs)")
     sh.add_argument("id")
     ls = sub.add_parser("lease", help="a whole laptop for one owner (sudo, system changes); see lb/lease.py")
@@ -3260,6 +3347,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "kinds":
         return cmd_kinds(args)
+    if args.cmd in ("edit", "move"):
+        from lb.submit import default_owner
+        body = {"owner": args.owner or default_owner()}
+        if args.cmd == "move":
+            body["before" if args.before else "after"] = args.before or args.after
+        else:
+            for f, k in (("name", "name"), ("kind", "kind"), ("group", "group"), ("cpu", "cpu"), ("mem", "mem"),
+                         ("est", "est_s"), ("timeout", "timeout_s")):
+                if getattr(args, f) is not None:
+                    body[k] = getattr(args, f)
+            cmd = args.new_command[1:] if args.new_command[:1] == ["--"] else args.new_command
+            if cmd:
+                body["command"] = cmd
+        print(json.dumps(api("PATCH", f"/jobs/{args.id}", body)))
+        return 0
     if args.cmd == "cancel":
         if args.group:
             res = api("DELETE", "/jobs?" + urllib.parse.urlencode({"group": args.group}))
