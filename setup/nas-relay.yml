@@ -25,34 +25,8 @@
   tasks:
     - name: socat
       ansible.builtin.apt: {name: socat, state: present}
-    - name: The NAS cable (05- sorts before netplan's 10-, so this adapter gets this file)
-      ansible.builtin.copy:
-        dest: /etc/systemd/network/05-lb-nas-dock.network
-        content: |
-          # Managed by load_balancer/setup/nas-relay.yml
-          [Match]
-          MACAddress={{ dock_mac }}
-          [Network]
-          Address=10.42.0.1/24
-          DHCPServer=yes
-          IPMasquerade=ipv4
-          ConfigureWithoutCarrier=yes
-          LinkLocalAddressing=ipv6
-          [DHCPServer]
-          PoolOffset=100
-          PoolSize=50
-          DNS=1.1.1.1 8.8.8.8
-          [DHCPServerStaticLease]
-          MACAddress={{ nas_mac }}
-          Address={{ nas_ip }}
-      register: netf
-    - name: Apply (bounce the link so the NAS asks for its address straight away)
-      when: netf.changed
-      ansible.builtin.shell: |
-        I=$(ip -br link | awk -v m="{{ dock_mac }}" '$3==m{print $1}')
-        networkctl reload
-        [ -n "$I" ] && { ip link set "$I" down; sleep 2; ip link set "$I" up; networkctl reconfigure "$I"; }
-        echo "${I:-no dock adapter plugged in}"
+    - name: No address server on the dock port, ever (the NAS moves to the home network; a DHCP server there would fight the router)
+      ansible.builtin.file: {path: /etc/systemd/network/05-lb-nas-dock.network, state: absent}
     - name: Relay services
       ansible.builtin.copy:
         dest: "/etc/systemd/system/lb-nas-relay-{{ item }}.service"
