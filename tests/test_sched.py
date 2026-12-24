@@ -422,3 +422,14 @@ class UsageLineTest(unittest.TestCase):
         self.assertTrue(line.startswith("5h 99% (resets 30.0m) | week 22%"), line)
         self.assertIn("STOP", line)
         self.assertEqual(usage_line({}), "5h ? | week ? | no new agents; keep work small")
+
+
+class FiveForecastTest(unittest.TestCase):
+    def test_hit_before_reset(self):
+        from lb.sched import usage_line
+        u = {"now": 10000, "accounts": {"default": {"five_hour": {"pct": 60.0, "resets_at": 10000 + 4 * 3600},
+             "seven_day": {"pct": 20.0, "resets_at": 99999}, "age_s": 10, "advice": {"new_agents_ok": True}}}}
+        rows = [[10000 - 3000, 40.0, 1], [10000 - 100, 60.0, 1]]      # ~25%/h
+        self.assertIn("5h full in 96.7m", usage_line(u, rows=rows))
+        rows = [[10000 - 3000, 59.0, 1], [10000 - 100, 60.0, 1]]      # ~1%/h
+        self.assertIn("by reset", usage_line(u, rows=rows))

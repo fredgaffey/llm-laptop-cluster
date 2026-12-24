@@ -2263,6 +2263,8 @@ class Scheduler:
             if hw.get("disk_free_gb") is not None and hw["disk_free_gb"] < 20:
                 out.append({"node": name, "level": "warning", "kind": "disk", "since": hw["at"],
                             "text": f"{name} disk nearly full ({hw['disk_free_gb']:.0f} GB free)."})
+        from lb import proposals as PR
+        out += PR.alerts(self.db())             # caretaker fixes waiting for Fred's yes
         return out
 
     REPUSH_S = 3600              # still broken: remind every hour
@@ -2698,8 +2700,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if method == "GET" and parts == ["u"]:
             # One line of Claude usage for agents (~25 tokens): check before big runs.
             try:
-                with urllib.request.urlopen(f"http://{self.server.server_address[0]}:7480/usage", timeout=20) as r:
-                    line = usage_line(json.loads(r.read()))
+                base = f"http://{self.server.server_address[0]}:7480"
+                with urllib.request.urlopen(base + "/usage", timeout=20) as r:
+                    u = json.loads(r.read())
+                try:
+                    with urllib.request.urlopen(base + "/history?hours=2", timeout=20) as r:
+                        hist = (json.loads(r.read()) or {}).get("default") or []
+                except Exception:
+                    hist = []
+                line = usage_line(u, rows=hist)
             except Exception as e:
                 line = f"usage unknown (lb-ledger not answering: {e}); be frugal"
             raw = (line + "\n").encode()
@@ -2944,6 +2953,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(201, s.maint_add(body, who))
                 if method == "POST" and len(parts) == 3:
                     return self.send(200, s.maint_set(int(parts[1]), parts[2], str(body.get("note", ""))))
+            if parts and parts[0] == "proposals":       # caretaker fixes Fred approves (lb/proposals.py)
+                from lb import proposals as PR
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}") if method == "POST" else {}
+                if method == "GET" and parts == ["proposals"]:
+                    return self.send(200, PR.listing(s.db()))
+                if method == "POST" and parts == ["proposals"]:
+                    # It becomes an alert, so alert_tick pings Fred's phone within a minute.
+                    return self.send(201, PR.add(s.db(), str(body.get("text", "")), list(body.get("cmds") or [])))
+                if method == "POST" and len(parts) == 3 and parts[2] in ("approve", "reject"):
+                    if not self.tailnet_user():       # Fred on the dashboard only, never a token
+                        return self.send(403, {"error": "approve on the dashboard"})
+                    return self.send(200, PR.decide(s.db(), int(parts[1]), parts[2] == "approve", who))
+                if method == "POST" and len(parts) == 3 and parts[2] == "done":
+                    return self.send(200, PR.done(s.db(), int(parts[1]), str(body.get("result", ""))))
             if parts and parts[0] == "agents":          # agent board (lb/agents.py)
                 from lb import agents as AG
                 n = int(self.headers.get("Content-Length") or 0)
@@ -3118,7 +3142,18 @@ def wait_one(job_id: str, deadline: float | None):
         time.sleep(3)
 
 
-def usage_line(u: dict, now: float | None = None) -> str:
+def five_rate(rows: list, now: float) -> float | None:
+    """%/h of the 5-hour window over the last hour (rows: ts, five_pct, five_reset, ...)."""
+    rows = [r for r in rows if r[1] is not None]
+    if not rows:
+        return None
+    win = [r for r in rows if r[0] >= now - 3600 and r[2] == rows[-1][2]]
+    if len(win) < 2 or win[-1][0] - win[0][0] < 600:
+        return None
+    return max(0.0, (win[-1][1] - win[0][1]) / ((win[-1][0] - win[0][0]) / 3600))
+
+
+def usage_line(u: dict, now: float | None = None, rows: list | None = None) -> str:
     """'5h 99% (resets 29m) | week 22% (resets 4.4d) | STOP: ...' from lb-ledger /usage."""
     now = now or u.get("now") or time.time()
     a = (u.get("accounts") or {}).get("default") or {}
@@ -3133,7 +3168,15 @@ def usage_line(u: dict, now: float | None = None) -> str:
                "OK for new agents" if adv.get("new_agents_ok") else "no new agents; keep work small")
     why = f" ({adv['why']})" if adv.get("why") else ""
     stale = f" [reading {fmt_s(a['age_s'])} old]" if (a.get("age_s") or 0) > 900 else ""
-    return f"{part('5h', 'five_hour')} | {part('week', 'seven_day')} | {verdict}{why}{stale}"
+    hit = ""
+    fh = a.get("five_hour") or {}
+    r5 = five_rate(rows or [], now)
+    if r5 and fh.get("pct") is not None and fh["pct"] < 100:
+        h = (100 - fh["pct"]) / r5 * 3600
+        to_reset = (fh.get("resets_at") or now) - now
+        hit = (f" | 5h full in {fmt_s(h)} at {r5:.0f}%/h" if h < to_reset
+               else f" | 5h: {fh['pct'] + r5 * to_reset / 3600:.0f}% by reset at {r5:.0f}%/h")
+    return f"{part('5h', 'five_hour')} | {part('week', 'seven_day')}{hit} | {verdict}{why}{stale}"
 
 
 BIGGEST_LAPTOP_MB = 14500     # 16 GB laptops less the OS and headroom (possum, dingo, koala, numbat)

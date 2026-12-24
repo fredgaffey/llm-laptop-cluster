@@ -15,6 +15,7 @@ reports on the agent board.
 from __future__ import annotations
 
 import argparse
+import shlex
 import json
 import os
 import socket
@@ -22,6 +23,8 @@ import subprocess
 import sys
 import time
 import urllib.request
+
+from lb import proposals as PR
 
 SCHED = os.environ.get("LB_SCHED", "http://100.79.119.47:7490")
 LEDGER = os.environ.get("LB_LEDGER", "http://100.79.119.47:7480")
@@ -37,14 +40,18 @@ you run unattended. Reason: {why}
 
 Current alerts (JSON): {alerts}
 
-Look at the cluster (python3 -m lb.sched status; curl -s {sched}/cluster; curl -s {sched}/alerts;
-journalctl -u <service> -n 50 --no-pager; systemctl status <service>) and fix what you safely can:
-- cancel or requeue clearly stuck jobs (python3 -m lb.sched cancel <id>)
-- put a misbehaving laptop into maintenance or forgive it (python3 -m lb.sched maint ... / forgive)
-- restart the cluster's own services on wombat (sudo systemctl restart lb-sched | nomad | lb-ledger)
-Never edit code or config, never touch other people's jobs' data, never reboot, never use git.
-If the fix needs more than that, say exactly what is wrong and what should be done.
-Be brief: end with 2-4 lines saying what you found and what you did."""
+Look at the cluster, read-only (python3 -m lb.sched status / show / logs / kinds;
+curl -s {sched}/cluster, {sched}/alerts, {sched}/u; journalctl -u <service> -n 50 --no-pager;
+systemctl status <service>). Find what is wrong and why. Do NOT change anything yourself:
+no cancel, no maint, no restarts, no POST/PATCH/DELETE. Fred approves every fix.
+
+For each fix you recommend, write one line exactly like this, from this list only:
+PROPOSE: python3 -m lb.sched cancel <job id>
+PROPOSE: python3 -m lb.sched forgive <laptop>
+PROPOSE: python3 -m lb.sched maint add <laptop> ...
+PROPOSE: sudo systemctl restart lb-sched        (or nomad, or lb-ledger)
+Anything else (code, config, reboots, a laptop needing hands): describe it in words for Fred.
+Be brief: 2-4 lines on what you found and why, then the PROPOSE: lines (if any)."""
 
 
 def get(url: str, token: str | None = None, body: dict | None = None) -> dict:
@@ -92,11 +99,34 @@ def usage_now() -> dict:
         return {"five": None, "week": None}
 
 
+def run_approved() -> None:
+    """Fixes Fred approved on the dashboard: run them (safe list only) and record the result."""
+    try:
+        token = nomad_token()
+        todo = [p for p in get(SCHED + "/proposals", token) if p.get("state") == "approved"]
+    except Exception:
+        return
+    for p in todo:
+        res = []
+        for c in p.get("cmds") or []:
+            if not PR.safe(c):
+                res.append(f"$ {c}\nrefused: not on the safe list")
+                continue
+            r = subprocess.run(shlex.split(c), capture_output=True, text=True, timeout=300, cwd="/opt/lb",
+                               env=dict(os.environ, LB_SCHED=SCHED, LB_NO_SKILL_CHECK="1"))
+            res.append(f"$ {c}\nexit {r.returncode}\n{(r.stdout + r.stderr).strip()[-800:]}")
+        try:
+            get(SCHED + f"/proposals/{p['id']}/done", token, {"result": "\n".join(res)})
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="lb-caretaker")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
     now = time.time()
+    run_approved()
     state = load_state()
     alerts = get(SCHED + "/alerts").get("alerts") or []
     why = decide(alerts, state, usage_now(), now, args.force)
@@ -112,16 +142,22 @@ def main(argv: list[str] | None = None) -> int:
     if inbox:
         prompt += "\n\nMessages for you from the agent board:\n" + "\n".join(
             f"- from {m.get('sender')}: {m.get('text')}" for m in inbox)
-    allowed = ["Bash(python3 -m lb.sched:*)", f"Bash(curl -s {SCHED}:*)", "Bash(journalctl:*)",
-               "Bash(systemctl status:*)", "Bash(sudo systemctl restart lb-sched)",
-               "Bash(sudo systemctl restart nomad)", "Bash(sudo systemctl restart lb-ledger)", "Read"]
+    # Read-only: Claude finds and proposes; approved fixes are run by run_approved(), not by Claude.
+    allowed = [f"Bash(python3 -m lb.sched {c}:*)" for c in ("status", "show", "logs", "kinds", "alerts")] + \
+              ["Bash(curl:*)", "Bash(journalctl:*)", "Bash(systemctl status:*)", "Read"]
     env = dict(os.environ, CLAUDE_CODE_OAUTH_TOKEN=open("/etc/lb/claude.token").read().strip(),
-               LB_NO_AGENTHOOK="1")
+               LB_NO_AGENTHOOK="1", LB_SCHED=SCHED, LB_NO_SKILL_CHECK="1")
     p = subprocess.run([os.path.expanduser("~/.local/bin/claude"), "-p", prompt, "--model", "sonnet",
                         "--max-turns", "25", "--allowedTools", *allowed],
                        env=env, capture_output=True, text=True, timeout=1800, cwd="/opt/lb")
     out = (p.stdout or p.stderr or "").strip()
     print(out[-4000:])
+    cmds = PR.parse(out)
+    if cmds:
+        try:
+            get(SCHED + "/proposals", token, {"text": out.split("PROPOSE:")[0].strip()[-600:] or why, "cmds": cmds})
+        except Exception as e:
+            print("could not file the proposal:", e)
     state.setdefault("seen", {}).update({a.get("key", ""): now for a in alerts})
     if "daily" in why or not alerts:
         state["daily"] = now

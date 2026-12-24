@@ -119,6 +119,7 @@
 <body>
 <header><h1>Laptop cluster</h1><nav class="tabs"><a class="on" href="/dash">Laptops</a><a href="/spend">Claude spend</a><a href="/board">Agents</a></nav><div class="sub" id="when">loading…</div></header>
 <div id="alerts" role="alert" aria-live="assertive"></div>
+<div id="proposals"></div>
 <div id="pushbox"></div>
 <section style="padding-top:0"><h2>Claude usage</h2></section>
 <div class="usage">
@@ -293,6 +294,29 @@ function jobTable(rows, finished) {
         <td class="hide-sm">${esc(j.kind)}</td><td>${esc(j.node || "")}</td><td class="num">${t}</td><td class="err">${note}</td></tr>`;
     }).join("") + `</table></div>`;
 }
+// Caretaker fixes waiting for Fred (lb/proposals.py): Approve runs them on its next tick.
+async function proposalsTick() {
+  try {
+    const ps = (await (await fetch("/proposals", {cache: "no-store"})).json()) || [];
+    const open = ps.filter(p => p.state === "pending" || p.state === "approved");
+    const last = ps.find(p => p.state === "done");
+    $("proposals").innerHTML = open.map(p =>
+      `<div class="alert warning"><b>Caretaker proposes:</b> ${esc(p.text)}` +
+      `<pre style="margin:6px 0;white-space:pre-wrap">${p.cmds.map(esc).join("\n")}</pre>` +
+      (p.state === "approved" ? `<small>approved: runs within 10 min</small>` : CAN
+        ? `<button data-p="${p.id}" data-a="approve">Approve</button> <button data-p="${p.id}" data-a="reject">Reject</button>`
+        : `<small>open the dashboard over https to approve</small>`) + `</div>`).join("") +
+      (last && Date.now() / 1000 - (last.decided_at || 0) < 86400
+        ? `<details class="alert"><summary>Last fix run (#${last.id})</summary><pre style="white-space:pre-wrap">${esc(last.result)}</pre></details>` : "");
+    $("proposals").querySelectorAll("button[data-p]").forEach(b => b.onclick = async () => {
+      b.disabled = true;
+      const r = await fetch(`/proposals/${b.dataset.p}/${b.dataset.a}`, {method: "POST", body: "{}"});
+      if (!r.ok) alert((await r.json()).error || r.status);
+      proposalsTick();
+    });
+  } catch (e) {}
+}
+
 async function tick() {
   try {
     const r = await fetch("dash/data", {cache: "no-store"});
@@ -302,6 +326,7 @@ async function tick() {
     $("alerts").innerHTML = (d.alerts || []).map((a) =>
       `<div class="alert ${a.level}">${a.level === "critical" ? "⚠️ " : ""}${esc(a.text)}` +
       `<small>since ${new Date(a.since * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})}</small></div>`).join("");
+    proposalsTick();
     $("totals").innerHTML = [
       [t.running, "running"], [t.queued, "queued"], [t.laptops_ready + " / " + t.laptops, "laptops ready"],
       [t.cores_booked + " / " + t.cores, "cores booked"], [t.done_1h, "done (1 h)"], [t.failed_1h, "failed (1 h)"]
@@ -321,6 +346,17 @@ async function tick() {
 const H = 3600;
 function fmtIn(s) { if (s <= 0) return "now"; const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / H), m = Math.floor(s % H / 60);
   return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`; }
+// When the 5-hour window runs out at the last hour's pace (rows: ts, five_pct, five_reset, ...).
+function fiveForecast(rows, fv, now) {
+  const r5 = rate(rows, 1, 1, now) ?? rate(rows, 1, 5, now), toReset = fv.resets_at - now;
+  if (fv.pct >= 97) return {cls: "bad", txt: `5-hour window is full: resets ${clock(fv.resets_at)}`};
+  if (!r5) return {cls: "good", txt: "5-hour: no recent use, no limit in sight"};
+  const hitIn = (100 - fv.pct) / r5 * H;
+  return hitIn < toReset
+    ? {cls: "bad", txt: `5-hour: at ${r5.toFixed(0)}%/h you hit it in ${fmtIn(hitIn)} (${clock(now + hitIn)}), ${fmtIn(toReset - hitIn)} before it resets`}
+    : {cls: "good", txt: `5-hour: at ${r5.toFixed(0)}%/h you reach ${Math.round(fv.pct + r5 * toReset / H)}% by the reset (${clock(fv.resets_at)})`};
+}
+function clock(ts) { return new Date(ts * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}); }
 function rate(rows, idx, hours, now) {   // %/h over the last `hours`, from readings in the same window
   const since = now - hours * H, cur = rows[rows.length - 1];
   const win = rows.filter(r => r[0] >= since && r[idx + 1] === cur[idx + 1]);
@@ -474,11 +510,13 @@ async function usageTick() {
       cls = "bad"; txt = `At this rate you hit the weekly limit in ${fmtIn(hitIn)}, ${fmtIn(left - hitIn)} before it resets. Slow to ${even.toFixed(1)}%/h to last.`;
     } else if (forecast >= 85) { cls = "warn"; txt = `On track for ${forecast.toFixed(0)}% at reset: close. You can afford ${even.toFixed(1)}%/h.`; }
     else txt = `On track for ${forecast.toFixed(0)}% at reset. Room for ${even.toFixed(1)}%/h (now ${useRate.toFixed(1)}%/h).`;
+    const five = fiveForecast(rows, fv, now);
     const f = v => v == null ? "–" : v.toFixed(1) + "%/h";
     $("ucard").innerHTML = `
       <div class="sub">Weekly limit</div><div class="big">${wk.pct}%</div>
       <div class="sub">resets in ${fmtIn(left)} (${new Date(wk.resets_at * 1000).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"})})</div>
       <div class="row2"><span>5-hour <b>${fv.pct}%</b> · resets in ${fmtIn(fv.resets_at - now)}</span></div>
+      <div class="verdict ${five.cls}">${five.txt}</div>
       <div class="row2"><span>last 1 h <b>${f(r1)}</b></span><span>last 6 h <b>${f(r6)}</b></span><span>this week <b>${f(rWeek)}</b></span></div>
       <div class="row2"><span>even pace to reset <b>${even.toFixed(1)}%/h</b></span><span>agents now <b>${a.advice?.agents_now ?? "–"}</b></span></div>
       <div class="verdict ${cls}">${txt}</div>
