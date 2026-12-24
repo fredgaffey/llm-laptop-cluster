@@ -1,0 +1,15 @@
+# deb: run cool for the battery (Fred, 24 Dec 2026). Balanced power mode, and the GPU at its
+# 55 W default (NVIDIA Dynamic Boost, nvidia-powerd, raised it to 80-140 W and ~100 C for a
+# few % more speed). Undo: systemctl disable --now lb-cool; systemctl enable --now nvidia-powerd
+[Unit]
+Description=deb: balanced power mode, GPU at its default power limit
+After=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo balanced > /sys/firmware/acpi/platform_profile'
+ExecStart=/usr/bin/nvidia-smi -pl 55
+
+[Install]
+WantedBy=multi-user.target
