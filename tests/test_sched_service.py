@@ -524,6 +524,28 @@ class DailyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.s.set_daily_mode("slow", "off", "dash:fred")    # only daily laptops
 
+    def test_reserved_takes_no_new_jobs_keeps_running_ones_and_expires(self):
+        self.s.daily_report("deb", {"state": "idle", "available": True})
+        first = self.s.enqueue({"command": ["x"], "est_s": 100, "daily": True}, "t")["id"]
+        self.s.step()
+        self.assertEqual(self.row(first)["node"], "deb")
+        out = self.s.set_daily_mode("deb", "reserved", "agent:hakea", hours=2, note="hakea over SSH")
+        self.assertEqual(out["mode"], "reserved")
+        self.assertEqual(self.row(first)["node"], "deb")                 # not kicked off
+        self.assertNotIn(self.row(first)["state"], ("queued",))
+        second = self.s.enqueue({"command": ["x"], "est_s": 100, "daily": True}, "t")["id"]
+        self.s.step()
+        self.assertNotEqual(self.row(second)["node"], "deb")             # no new jobs there
+        view = {n["name"]: n for n in self.s.nodes_view()}
+        self.assertEqual(view["deb"]["daily"]["reserved"]["note"], "hakea over SSH")
+        # expired: back to auto by itself
+        res = self.s.reservations()
+        res["deb"]["until"] = time.time() - 1
+        self.s._save_reservations(res)
+        self.assertEqual(self.s.daily_modes().get("deb", "auto"), "auto")
+        with self.assertRaises(ValueError):
+            self.s.set_daily_mode("deb", "reserved", "t", hours=100)
+
     def test_active_user_keeps_jobs_off(self):
         self.s.daily_report("deb", {"state": "active", "available": False, "reason": "user active"})
         jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]

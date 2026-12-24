@@ -1560,26 +1560,61 @@ class Scheduler:
                           (node, state, int(avail), reason, json.dumps(body)[:4000], now))
         if old is None or old["state"] != state or bool(old["available"]) != avail:
             log("daily", node, state, "available" if avail else "not available", reason)
-        return {"node": node, "state": state, "available": avail, "mode": self.daily_modes().get(node, "auto")}
+        return {"node": node, "state": state, "available": avail, "mode": self.daily_modes().get(node, "auto"),
+                "reserved": self.reservations().get(node)}
 
     def daily_modes(self) -> dict[str, str]:
         """Fred's switch per daily laptop (dashboard): auto (idle-only, the default),
         on (take jobs even while he uses it; its watcher stops pausing them) or off
-        (no jobs at all). Kept in <state>/daily_mode.json."""
+        (no jobs at all), or reserved (no new jobs; running ones finish; for someone
+        working on it over SSH; ends by itself, see reservations()). <state>/daily_mode.json."""
         try:
-            return {k: v for k, v in json.load(open(os.path.join(self.state_dir, "daily_mode.json"))).items()
-                    if v in ("on", "off")}
+            modes = {k: v for k, v in json.load(open(os.path.join(self.state_dir, "daily_mode.json"))).items()
+                     if v in ("on", "off")}
+        except (OSError, ValueError):
+            modes = {}
+        for node in self.reservations():
+            modes[node] = "reserved"
+        return modes
+
+    def reservations(self, now: float | None = None) -> dict[str, dict]:
+        """Live reservations {node: {by, note, since, until}} (<state>/daily_reserve.json)."""
+        now = now or time.time()
+        try:
+            r = json.load(open(os.path.join(self.state_dir, "daily_reserve.json")))
         except (OSError, ValueError):
             return {}
+        return {k: v for k, v in r.items() if v.get("until", 0) > now}
 
-    def set_daily_mode(self, node: str, mode: str, who: str) -> dict:
+    def _save_reservations(self, r: dict) -> None:
+        path = os.path.join(self.state_dir, "daily_reserve.json")
+        with open(path + ".tmp", "w") as f:
+            json.dump(r, f)
+        os.replace(path + ".tmp", path)
+
+    def set_daily_mode(self, node: str, mode: str, who: str, hours: float | None = None,
+                       note: str = "") -> dict:
         with self.lock:
             daily = {n.name for n in self.all_nodes if n.role == "daily"}
         if node not in daily:
             raise ValueError(f"node must be a daily laptop: {sorted(daily)}")
-        if mode not in ("auto", "on", "off"):
-            raise ValueError("mode: auto | on | off")
-        modes = self.daily_modes()
+        if mode not in ("auto", "on", "off", "reserved"):
+            raise ValueError("mode: auto | on | off | reserved")
+        res = self.reservations()
+        if mode == "reserved":
+            hours = float(hours or 4)
+            if not 0 < hours <= 72:
+                raise ValueError("hours: more than 0, at most 72")
+            now = time.time()
+            res[node] = {"by": who, "note": str(note)[:200], "since": now, "until": now + hours * 3600}
+            self._save_reservations(res)
+            log("daily reserved", node, f"{hours:g}h", "by", who, note)
+            self.wake.set()
+            return {"node": node, "mode": "reserved", **res[node],
+                    "note": res[node]["note"], "running_jobs_finish": True}
+        if res.pop(node, None) is not None:
+            self._save_reservations(res)
+        modes = {k: v for k, v in self.daily_modes().items() if v != "reserved"}
         modes.pop(node, None)
         if mode != "auto":
             modes[node] = mode
@@ -1593,7 +1628,7 @@ class Scheduler:
         return {"node": node, "mode": mode, "requeued": moved}
 
     def daily_available(self, now: float) -> set[str]:
-        off = {k for k, v in self.daily_modes().items() if v == "off"}
+        off = {k for k, v in self.daily_modes().items() if v in ("off", "reserved")}
         return {r["node"] for r in self.db().execute(
             "SELECT node FROM daily WHERE available=1 AND at > ?", (now - DAILY_STALE_S,))} - off
 
@@ -1611,7 +1646,8 @@ class Scheduler:
                 continue
             if rep.get("gpu_stats"):
                 has.add(r["node"])
-                if rep.get("gpu_ok") and r["node"] not in busy and self.daily_modes().get(r["node"]) != "off":
+                if rep.get("gpu_ok") and r["node"] not in busy and \
+                        self.daily_modes().get(r["node"]) not in ("off", "reserved"):
                     ok.add(r["node"])
         return has, ok
 
@@ -2566,6 +2602,7 @@ class Scheduler:
             pool = {n.name for n in self.nodes}
         daily = self.daily_view()
         modes = self.daily_modes()
+        resv = self.reservations()
         mine: dict[str, list[str]] = {}
         held: dict[str, list[str]] = {}
         for r in self.db().execute("SELECT id, node, held_for, state FROM jobs WHERE state IN ('queued','dispatched','running')"):
@@ -2581,7 +2618,7 @@ class Scheduler:
                  "os": n.os, "arch": n.arch, "role": n.role, "in_pool": n.name in pool,
                  "daily": dict(daily.get(n.name, {"state": "no-report", "available": False,
                                                   "reason": "no idle watcher report yet"}),
-                               mode=modes.get(n.name, "auto"))
+                               mode=modes.get(n.name, "auto"), reserved=resv.get(n.name))
                  if n.role == "daily" else None} for n in nodes]
 
 
@@ -2905,7 +2942,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if parts[0] == "daily" and len(parts) == 2:
                     return self.send(200, s.daily_report(parts[1], body))
                 if parts[0] == "daily" and parts[2] == "mode":
-                    return self.send(200, s.set_daily_mode(parts[1], str(body.get("mode", "")), who))
+                    return self.send(200, s.set_daily_mode(parts[1], str(body.get("mode", "")), who,
+                                                           body.get("hours"), str(body.get("note", ""))))
                 if parts[0] == "daily" and parts[2] == "preempt":
                     return self.send(200, s.preempt(parts[1], str(body.get("reason", "")),
                                                     str(body.get("which") or "cpu")))
@@ -3464,6 +3502,12 @@ def main(argv: list[str] | None = None) -> int:
     rc = sub.add_parser("reclaim", help="decide and act on dirty laptops (run on a master: Mac or deb)")
     rc.add_argument("--force", action="store_true", help="restore now even if the pool isn't full")
     rc.add_argument("--loop", type=float, metavar="SECONDS", help="keep going, every SECONDS")
+    rv = sub.add_parser("reserve", help="deb / the Mac: no new jobs (running ones finish), e.g. while you work on it over SSH")
+    rv.add_argument("node")
+    rv.add_argument("--hours", type=float, default=4, help="ends by itself after this (default 4, max 72)")
+    rv.add_argument("--note", default="", help="who/why, shown on the dashboard")
+    rl = sub.add_parser("release", help="end a reservation: the laptop goes back to auto")
+    rl.add_argument("node")
     fg = sub.add_parser("forgive", help="a laptop's setup was fixed: let jobs that exited 75 there try it again")
     fg.add_argument("node")
     mt = sub.add_parser("maint", help="planned maintenance: the laptop drains (no new jobs), then you work on it")
@@ -3511,6 +3555,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "kinds":
         return cmd_kinds(args)
+    if args.cmd in ("reserve", "release"):
+        from lb.submit import default_owner
+        body = {"mode": "reserved", "hours": args.hours, "note": args.note or default_owner()} \
+            if args.cmd == "reserve" else {"mode": "auto"}
+        res = api("POST", f"/daily/{args.node}/mode", body)
+        if args.cmd == "reserve":
+            print(f"{args.node} reserved until {time.strftime('%a %H:%M', time.localtime(res['until']))}: no new jobs, "
+                  f"running ones finish. End it: python3 -m lb.sched release {args.node}")
+        else:
+            print(f"{args.node}: back to auto")
+        return 0
     if args.cmd in ("edit", "move"):
         from lb.submit import default_owner
         body = {"owner": args.owner or default_owner()}

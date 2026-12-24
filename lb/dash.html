@@ -265,9 +265,13 @@ function nodeActions(n) {
   if (!CAN || n.down) return "";
   if (n.role === "daily") {     // deb / the Mac: auto (idle-only) | on (even while used) | off
     const cur = (n.daily && n.daily.mode) || "auto", name = SAFE(n.name);
-    const tip = {auto: "Jobs only while you're away from it", on: "Jobs even while you use it (no pausing)", off: "No jobs; moves its jobs away now"};
-    return `<span class="acts">` + ["auto", "on", "off"].map(m =>
-      `<button class="act${m === cur ? " cur" : ""}" title="${tip[m]}" ${m === cur ? "disabled" : `onclick="act('POST','/daily/${name}/mode',{mode:'${m}'}${m === "off" ? `,null,'Switch ${name} off? Its jobs move elsewhere now.'` : ""})"`}>${m}</button>`).join("") + `</span>`;
+    const tip = {auto: "Jobs only while you're away from it", on: "Jobs even while you use it (no pausing)",
+                 reserved: "No new jobs for 4 h; running ones finish (e.g. you or an agent works on it over SSH)",
+                 off: "No jobs; moves its jobs away now"};
+    const r = n.daily && n.daily.reserved;
+    const rtxt = r ? `<small> reserved by ${esc(r.note || r.by)} until ${new Date(r.until * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})}</small>` : "";
+    return `<span class="acts">` + ["auto", "on", "reserved", "off"].map(m =>
+      `<button class="act${m === cur ? " cur" : ""}" title="${tip[m]}" ${m === cur ? "disabled" : `onclick="act('POST','/daily/${name}/mode',{mode:'${m}'${m === "reserved" ? ",hours:4,note:'Fred (dashboard)'" : ""}}${m === "off" ? `,null,'Switch ${name} off? Its jobs move elsewhere now.'` : ""})"`}>${m}</button>`).join("") + rtxt + `</span>`;
   }
   const name = SAFE(n.name), m = n.maint;
   if (m && /^inactive/.test(m.task || ""))

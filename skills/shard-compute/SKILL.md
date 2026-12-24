@@ -287,6 +287,12 @@ the queue and runs elsewhere from the start, without counting as a failed attemp
   `PAUSED`, `BLOCKED` (GPU busy, battery, low RAM/disk), `PREEMPTING`, `NO-REPORT`.
 - Never lease them (refused), never fake their idle state, never touch their processes.
 
+**Working on deb (or the Mac) yourself over SSH?** Reserve it first, so no new cluster jobs
+land while you use it (running ones finish), then release it:
+`python3 -m lb.sched reserve deb --hours 3 --note "speed-asr eval by hand"` ...
+`python3 -m lb.sched release deb`. It ends by itself after --hours (max 72). Don't stop
+lb-idle to get the same effect: that hides deb from the dashboard and nothing restarts it.
+
 ### See what the cluster is doing (read-only, no token)
 
 One curl, or the `lb-cluster` MCP server (already added to Claude Code on the Mac
