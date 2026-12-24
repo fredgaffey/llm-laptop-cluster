@@ -217,6 +217,8 @@ def mem_limit_mb(mem: int) -> int:
     return int(mem + max(MEM_HEADROOM_MB, mem * 0.1))
 
 
+PYPI_HOST = "100.79.119.47"
+PYPI_CACHE = f"http://{PYPI_HOST}:7491/index/"     # wombat's PyPI cache (setup/pypi.yml)
 SNAP_ROOT = "~/.cache/lb/snap"     # per-laptop memory snapshots (lb job id per folder)
 SNAP_CAP_MB = 50 * 1024             # all snapshots on one laptop together
 SNAP_MIN_FREE_MB = 30 * 1024        # never snapshot if it would leave less free disk
@@ -389,6 +391,14 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     # Fred's shared libraries on the compute laptops (setup/libs.yml): the venv's
     # python3 first; Node and Rust only fill gaps (a job's own node wins).
     script += ("[ -d /opt/lb/venv ] && export PATH=/opt/lb/venv/bin:$PATH:/opt/lb/node/bin:$HOME/.cargo/bin\n")
+    # wombat's PyPI cache (setup/pypi.yml): only when it answers fast (on the home network);
+    # away from home, or if it's down, pip goes straight to PyPI as usual.
+    script += ("if [ -z \"${PIP_INDEX_URL:-}\" ] && command -v curl >/dev/null; then\n"
+               f"  T=$(curl -s -o /dev/null -m 1 -w '%{{http_code}} %{{time_total}}' {PYPI_CACHE}pip/ 2>/dev/null || true)\n"
+               "  if [ \"${T%% *}\" = 200 ] && awk \"BEGIN{exit !(${T#* } < 0.3)}\" 2>/dev/null; then\n"
+               f"    export PIP_INDEX_URL={PYPI_CACHE} UV_INDEX_URL={PYPI_CACHE} UV_DEFAULT_INDEX={PYPI_CACHE} "
+               f"PIP_TRUSTED_HOST={PYPI_HOST}\n"
+               "  fi\nfi\n")
     script += ("if [ \"$(uname -s)\" = Darwin ]; then\n"
                "  N=$(cat ~/.config/lb/job-nice 2>/dev/null || echo 10)\n"
                "  Q=$(cat ~/.config/lb/job-qos 2>/dev/null || echo utility)\n"

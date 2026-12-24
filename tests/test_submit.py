@@ -184,3 +184,14 @@ class WrapperSetETest(unittest.TestCase):
         bad = [l.strip() for s in scripts for l in s.splitlines()
                if re.match(r"\s*\w+=\$\(", l) and "||" not in l]
         self.assertEqual(bad, [], "under set -e these end the wrapper when the command fails")
+
+
+class PypiCacheTest(unittest.TestCase):
+    def test_wrapper_uses_cache_only_on_a_fast_200(self):
+        import base64, json, re
+        from lb import submit as S
+        t = json.dumps(S.build_job(name="t", command=["true"], origin="x"))
+        w = next(d for m in re.findall(r'[A-Za-z0-9+/=]{200,}', t)
+                 for d in [base64.b64decode(m).decode("utf8", "replace")] if "PIP_INDEX_URL" in d)
+        self.assertIn('[ "${T%% *}" = 200 ]', w)
+        self.assertIn("-m 1", w)

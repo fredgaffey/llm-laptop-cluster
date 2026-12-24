@@ -1,0 +1,47 @@
+# lb-pypi on wombat: a PyPI cache (proxpi) for the cluster. The first laptop to install a
+# package fetches it from the internet; the rest get wombat's copy over the home network.
+# proxpi drops the least-recently-used files past PROXPI_CACHE_SIZE by itself.
+# Jobs use it only when wombat answers fast (lb/submit.py wrapper), so a laptop away from
+# home goes straight to PyPI. Not backed up: everything in it can be fetched again.
+- name: lb-pypi
+  hosts: wombat
+  become: true
+  gather_facts: false
+  vars:
+    cache_dir: /var/lib/lb-pypi
+    cache_gb: 80
+  tasks:
+    - ansible.builtin.user: {name: lb-pypi, system: true, home: "{{ cache_dir }}", create_home: true, shell: /usr/sbin/nologin}
+    - name: proxpi in its own venv
+      ansible.builtin.shell: |
+        set -e
+        [ -x /opt/lb-pypi/bin/python ] || python3 -m venv /opt/lb-pypi
+        /opt/lb-pypi/bin/pip install -q --upgrade proxpi gunicorn
+      args:
+        creates: /opt/lb-pypi/bin/gunicorn
+    - name: Service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-pypi.service
+        content: |
+          [Unit]
+          Description=lb-pypi: PyPI cache for the cluster (proxpi), :7491
+          After=network-online.target
+          [Service]
+          User=lb-pypi
+          Environment=PROXPI_CACHE_DIR={{ cache_dir }}/files
+          Environment=PROXPI_CACHE_SIZE={{ cache_gb * 1024 * 1024 * 1024 }}
+          Environment=PROXPI_INDEX_TTL=1800
+          ExecStart=/opt/lb-pypi/bin/gunicorn --bind 0.0.0.0:7491 --workers 4 --threads 4 --timeout 600 proxpi.server:app
+          Restart=always
+          RestartSec=5
+          Nice=5
+          [Install]
+          WantedBy=multi-user.target
+      register: unit
+    - ansible.builtin.systemd: {name: lb-pypi, enabled: true, state: "{{ 'restarted' if unit.changed else 'started' }}", daemon_reload: true}
+    - name: It answers
+      ansible.builtin.uri: {url: "http://127.0.0.1:7491/index/pip/", status_code: 200}
+      register: r
+      retries: 10
+      delay: 3
+      until: r.status == 200
