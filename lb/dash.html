@@ -699,5 +699,26 @@ loadTick(); setInterval(loadTick, 60000);
 tick(); setInterval(tick, 5000);
 usageTick(); setInterval(usageTick, 30000);
 </script>
+<script>
+// Saved copies (lb/pwa/sw.js): data shows at once from the device, then updates; banner if offline.
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js", {scope: "/"}).catch(() => {});
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (!e.data) return;
+    if (e.data.lbFresh) { clearTimeout(window._lbR); window._lbR = setTimeout(() => { try { tick(); usageTick(); loadTick(); learnTick(); } catch (x) {} }, 300); return; }
+    if (e.data.lbOnline) { const o = document.getElementById("lb-offline"); if (o) o.remove(); return; }
+    if (!("lbOffline" in e.data)) return;
+    let b = document.getElementById("lb-offline");
+    if (!b) {
+      b = document.createElement("div"); b.id = "lb-offline";
+      b.style.cssText = "position:sticky;top:0;z-index:99;padding:6px 14px;font:600 13px/1.4 -apple-system,sans-serif;" +
+                        "background:#b7791f;color:#fff;text-align:center";
+      document.body.prepend(b);
+    }
+    const t = e.data.lbOffline ? new Date(e.data.lbOffline).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"}) : "earlier";
+    b.textContent = `Offline: wombat can't be reached. Showing saved data from ${t}.`;
+  });
+}
+</script>
 </body>
 </html>
