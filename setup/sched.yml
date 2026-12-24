@@ -54,7 +54,7 @@
         dest: "{{ lb_dir }}/{{ item }}/"
         delete: true
         rsync_opts: ["--exclude=__pycache__", "--chmod=D755,F644", "--chown=root:root"]
-      loop: [lb, bench]
+      loop: [lb, bench, skills]
       notify: restart lb-sched
 
     # lb-sched needs more than the agents' token: node drains, eligibility and

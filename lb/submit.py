@@ -528,6 +528,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--origin", help="override this machine's name")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
+    if not os.environ.get("LB_NO_SKILL_CHECK"):
+        from lb import skills
+        skills.notice()        # one line if this machine's cluster skills are missing or old
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         ap.error("give a command after --")

@@ -2668,6 +2668,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if method == "GET" and parts[:1] == ["skills"]:       # Claude skills (lb/skills.py): open, read-only
+            from lb import skills as SK
+            try:
+                if parts == ["skills"]:
+                    return self.send(200, SK.index())
+                if parts in (["skills", "install"], ["skills", "claude-md"]):
+                    raw = (SK.installer() if parts[1] == "install" else SK.claude_md()).encode()
+                else:
+                    raw = SK.read(parts[1], "/".join(parts[2:]))
+            except LookupError as e:
+                return self.send(404, {"error": str(e)})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if method == "GET" and parts in (["spend"], ["board"]):
             page = "spend.html" if parts == ["spend"] else "agents.html"
             raw = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), page), "rb").read()
@@ -3386,6 +3403,9 @@ def main(argv: list[str] | None = None) -> int:
     rs = sub.add_parser("restore", help="restore one dirty laptop now (plays + health check)")
     rs.add_argument("node")
     args = ap.parse_args(argv)
+    if not os.environ.get("LB_NO_SKILL_CHECK") and args.cmd != "serve":
+        from lb import skills
+        skills.notice()        # one line if this machine's cluster skills are missing or old
     if args.cmd in ("lease", "reclaim", "restore"):
         from lb import lease as L
         if args.cmd == "lease":
