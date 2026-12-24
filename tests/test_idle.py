@@ -97,3 +97,22 @@ class PidsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GpuHoldTest(unittest.TestCase):
+    """After someone else uses deb's GPU, it isn't offered again for gpu_hold_s
+    (24 Dec 2026: a requeued job landed back in 30 s and fought Fred's job)."""
+    def test_hold_after_outside_use(self):
+        from lb import idle
+        w = object.__new__(idle.Watcher)
+        w.cfg = dict(idle.DEFAULTS) if hasattr(idle, "DEFAULTS") else dict(idle.CFG)
+        w.policy = idle.Policy(w.cfg)
+        w.gpu_allocs, w.gpu_pressure_since, w.gpu_busy_at, w.last_preempt_try = [], None, 0.0, 0.0
+        obs = lambda gpu: idle.Obs(idle_s=9999, cpu_pct=0, mem_free_gb=20, disk_free_gb=100, gpu=gpu, on_ac=True)
+        w.gpu_tick(1000.0, obs("python pid 1, 0.7 GB"), set())
+        self.assertFalse(w.gpu_state[0])
+        w.gpu_tick(1100.0, obs(None), set())            # free again, but only 100 s later
+        self.assertFalse(w.gpu_state[0])
+        self.assertIn("offered again in", w.gpu_state[1])
+        w.gpu_tick(1000.0 + w.cfg["gpu_hold_s"] + 1, obs(None), set())
+        self.assertTrue(w.gpu_state[0])

@@ -82,6 +82,8 @@ DEFAULTS = {
     "min_free_disk_gb": 4,     # same for free disk
     "max_pause_s": 1800,       # paused longer than this (user still around): preempt
     "gpu_preempt_s": 10,       # someone else's CUDA work for this long: our GPU job is requeued
+    "gpu_hold_s": 900,         # ...and the GPU isn't offered again until it has been free this long
+                               # (else a requeued job lands back while his job loads, and they fight)
     "gpu_busy_pct": 10,        # Linux: GPU utilisation at or above this (or any CUDA process
                                # that isn't ours) = the user's GPU work: never take jobs then
     "require_ac": True,        # battery rule: on battery = not available
@@ -367,6 +369,10 @@ def gpu_stats(max_age: float = 10.0):
     return val
 
 
+def fmt_ago(s: float) -> str:
+    return f"{int(s)}s ago" if s < 120 else f"{int(s // 60)} min ago"
+
+
 def gpu_busy(cfg: dict, ours: set[int], max_age: float = 10.0) -> str | None:
     """What keeps the NVIDIA GPU busy, if anything: a CUDA process that isn't
     one of our jobs, or utilisation >= gpu_busy_pct with no job of ours on it.
@@ -506,6 +512,7 @@ class Watcher:
         self.first = True
         self.gpu_allocs: list[str] = []
         self.gpu_pressure_since: float | None = None
+        self.gpu_busy_at = 0.0         # last time someone else used the GPU (see gpu_hold_s)
         self.gpu_state = (True, "")
 
     # ---- Nomad
@@ -580,7 +587,13 @@ class Watcher:
         """GPU jobs ignore the keyboard. They're requeued only when the GPU is wanted
         by someone else (a CUDA process that isn't ours) or the machine is unfit."""
         ok, why = self.policy.gpu_ok(o)
-        self.gpu_state = (ok, why)
+        if o.gpu:
+            self.gpu_busy_at = now
+        hold = self.cfg["gpu_hold_s"] - (now - self.gpu_busy_at)
+        # Offer the GPU only after it has stayed free a while; our running job isn't affected.
+        self.gpu_state = (ok and hold <= 0, why if not ok else
+                          f"GPU was in use by someone else {fmt_ago(now - self.gpu_busy_at)}; offered again in "
+                          f"{int(hold // 60) + 1} min" if hold > 0 else why)
         if ok or not self.gpu_allocs:
             self.gpu_pressure_since = None
             return
@@ -593,6 +606,8 @@ class Watcher:
             self.gpu_pressure_since = None
 
     def preempt(self, allocs: list[str], pids: set[int], reason: str, which: str = "cpu") -> None:
+        if which == "gpu":
+            self.gpu_busy_at = time.time()
         try:
             res = self.post(f"/daily/{self.node}/preempt", {"reason": reason, "which": which})
         except Exception as e:
