@@ -334,6 +334,13 @@ laptop uses it directly, `smb://10.0.1.43/` (shares `GaffeyShared`, `Backup`), D
 laptops: never copy it there. GaffeyShared holds family documents: read-only unless
 Fred asked for a write.
 
+### Claude usage: check before big runs
+
+`curl -s http://100.79.119.47:7490/u` gives one line (~25 tokens), e.g.
+`5h 28% (resets 4.3h) | week 26% (resets 105h) | 5h full in 110m at 39%/h | no new agents; keep work small`.
+Run it before launching agents or a large batch, and now and then in long work. If it says
+STOP or "no new agents", finish what you have, small, and launch nothing more.
+
 ### Memory: measure, don't guess (closed loop)
 
 Guessed `--mem` is the cluster's biggest waste and its main cause of kills. Measured
