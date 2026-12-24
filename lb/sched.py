@@ -3087,6 +3087,56 @@ def wait_one(job_id: str, deadline: float | None):
         time.sleep(3)
 
 
+BIGGEST_LAPTOP_MB = 14500     # 16 GB laptops less the OS and headroom (possum, dingo, koala, numbat)
+
+
+def report_card(j: dict) -> dict:
+    """Asked vs used, for the agent that sized the job: memory, cores, time. `loud`
+    lists what was badly off; `next` suggests the flags for the next run."""
+    out: dict = {"loud": [], "next": {}}
+    mem, peak = j.get("mem"), j.get("peak_mb")
+    if mem and peak:
+        fit = max(256, int(peak * 1.25) + 128)      # the scheduler's own rule (enqueue)
+        out["mem"] = f"memory: booked {mem} MB, peak {peak} MB"
+        if peak > mem:
+            out["loud"].append(f"MEMORY UNDER-BOOKED: used {peak} MB, booked {mem} MB (it could have been "
+                               f"frozen or killed). Next time --mem {fit}")
+        elif mem > 1.5 * fit and mem - fit > 1024:
+            out["loud"].append(f"MEMORY OVER-BOOKED {mem / max(peak, 1):.0f}x: booked {mem} MB, used {peak} MB; "
+                               f"{(mem - peak) / 1024:.1f} GB sat idle that other jobs needed. Next time --mem {fit}")
+        out["next"]["mem"] = fit
+        if fit > BIGGEST_LAPTOP_MB:
+            out["loud"].append(f"TOO BIG FOR ANY LAPTOP: needs ~{fit} MB, the largest has ~{BIGGEST_LAPTOP_MB} MB "
+                               "free for jobs. Split the work or cut per-process memory (fewer workers, smaller chunks)")
+    elif mem and j.get("state") == "done":
+        out["mem"] = f"memory: booked {mem} MB, peak not measured"
+    if "memory" in str(j.get("error") or "").lower() or j.get("exit_code") == 137:
+        out["loud"].append("killed or frozen for MEMORY: measure the peak (shard-compute skill, 'Memory') and "
+                           "resubmit with a bigger --mem")
+    cpu, cores = j.get("cpu"), j.get("cores_used")
+    if cpu and cores is not None:
+        out["cores"] = f"cores: booked {cpu / 1000:g}, used {cores:.1f}"
+        if cpu >= 2000 and cores < cpu / 1000 / 2.5:
+            out["loud"].append(f"CORES OVER-BOOKED: booked {cpu / 1000:g}, used {cores:.1f} (is the program "
+                               "single-threaded, or sized from nproc instead of $LB_CPUS?)")
+        out["next"]["cpu"] = max(1000, int(round(max(cores, 0.5))) * 1000)
+    est, run = j.get("est_s"), j.get("run_s")
+    if est and run:
+        out["time"] = f"time: estimated {fmt_s(est)}, took {fmt_s(run)}"
+        if run > 3 * est or est > 3 * run:
+            out["loud"].append(f"TIME ESTIMATE OFF {max(run / est, est / run):.0f}x: --est {est:.0f}, took "
+                               f"{run:.0f} s. Next time --est {run:.0f}")
+        out["next"]["est"] = round(run)
+    return out
+
+
+def card_lines(c: dict) -> list[str]:
+    lines = ["report card: " + " | ".join(c[k] for k in ("mem", "cores", "time") if c.get(k))] \
+        if any(c.get(k) for k in ("mem", "cores", "time")) else []
+    lines += ["  !! " + x for x in c["loud"]]
+    return lines
+
+
 def cmd_wait(args) -> int:
     """Wait for one or more jobs. One job: print its output tails. Several: one
     line per job as each finishes. Exit 0 only if every job succeeded."""
@@ -3107,15 +3157,19 @@ def cmd_wait(args) -> int:
             pending.discard(job_id)
             code = int(j.get("exit_code") or 0) if j["state"] == "done" else (int(j.get("exit_code") or 1) or 1)
             worst = worst or code
+            card = report_card(j)
             if args.json:
                 print(json.dumps({"id": j["id"], "state": j["state"], "exit": j.get("exit_code"),
                                   "node": j.get("node"), "run_s": j.get("run_s"),
                                   "attempts": j.get("attempts"), "group": j.get("grp"),
-                                  "error": j.get("error")}), flush=True)
+                                  "error": j.get("error"), "mem": j.get("mem"), "peak_mb": j.get("peak_mb"),
+                                  "card": card}), flush=True)
                 continue
             print(f"{j['id']}: {j['state']} on {j.get('node')} exit {j.get('exit_code')} "
                   f"in {fmt_s(j.get('run_s'))} (estimated {fmt_s((j.get('estimate') or {}).get('run'))})",
                   flush=True)
+            for line in card_lines(card):
+                print(line, flush=True)
             if len(ids) == 1:
                 if j.get("stdout_tail"):
                     print("--- stdout (tail; full: lb.sched logs " + j["id"] + ")\n" + j["stdout_tail"].rstrip())

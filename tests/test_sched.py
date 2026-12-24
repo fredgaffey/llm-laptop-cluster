@@ -388,3 +388,25 @@ class NodePinTest(unittest.TestCase):
         self.assertTrue(eligible(j, b))
         d = plan([j], [a, b], History(), 0.0, {}, None)[0]
         self.assertEqual(d.node, "slow")
+
+
+class ReportCardTest(unittest.TestCase):
+    def test_flags_what_was_badly_off(self):
+        from lb.sched import report_card
+        c = report_card(dict(state="done", mem=9000, peak_mb=4000, cpu=4000, cores_used=0.9, est_s=300, run_s=1200))
+        text = " ".join(c["loud"])
+        self.assertIn("MEMORY OVER-BOOKED", text)
+        self.assertIn("CORES OVER-BOOKED", text)
+        self.assertIn("TIME ESTIMATE OFF", text)
+        self.assertEqual(c["next"], {"mem": 5128, "cpu": 1000, "est": 1200})
+
+    def test_under_booked_and_too_big(self):
+        from lb.sched import report_card
+        c = report_card(dict(state="done", mem=6666, peak_mb=14150))
+        self.assertTrue(any("UNDER-BOOKED" in x for x in c["loud"]))
+        self.assertTrue(any("TOO BIG FOR ANY LAPTOP" in x for x in c["loud"]))
+
+    def test_quiet_when_close(self):
+        from lb.sched import report_card
+        self.assertEqual(report_card(dict(state="done", mem=1500, peak_mb=1100, cpu=1000, cores_used=1.0,
+                                          est_s=60, run_s=70))["loud"], [])
