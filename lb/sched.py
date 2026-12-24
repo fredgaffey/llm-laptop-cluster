@@ -2695,6 +2695,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if method == "GET" and parts == ["u"]:
+            # One line of Claude usage for agents (~25 tokens): check before big runs.
+            try:
+                with urllib.request.urlopen(f"http://{self.server.server_address[0]}:7480/usage", timeout=20) as r:
+                    line = usage_line(json.loads(r.read()))
+            except Exception as e:
+                line = f"usage unknown (lb-ledger not answering: {e}); be frugal"
+            raw = (line + "\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if method == "GET" and parts[:1] in (["usage"], ["slots"], ["claims"], ["plan"], ["usage-log"], ["msg"]) or \
                 (method == "GET" and parts == ["usage-history"]):
             # Claude plan usage, from lb-ledger on this machine (:7480): one address for agents.
@@ -3102,6 +3116,24 @@ def wait_one(job_id: str, deadline: float | None):
         if deadline and time.time() > deadline:
             return None
         time.sleep(3)
+
+
+def usage_line(u: dict, now: float | None = None) -> str:
+    """'5h 99% (resets 29m) | week 22% (resets 4.4d) | STOP: ...' from lb-ledger /usage."""
+    now = now or u.get("now") or time.time()
+    a = (u.get("accounts") or {}).get("default") or {}
+    def part(name, k):
+        w = a.get(k) or {}
+        if w.get("pct") is None:
+            return f"{name} ?"
+        left = (w.get("resets_at") or now) - now
+        return f"{name} {w['pct']:.0f}% (resets {fmt_s(max(left, 0))})"
+    adv = a.get("advice") or {}
+    verdict = ("STOP: no new agents, finish small" if adv.get("stop_now") else
+               "OK for new agents" if adv.get("new_agents_ok") else "no new agents; keep work small")
+    why = f" ({adv['why']})" if adv.get("why") else ""
+    stale = f" [reading {fmt_s(a['age_s'])} old]" if (a.get("age_s") or 0) > 900 else ""
+    return f"{part('5h', 'five_hour')} | {part('week', 'seven_day')} | {verdict}{why}{stale}"
 
 
 BIGGEST_LAPTOP_MB = 14500     # 16 GB laptops less the OS and headroom (possum, dingo, koala, numbat)

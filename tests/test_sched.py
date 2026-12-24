@@ -410,3 +410,15 @@ class ReportCardTest(unittest.TestCase):
         from lb.sched import report_card
         self.assertEqual(report_card(dict(state="done", mem=1500, peak_mb=1100, cpu=1000, cores_used=1.0,
                                           est_s=60, run_s=70))["loud"], [])
+
+
+class UsageLineTest(unittest.TestCase):
+    def test_one_line(self):
+        from lb.sched import usage_line
+        u = {"now": 1000, "accounts": {"default": {"five_hour": {"pct": 99.0, "resets_at": 2800},
+             "seven_day": {"pct": 22.0, "resets_at": 1000 + 4 * 86400}, "age_s": 60,
+             "advice": {"stop_now": True, "why": "at 99.0% (stop at 97.0%)"}}}}
+        line = usage_line(u)
+        self.assertTrue(line.startswith("5h 99% (resets 30.0m) | week 22%"), line)
+        self.assertIn("STOP", line)
+        self.assertEqual(usage_line({}), "5h ? | week ? | no new agents; keep work small")
