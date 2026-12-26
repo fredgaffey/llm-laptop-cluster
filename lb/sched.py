@@ -2250,6 +2250,12 @@ class Scheduler:
         if not full:
             for k in ("stdout_tail", "stderr_tail", "estimates", "input_nodes", "inputs"):
                 d.pop(k, None)
+            # Lists: a pushed folder rides inside the command as base64 (~600 KB a job), so a
+            # group of 80 was 48 MB and killed `lb.sched wait --group` (26 Dec 2026). Show its
+            # size here; GET /jobs/<id> has the whole command.
+            if d.get("command") and len(json.dumps(d["command"])) > 4000:
+                from lb.clusterview import _short
+                d["command"], d["command_shortened"] = _short(d["command"], 300), True
         elif d.get("alloc_id"):
             base = f"{self.nomad.addr}/v1/client/fs/logs/{d['alloc_id']}?task=main&plain=true&type="
             d["logs"] = {"stdout": base + "stdout", "stderr": base + "stderr",
@@ -3299,7 +3305,14 @@ def cmd_wait(args) -> int:
     worst = 0
     pending = set(ids)
     while pending:
+        # A group: one small list tells which jobs ended; full records only for those.
+        ended = None
+        if args.group:
+            ended = {j["id"] for j in api("GET", "/jobs?" + urllib.parse.urlencode(
+                {"group": args.group, "state": "all", "limit": "5000"})) if j["state"] in FINAL}
         for job_id in sorted(pending):
+            if ended is not None and job_id not in ended and job_id not in args.id:
+                continue
             j = api("GET", f"/jobs/{job_id}")
             if j["state"] not in FINAL:
                 continue

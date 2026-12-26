@@ -795,6 +795,17 @@ class GpuTest(DailyTest):
         self.assertEqual(self.row(g)["state"], "queued")
 
 
+class BigCommandTest(ServiceTest):
+    def test_lists_shorten_pushed_folders_single_job_keeps_all(self):
+        blob = "H4sI" + "A" * 600_000                      # a pushed folder, as base64
+        jid = self.s.enqueue({"command": ["bash", "-c", f"printf %s {blob} | base64 -d"], "est_s": 10}, "t")["id"]
+        r = self.s.db().execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+        short = self.s.job_view(r)
+        self.assertTrue(short["command_shortened"])
+        self.assertLess(len(json.dumps(short)), 5000)
+        self.assertEqual(self.s.job_view(r, full=True)["command"][2], f"printf %s {blob} | base64 -d")
+
+
 class AlertTest(ServiceTest):
     def test_leased_laptop_that_nomad_hears_is_not_down(self):
         import time as _t
