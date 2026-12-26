@@ -16,6 +16,12 @@ Also `vapid.pem` (lb-sched web-push key; phones must resubscribe without it).
 - deb: `~fred/backups/lb/`, pulled nightly 03:45, 30 days (`lb-backup-pull.timer`,
   systemd --user; run now with `systemctl --user start lb-backup-pull`).
   This is the one that survives wombat dying.
+- Outside the cluster (NAS, OneDrive): `python3 -m lb.offsite status` on the Mac lists them. The Mac copies
+  the newest set hourly (launchd `lb.offsite`; install with `setup/files/install-offsite.sh`).
+  Get the newest set back, unpacked: `python3 -m lb.offsite restore NAME DIR`, then use DIR in step 2 below.
+  OneDrive copies are encrypted. The key is `~/.config/lb/offsite-key` on the Mac, with a copy beside the
+  backups on the NAS (`offsite-key.txt`). On a new Mac, put the key back first, then `lb.offsite add` the same
+  account again.
 
 Both are made with `sqlite3 .backup`, so each file is a complete, consistent DB.
 

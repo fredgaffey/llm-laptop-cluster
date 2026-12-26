@@ -17,6 +17,8 @@ import sys
 import time
 import urllib.request
 
+from lb import offsite
+
 URL = os.environ.get("LB_SCHED_URL", "http://100.79.119.47:7490") + "/alerts"
 STATE = os.path.expanduser("~/.cache/lb/alerts-seen.json")
 REMIND_S = 3600
@@ -58,15 +60,7 @@ def check(st: dict, now: float) -> dict:
                    "Is wombat on? Is Tailscale on?")
         st.setdefault("last_ok", now)
         return st
-    # The NAS copy of the backups (lb.nas-backup) needs the Mac docked: nag after 3 days.
-    try:
-        last = os.path.getmtime(os.path.expanduser("~/.cache/lb/nas-backup-day"))
-    except OSError:
-        last = st.setdefault("nas_since", now)
-    if now - last > 3 * 86400:
-        alerts.append({"node": "NAS", "kind": "backup", "level": "warning",
-                       "text": f"No NAS backup of the cluster/usage databases for {int((now - last) // 86400)} days: "
-                               "dock the Mac so /Volumes/GaffeyShared mounts."})
+    alerts += offsite.alerts(st, now)       # NAS and OneDrive copies of the cluster databases
     cur = {f"{a['node']}:{a['kind']}": a for a in alerts}
     for k, a in cur.items():
         last = open_.get(k)
