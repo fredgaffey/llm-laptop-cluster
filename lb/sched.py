@@ -3228,6 +3228,14 @@ def report_card(j: dict) -> dict:
     lists what was badly off; `next` suggests the flags for the next run."""
     out: dict = {"loud": [], "next": {}}
     mem, peak = j.get("mem"), j.get("peak_mb")
+    # Outgrew its booking and was frozen + resumed with more: the card judges the agent's
+    # first --mem, not the bigger one the guard gave it.
+    grown = [int(m) for a in (j.get("attempt_log") or [])
+             for m in re.findall(r"paused for memory at --mem (\d+) MB", str(a.get("why") or ""))]
+    if grown and mem:
+        out["loud"].append(f"MEMORY UNDER-BOOKED: --mem {min(grown)} MB was too small; the job was frozen and "
+                           f"resumed with {mem} MB (that costs time).")
+        mem = min(grown)
     if mem and peak:
         fit = max(256, int(peak * 1.25) + 128)      # the scheduler's own rule (enqueue)
         out["mem"] = f"memory: booked {mem} MB, peak {peak} MB"

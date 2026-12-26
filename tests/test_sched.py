@@ -443,3 +443,15 @@ class StaleUsageTest(unittest.TestCase):
         line = usage_line(u)
         self.assertIn("USAGE UNKNOWN", line)
         self.assertNotIn("OK for new agents", line)
+
+
+class GrownCardTest(unittest.TestCase):
+    def test_frozen_and_resumed_counts_as_under_booked(self):
+        from lb.sched import report_card
+        j = dict(state="done", mem=1424, peak_mb=928, attempt_log=[
+            {"why": "paused for memory at --mem 400 MB; resuming on emu with 1424 MB"}])
+        c = report_card(j)
+        text = " ".join(c["loud"])
+        self.assertIn("--mem 400 MB was too small", text)
+        self.assertIn("UNDER-BOOKED: used 928 MB, booked 400 MB", text)
+        self.assertEqual(c["next"]["mem"], 1288)
