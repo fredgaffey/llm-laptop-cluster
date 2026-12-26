@@ -720,6 +720,14 @@ class Watcher:
         if self.bench is not None and self.bench.poll() is None:
             self.bench.kill()
         self.keep_awake(False)
+        # Tell the hub this was on purpose (systemctl stop, or shutting down), so it shows
+        # "stopped" instead of "watcher silent" and nobody restarts it by mistake.
+        try:
+            self.post(f"/daily/{self.node}", {"state": "stopped", "available": False,
+                                               "reason": "lb-idle stopped on purpose (systemctl --user stop "
+                                                         "lb-idle); start it to rejoin"}, timeout=5)
+        except Exception:
+            pass
         sys.exit(0)
 
 

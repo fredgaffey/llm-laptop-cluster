@@ -1662,7 +1662,9 @@ class Scheduler:
         for r in self.db().execute("SELECT * FROM daily"):
             d = {"state": r["state"], "available": bool(r["available"]), "reason": r["reason"],
                  "age_s": round(now - r["at"], 1)}
-            if now - r["at"] > DAILY_STALE_S:
+            if r["state"] == "stopped":         # its watcher was stopped on purpose: not a fault
+                d.update(available=False, reason=f"{r['reason']} ({fmt_s(now - r['at'])} ago)")
+            elif now - r["at"] > DAILY_STALE_S:
                 d.update(state="no-report", available=False,
                          reason=f"watcher silent {fmt_s(now - r['at'])} (was {r['state']})")
             try:

@@ -546,6 +546,15 @@ class DailyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.s.set_daily_mode("deb", "reserved", "t", hours=100)
 
+    def test_stopped_watcher_shows_stopped_not_silent(self):
+        self.s.daily_report("deb", {"state": "stopped", "available": False, "reason": "lb-idle stopped on purpose"})
+        self.s.db().execute("UPDATE daily SET at=at-86400 WHERE node='deb'")
+        self.s.db().commit()
+        v = self.s.daily_view()["deb"]
+        self.assertEqual(v["state"], "stopped")
+        self.assertIn("on purpose", v["reason"])
+        self.assertFalse(v["available"])
+
     def test_reserve_a_daily_laptop_that_is_away(self):
         self.s.daily_report("deb", {"state": "idle", "available": True})
         with self.s.lock:
