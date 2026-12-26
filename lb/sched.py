@@ -1201,6 +1201,9 @@ class Scheduler:
                 and a.get("ClientStatus") in ("pending", "running")]
         cached = self.cached()
         out = []
+        # Alive = Nomad hears from it, even when it may not take jobs (leased, maintenance):
+        # else a leased laptop looks DOWN to the alerts (numbat, 26 Dec 2026).
+        self.heard = {n["Name"] for n in raw if n.get("Status") == "ready"}
         for n in raw:
             if n.get("Status") != "ready" or n.get("SchedulingEligibility") != "eligible" or n.get("Drain"):
                 continue
@@ -2271,6 +2274,9 @@ class Scheduler:
         for n in nodes:
             c.execute("INSERT INTO seen(node, role, last_seen) VALUES (?,?,?) ON CONFLICT(node) "
                       "DO UPDATE SET role=excluded.role, last_seen=excluded.last_seen", (n.name, n.role, now))
+        listed = {n.name for n in nodes}
+        for name in getattr(self, "heard", set()) - listed:     # alive but not taking jobs (leased)
+            c.execute("UPDATE seen SET last_seen=? WHERE node=?", (now, name))
         c.commit()
 
     def alerts(self, now: float | None = None) -> list[dict]:

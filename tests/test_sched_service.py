@@ -796,6 +796,23 @@ class GpuTest(DailyTest):
 
 
 class AlertTest(ServiceTest):
+    def test_leased_laptop_that_nomad_hears_is_not_down(self):
+        import time as _t
+        self.s.step()
+        name = self.s.all_nodes[0].name
+        node = next(n for n in self.s.nomad.nodes if n["Name"] == name)
+        node["SchedulingEligibility"] = "ineligible"     # leased: drained, takes no jobs
+        node["Drain"] = True
+        self.s.db().execute("UPDATE seen SET last_seen=? WHERE node=?", (_t.time() - 3 * 86400, name))
+        self.s.db().commit()
+        self.s.step()
+        self.assertNotIn((name, "down"), {(x["node"], x["kind"]) for x in self.s.alerts()})
+        node["Status"] = "down"                           # ...and if it really dies, it is DOWN
+        self.s.db().execute("UPDATE seen SET last_seen=? WHERE node=?", (_t.time() - 600, name))
+        self.s.db().commit()
+        self.s.step()
+        self.assertIn((name, "down"), {(x["node"], x["kind"]) for x in self.s.alerts()})
+
     def test_laptop_down_battery_and_push(self):
         import time as _t
         self.s.step()
