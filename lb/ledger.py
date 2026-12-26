@@ -784,6 +784,40 @@ def send_messages(url: str, token: str, machine: str, since: float) -> int:
     return len(rows)
 
 
+def probe_event(env: dict, claude: str = "claude") -> dict | None:
+    """One tiny Haiku reply; its rate_limit_event carries the plan's 5-hour and weekly use."""
+    os.makedirs(PROBE_DIR, exist_ok=True)
+    p = subprocess.run([claude, "-p", "Reply with one word: ok", "--model", "haiku",
+                        "--output-format", "stream-json", "--verbose"],
+                       cwd=PROBE_DIR, env=dict(env, LB_NO_AGENTHOOK="1"), capture_output=True, text=True, timeout=120)
+    ev = None
+    for line in p.stdout.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") == "rate_limit_event":
+            ev = d
+    return ev
+
+
+def send_reading(url: str, token: str, account: str, ev: dict, tries: int = 3) -> None:
+    """POST a reading to the hub; patient, for slow links (60 s a try)."""
+    import urllib.request
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(f"{url.rstrip('/')}/report", method="POST",
+                                         data=json.dumps({"account": account, "event": ev}).encode(),
+                                         headers={"Content-Type": "application/json", "X-LB-Token": token})
+            urllib.request.urlopen(req, timeout=60).read()
+            return
+        except Exception as e:
+            last = e
+            time.sleep(5 * (i + 1))
+    raise last
+
+
 def reporter(url: str, every: int, token: str) -> None:
     """Probe here (this machine has a Claude login) and send readings to the hub."""
     import urllib.request
@@ -798,7 +832,7 @@ def reporter(url: str, every: int, token: str) -> None:
                 req = urllib.request.Request(f"{url}/tokens", method="POST",
                                              data=json.dumps(dict(t, machine=machine)).encode(),
                                              headers={"Content-Type": "application/json", "X-LB-Token": token})
-                urllib.request.urlopen(req, timeout=10).read()
+                urllib.request.urlopen(req, timeout=60).read()
         except Exception as e:
             print(f"tokens report failed: {e}", flush=True)
         if time.time() - last_minutes > 600:      # message metadata, last 26 h (re-sent: self-healing)
@@ -809,31 +843,16 @@ def reporter(url: str, every: int, token: str) -> None:
                 print(f"messages report failed: {e}", flush=True)
         for a in load_accounts():
             try:
-                with urllib.request.urlopen(f"{url}/usage", timeout=10) as r:
+                with urllib.request.urlopen(f"{url}/usage", timeout=30) as r:
                     acc = (json.loads(r.read()).get("accounts") or {}).get(a["name"]) or {}
                 if acc.get("age_s") is not None and acc["age_s"] < every * 0.9:
                     continue        # another reporter just sent one
             except Exception:
                 pass
             try:
-                os.makedirs(PROBE_DIR, exist_ok=True)
-                env = dict(os.environ, CLAUDE_CONFIG_DIR=os.path.expanduser(a["config_dir"]), LB_NO_AGENTHOOK="1")
-                p = subprocess.run(["claude", "-p", "Reply with one word: ok", "--model", "haiku",
-                                    "--output-format", "stream-json", "--verbose"],
-                                   cwd=PROBE_DIR, env=env, capture_output=True, text=True, timeout=120)
-                ev = None
-                for line in p.stdout.splitlines():
-                    try:
-                        d = json.loads(line)
-                    except ValueError:
-                        continue
-                    if d.get("type") == "rate_limit_event":
-                        ev = d
+                ev = probe_event(dict(os.environ, CLAUDE_CONFIG_DIR=os.path.expanduser(a["config_dir"])))
                 if ev:
-                    req = urllib.request.Request(f"{url}/report", method="POST",
-                                                 data=json.dumps({"account": a["name"], "event": ev}).encode(),
-                                                 headers={"Content-Type": "application/json", "X-LB-Token": token})
-                    urllib.request.urlopen(req, timeout=10).read()
+                    send_reading(url, token, a["name"], ev)
             except Exception as e:
                 print(f"report {a['name']} failed: {e}", flush=True)
         time.sleep(every)

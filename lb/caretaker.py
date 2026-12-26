@@ -91,6 +91,27 @@ def decide(alerts: list[dict], state: dict, usage: dict, now: float, force: bool
     return None
 
 
+FRESH_S = 600     # a reading younger than this came from the Mac or deb: nothing to do
+
+
+def fallback_probe(now: float) -> str:
+    """Keep usage known while the Mac and deb are away: if no reading has reached the
+    ledger for FRESH_S, take one here (one tiny Haiku reply) and send it."""
+    try:
+        a = (get(LEDGER + "/usage").get("accounts") or {}).get("default") or {}
+        if a.get("age_s") is not None and a["age_s"] < FRESH_S:
+            return "fresh"
+        from lb import ledger
+        env = dict(os.environ, CLAUDE_CODE_OAUTH_TOKEN=open("/etc/lb/claude.token").read().strip())
+        ev = ledger.probe_event(env, claude=os.path.expanduser("~/.local/bin/claude"))
+        if not ev:
+            return "probe gave no reading"
+        ledger.send_reading(LEDGER, open(os.path.expanduser("~/.config/lb/ledger.token")).read().strip(), "default", ev)
+        return "probed"
+    except Exception as e:
+        return f"probe failed: {e}"
+
+
 def usage_now() -> dict:
     try:
         a = (get(LEDGER + "/usage").get("accounts") or {}).get("default") or {}
@@ -127,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     now = time.time()
     run_approved()
+    print("usage:", fallback_probe(now), flush=True)
     state = load_state()
     alerts = get(SCHED + "/alerts").get("alerts") or []
     why = decide(alerts, state, usage_now(), now, args.force)

@@ -27,6 +27,13 @@
         owner: lb-ops
         mode: "0600"
       no_log: true
+    - name: The ledger token for lb-ops (sends a usage reading when the Mac and deb are away)
+      ansible.builtin.copy:
+        src: "{{ lookup('env', 'HOME') }}/.config/lb/ledger.token"
+        dest: /var/lib/lb-ops/.config/lb/ledger.token
+        owner: lb-ops
+        mode: "0600"
+      no_log: true
     - name: lb-ops may restart the cluster's own services, nothing else
       ansible.builtin.copy:
         dest: /etc/sudoers.d/lb-ops

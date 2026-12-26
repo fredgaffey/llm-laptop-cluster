@@ -3202,6 +3202,9 @@ def usage_line(u: dict, now: float | None = None, rows: list | None = None) -> s
         left = (w.get("resets_at") or now) - now
         return f"{name} {w['pct']:.0f}% (resets {fmt_s(max(left, 0))})"
     adv = a.get("advice") or {}
+    if (a.get("age_s") or 0) > 3600:     # an old reading says nothing about now: be careful
+        return (f"{part('5h', 'five_hour')} | {part('week', 'seven_day')} | USAGE UNKNOWN: last reading "
+                f"{fmt_s(a['age_s'])} old; no big runs or new agents until it's fresh")
     verdict = ("STOP: no new agents, finish small" if adv.get("stop_now") else
                "OK for new agents" if adv.get("new_agents_ok") else "no new agents; keep work small")
     why = f" ({adv['why']})" if adv.get("why") else ""

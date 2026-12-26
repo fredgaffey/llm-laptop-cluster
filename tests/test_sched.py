@@ -433,3 +433,13 @@ class FiveForecastTest(unittest.TestCase):
         self.assertIn("5h full in 96.7m", usage_line(u, rows=rows))
         rows = [[10000 - 3000, 59.0, 1], [10000 - 100, 60.0, 1]]      # ~1%/h
         self.assertIn("by reset", usage_line(u, rows=rows))
+
+
+class StaleUsageTest(unittest.TestCase):
+    def test_old_reading_is_unknown_not_ok(self):
+        from lb.sched import usage_line
+        u = {"now": 100000, "accounts": {"default": {"five_hour": {"pct": 2.0, "resets_at": 100000},
+             "seven_day": {"pct": 35.0, "resets_at": 300000}, "age_s": 53000, "advice": {"new_agents_ok": True}}}}
+        line = usage_line(u)
+        self.assertIn("USAGE UNKNOWN", line)
+        self.assertNotIn("OK for new agents", line)
