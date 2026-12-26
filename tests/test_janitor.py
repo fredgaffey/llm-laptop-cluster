@@ -59,6 +59,9 @@ def test_critical_takes_keep_marked_too(tmp_path, monkeypatch):
 def test_main_deletes_and_keeps(tmp_path, monkeypatch):
     home = setup(tmp_path, monkeypatch)
     monkeypatch.delenv("LB_SCHED_URL", raising=False)
+    # A fixed, healthy disk: the real one here may be nearly full, which would put the
+    # janitor in "critical" mode (keep-marked items go too) and change what this tests.
+    monkeypatch.setattr(jn, "free_gb", lambda path=None: 400.0)
     jn.main(["--force"])
     assert not os.path.exists(os.path.join(home, "work/push-old"))
     for keep in ("work/push-new", "work/kept", ".cache/uv/archive-v0/newpkg", ".cache/ms-playwright", ".cache/lb/snap/job1"):
