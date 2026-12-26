@@ -546,6 +546,13 @@ class DailyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.s.set_daily_mode("deb", "reserved", "t", hours=100)
 
+    def test_reserve_a_daily_laptop_that_is_away(self):
+        self.s.daily_report("deb", {"state": "idle", "available": True})
+        with self.s.lock:
+            self.s.all_nodes = [n for n in self.s.all_nodes if n.name != "deb"]   # its Nomad client is gone
+        self.assertEqual(self.s.set_daily_mode("deb", "reserved", "t", hours=1)["mode"], "reserved")
+        self.s.set_daily_mode("deb", "auto", "t")
+
     def test_active_user_keeps_jobs_off(self):
         self.s.daily_report("deb", {"state": "active", "available": False, "reason": "user active"})
         jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]

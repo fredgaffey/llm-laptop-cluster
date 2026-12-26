@@ -1596,6 +1596,8 @@ class Scheduler:
                        note: str = "") -> dict:
         with self.lock:
             daily = {n.name for n in self.all_nodes if n.role == "daily"}
+        # ...or one that has reported before and is away now (reserve it before it's back)
+        daily |= {r[0] for r in self.db().execute("SELECT node FROM daily")}
         if node not in daily:
             raise ValueError(f"node must be a daily laptop: {sorted(daily)}")
         if mode not in ("auto", "on", "off", "reserved"):
