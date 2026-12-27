@@ -259,6 +259,9 @@ def add(name, dest, keep, plain):
         for p in safe:
             need(rclone("copyto", KEY, p + ("" if p.endswith(":") else "/") + "offsite-key.txt"), "key copy")
         print("key copied to your own storage" if safe else f"WARNING: the only copy of the key is {KEY}; save it elsewhere")
+    elif os.path.exists(KEY):                   # cloud copies came first: their key belongs here too
+        need(rclone("copyto", KEY, target + ("" if target.endswith(":") else "/") + "offsite-key.txt"), "key copy")
+        print("key copied there")
     conf[name] = {"path": target, "keep": keep, **({"folder": folder} if folder else {}), **({"plain": True} if plain else {})}
     save(CONF, conf)
     print(f"added {name}; first copy: python3 -m lb.offsite run {name}")

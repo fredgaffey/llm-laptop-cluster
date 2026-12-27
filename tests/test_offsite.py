@@ -129,3 +129,10 @@ def test_alerts_after_three_days(home):
     assert offsite.alerts(st, 104 * day)[0]["node"] == "nas"
     (home / "state.json").write_text(json.dumps({"nas": {"done_at": 103 * day}}))
     assert offsite.alerts(st, 104 * day) == []
+
+
+@rclone
+def test_key_reaches_own_storage_added_after_the_cloud(home):
+    offsite.add("od", "OneDrive-Me", 7, False)
+    offsite.add("nas", ":local:" + str(home / "nas"), 7, True)
+    assert (home / "nas/offsite-key.txt").read_text() == (home / "key").read_text()
