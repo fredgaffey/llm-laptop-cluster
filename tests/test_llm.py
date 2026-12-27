@@ -70,6 +70,14 @@ class RunnerTest(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def test_endless_output_is_not_all_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.fake_sudo(d)
+            os.mkdir(os.path.join(d, "work"))
+            code, out = llm_run.box(d, "cat; head -c 30000000 /dev/zero; echo; echo end; exit 3", stdin="start\n")
+            self.assertEqual((code, out[:6], out[-4:]), (3, "start\n", "end\n"))
+            self.assertLess(len(out), 5_000_000)
+
     def test_patch_keeps_bytes_that_are_not_utf8(self):
         with tempfile.TemporaryDirectory() as d:
             self.fake_sudo(d)

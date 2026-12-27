@@ -33,6 +33,7 @@ CANT_RUN_HERE = 75
 SPARE_DISK = 30 * 10**9
 OUT_MAX = 6000          # characters of one tool result shown to the model
 PATCH_MAX = 1_000_000
+KEEP_MAX = 4_000_000    # bytes of one command's output held in memory
 
 BOX = r"""
 set -e
@@ -224,11 +225,21 @@ class Server:
 def box(root: str, cmd: str, stdin: str = "", timeout: int = 120, sub: str = "work",
         errors: str = "replace") -> tuple[int, str]:
     """Run cmd as nobody in <root>/<sub>, with no network, privileges or home folders."""
-    p = subprocess.run(["sudo", "-n", "timeout", "-k", "2", str(timeout), "unshare", "--net", "--mount", "--ipc",
-                        "--uts", "--pid", "--fork", "--kill-child", "--mount-proc",
-                        "bash", "-c", BOX, "box", root, sub, cmd],
-                       input=stdin.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out = p.stdout.decode(errors=errors)
+    with tempfile.TemporaryFile() as given:
+        given.write(stdin.encode())
+        given.seek(0)
+        p = subprocess.Popen(["sudo", "-n", "timeout", "-k", "2", str(timeout), "unshare", "--net", "--mount", "--ipc",
+                              "--uts", "--pid", "--fork", "--kill-child", "--mount-proc",
+                              "bash", "-c", BOX, "box", root, sub, cmd],
+                             stdin=given, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    raw = b""
+    with p.stdout:
+        while b := p.stdout.read(1 << 16):      # keep the start and the end; the model can print forever
+            raw += b
+            if len(raw) > KEEP_MAX:
+                raw = raw[:KEEP_MAX // 2] + raw[-KEEP_MAX // 4:]
+    p.wait()
+    out = raw.decode(errors=errors)
     return p.returncode, out + (f"\n[stopped after {timeout}s]" if p.returncode in (124, 137) else "")
 
 
