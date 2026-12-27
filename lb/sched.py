@@ -1571,14 +1571,18 @@ class Scheduler:
         on (take jobs even while he uses it; its watcher stops pausing them) or off
         (no jobs at all), or reserved (no new jobs; running ones finish; for someone
         working on it over SSH; ends by itself, see reservations()). <state>/daily_mode.json."""
-        try:
-            modes = {k: v for k, v in json.load(open(os.path.join(self.state_dir, "daily_mode.json"))).items()
-                     if v in ("on", "off")}
-        except (OSError, ValueError):
-            modes = {}
+        modes = self._switches()
         for node in self.reservations():
             modes[node] = "reserved"
         return modes
+
+    def _switches(self) -> dict[str, str]:
+        """The saved switches alone, reservations not laid over them."""
+        try:
+            return {k: v for k, v in json.load(open(os.path.join(self.state_dir, "daily_mode.json"))).items()
+                    if v in ("on", "off")}
+        except (OSError, ValueError):
+            return {}
 
     def reservations(self, now: float | None = None) -> dict[str, dict]:
         """Live reservations {node: {by, note, since, until}} (<state>/daily_reserve.json)."""
@@ -1619,7 +1623,7 @@ class Scheduler:
                     "note": res[node]["note"], "running_jobs_finish": True}
         if res.pop(node, None) is not None:
             self._save_reservations(res)
-        modes = {k: v for k, v in self.daily_modes().items() if v != "reserved"}
+        modes = self._switches()
         modes.pop(node, None)
         if mode != "auto":
             modes[node] = mode

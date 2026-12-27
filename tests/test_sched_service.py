@@ -509,6 +509,14 @@ class DailyTest(unittest.TestCase):
         self.assertFalse(view["deb"]["in_pool"])
         self.assertIsNone(view["slow"]["daily"])
 
+    def test_switch_survives_a_reservation_and_a_change_to_another_laptop(self):
+        self.s.step()
+        self.s.set_daily_mode("deb", "off", "t")
+        self.s.set_daily_mode("deb", "reserved", "t", hours=1)
+        self.s.set_daily_mode("freds-macbook-pro", "on", "t")
+        with mock.patch.object(sched.time, "time", return_value=time.time() + 2 * 3600):    # reservation over
+            self.assertEqual(self.s.daily_modes(), {"deb": "off", "freds-macbook-pro": "on"})
+
     def test_switch_off_moves_jobs_away_and_keeps_them_off(self):
         self.s.daily_report("deb", {"state": "idle", "available": True})
         jid = self.s.enqueue({"command": ["x"], "est_s": 100, "daily": True}, "t")["id"]
