@@ -218,13 +218,14 @@ class Server:
                 "tps": round(1000 * s["tokens"] / s["ms"], 1) if s["ms"] else None}
 
 
-def box(root: str, cmd: str, stdin: str = "", timeout: int = 120, sub: str = "work") -> tuple[int, str]:
+def box(root: str, cmd: str, stdin: str = "", timeout: int = 120, sub: str = "work",
+        errors: str = "replace") -> tuple[int, str]:
     """Run cmd as nobody in <root>/<sub>, with no network, privileges or home folders."""
     p = subprocess.run(["sudo", "-n", "timeout", "-k", "2", str(timeout), "unshare", "--net", "--mount", "--ipc",
                         "--uts", "--pid", "--fork", "--kill-child", "--mount-proc",
                         "bash", "-c", BOX, "box", root, sub, cmd],
                        input=stdin.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out = p.stdout.decode(errors="replace")
+    out = p.stdout.decode(errors=errors)
     return p.returncode, out + (f"\n[stopped after {timeout}s]" if p.returncode in (124, 137) else "")
 
 
@@ -297,7 +298,8 @@ def agent(srv: Server, spec: dict, root: str) -> dict:
         status = "out of time"
     except (RuntimeError, OSError) as e:
         status = f"error: {e}"
-    code, patch = box(root, "git diff --no-index --no-color --no-ext-diff --binary orig work", sub="", timeout=60)
+    code, patch = box(root, "git diff --no-index --no-color --no-ext-diff --binary orig work", sub="", timeout=60,
+                      errors="surrogateescape")        # other encodings must come back byte for byte
     if code > 1:
         status, patch = f"error: could not make the patch: {patch[:300]}", ""
     if len(patch) > PATCH_MAX:

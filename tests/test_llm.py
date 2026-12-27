@@ -61,6 +61,34 @@ class ClientTest(unittest.TestCase):
 
 
 class RunnerTest(unittest.TestCase):
+    def fake_sudo(self, d):
+        """`sudo ... box ROOT SUB CMD` runs CMD in ROOT/SUB, without the sandbox."""
+        with open(os.path.join(d, "sudo"), "w") as f:
+            f.write('#!/bin/bash\na=("$@"); n=$#; cd "${a[n-3]}/${a[n-2]}" && exec bash -c "${a[n-1]}"\n')
+        os.chmod(os.path.join(d, "sudo"), 0o755)
+        p = mock.patch.dict(os.environ, PATH=d + ":" + os.environ["PATH"])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_patch_keeps_bytes_that_are_not_utf8(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.fake_sudo(d)
+            for sub, text in (("orig", b"caf\xe9\none\n"), ("work", b"caf\xe9\ntwo\n"), ("mine", b"caf\xe9\none\n")):
+                os.mkdir(os.path.join(d, sub))
+                with open(os.path.join(d, sub, "a.txt"), "wb") as f:
+                    f.write(text)
+            srv = mock.Mock()
+            srv.chat.return_value = ({"content": "done", "finish": "stop"}, 10)
+            res = llm_run.agent(srv, {"prompt": "x", "steps": 1, "ctx": 1000}, d)
+            back = llm.parse(llm_run.MARK + json.dumps(res))
+            with mock.patch("builtins.print"):
+                llm.show({"job": "j", **back}, True, os.path.join(d, "p.patch"))
+            p = subprocess.run(["git", "apply", "-p2", "../p.patch"], cwd=os.path.join(d, "mine"),
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(os.path.join(d, "mine", "a.txt"), "rb") as f:
+                self.assertEqual(f.read(), b"caf\xe9\ntwo\n")
+
     def test_file_tool(self):
         with tempfile.TemporaryDirectory() as d:
             def tool(**a):
