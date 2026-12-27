@@ -123,3 +123,47 @@ class AlertKeyTest(unittest.TestCase):
 
     def test_its_own_waiting_proposal_does_not_wake_it(self):
         self.assertEqual(self.prompts([self.PROP]), [None])
+
+
+class RanRecordTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from unittest import mock
+        from lb import caretaker as C
+        self.C, self.mock = C, mock
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        p = mock.patch.object(C, "STATE", d.name + "/s.json")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_failed_write_keeps_the_old_record(self):
+        self.C.save_state({"ran": {"1:5.0": "exit 0"}})
+
+        def full(obj, f, **kw):
+            f.write('{"ran"')
+            raise OSError(28, "No space left on device")
+        with self.mock.patch.object(self.C.json, "dump", full), self.assertRaises(OSError):
+            self.C.save_state({"ran": {"1:5.0": "exit 0"}, "seen": {}})
+        self.assertEqual(self.C.load_state(), {"ran": {"1:5.0": "exit 0"}})
+
+    def test_a_second_caretaker_does_not_run_the_same_fix(self):
+        C, runs, reply = self.C, [], []
+
+        def fix(*a, **kw):
+            runs.append(a)
+            if len(runs) == 1:          # `--force` by hand while the timer's run is busy: its state is older
+                C.save_state({})
+                reply.append(C.main(["--force"]))
+            return self.mock.Mock(returncode=0, stdout="", stderr="")
+
+        def get(url, token=None, body=None):
+            if url.endswith("/proposals"):
+                return [{"id": 1, "state": "approved", "decided_at": 5.0, "cmds": ["python3 -m lb.sched cancel j"]}]
+            return {}
+        with self.mock.patch.object(C, "get", get), self.mock.patch.object(C, "nomad_token", return_value="t"), \
+                self.mock.patch.object(C.subprocess, "run", fix), \
+                self.mock.patch.object(C, "fallback_probe", return_value="fresh"), \
+                self.mock.patch.object(C, "decide", return_value=None):
+            C.main([])
+        self.assertEqual(len(runs), 1)

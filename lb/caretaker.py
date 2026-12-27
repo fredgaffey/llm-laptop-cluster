@@ -15,6 +15,7 @@ reports on the agent board.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import shlex
 import json
 import os
@@ -76,8 +77,12 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    with open(STATE, "w") as f:
+    # Whole or not at all: a half-written file would forget which fixes already ran.
+    with open(STATE + ".tmp", "w") as f:
         json.dump(state, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(STATE + ".tmp", STATE)
 
 
 def alert_key(a: dict) -> str:
@@ -178,6 +183,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="lb-caretaker")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
+    lock = open(STATE + ".lock", "w")       # held until this process ends
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another caretaker is running; nothing done", flush=True)
+        return 0
     now = time.time()
     run_approved()
     print("usage:", fallback_probe(now), flush=True)
