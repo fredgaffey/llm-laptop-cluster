@@ -88,3 +88,38 @@ class RunApprovedTest(unittest.TestCase):
         self.C.run_approved()
         self.assertEqual(self.run_cmd.call_count, 1)
         self.assertIn("exit 0", self.done[0])
+
+
+class AlertKeyTest(unittest.TestCase):
+    """/alerts entries have node and kind, no key: every alert used to count as the same one."""
+    DOWN = {"node": "koala", "kind": "down", "level": "critical", "text": "koala is DOWN"}
+    DISK = {"node": "emu", "kind": "disk", "level": "warning", "text": "emu disk nearly full"}
+
+    PROP = {"node": "caretaker", "kind": "proposal3", "level": "warning", "text": "ACTION PROPOSED: x"}
+
+    def prompts(self, *rounds):
+        """main() once per list of alerts, a minute apart: what Claude was asked each time (None: not called)."""
+        import io, tempfile
+        from unittest import mock
+        from lb import caretaker as C
+        out, real = [], open
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(C, "STATE", d + "/s.json"),                 mock.patch.object(C, "run_approved"), mock.patch.object(C, "fallback_probe"),                 mock.patch.object(C, "nomad_token", return_value="t"),                 mock.patch("builtins.open", lambda p, *a, **k: io.StringIO("t") if str(p).startswith("/etc/lb")
+                           else real(p, *a, **k)),                 mock.patch.object(C.subprocess, "run") as run, mock.patch.object(C.time, "time") as clock:
+            run.return_value = mock.Mock(returncode=0, stdout="looked", stderr="")
+            C.save_state({"daily": 1e9})
+            for i, alerts in enumerate(rounds):
+                clock.return_value = 1e9 + 60 * i
+                run.reset_mock()
+                with mock.patch.object(C, "get", lambda url, *a: {"alerts": alerts} if url.endswith("/alerts") else {}):
+                    C.main([])
+                out.append(run.call_args[0][0][2] if run.called else None)
+        return out
+
+    def test_a_second_alert_within_the_hour_is_still_new(self):
+        first, same, second = self.prompts([self.DOWN], [self.DOWN], [self.DOWN, self.DISK])
+        self.assertIn("koala is DOWN", first)
+        self.assertIsNone(same)
+        self.assertIn("unhandled alerts: emu disk", second or "")
+
+    def test_its_own_waiting_proposal_does_not_wake_it(self):
+        self.assertEqual(self.prompts([self.PROP]), [None])

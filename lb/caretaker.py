@@ -80,6 +80,10 @@ def save_state(state: dict) -> None:
         json.dump(state, f)
 
 
+def alert_key(a: dict) -> str:
+    return a.get("key") or f"{a.get('node', '?')}:{a.get('kind', '?')}"      # as lb-sched's alert_tick names them
+
+
 def decide(alerts: list[dict], state: dict, usage: dict, now: float, force: bool) -> str | None:
     """Why to call Claude now, or None. Pure: tested."""
     five, week = usage.get("five"), usage.get("week")
@@ -88,7 +92,8 @@ def decide(alerts: list[dict], state: dict, usage: dict, now: float, force: bool
     if force:
         return "Fred asked for a check now."
     seen = state.get("seen", {})
-    new = [a for a in alerts if now - seen.get(a.get("key", ""), 0) > RECHECK_S]
+    # A proposal waiting for Fred is an alert too, but it is ours: nothing to look into.
+    new = [a for a in alerts if a.get("node") != "caretaker" and now - seen.get(alert_key(a), 0) > RECHECK_S]
     if new:
         return "new or unhandled alerts: " + "; ".join(a.get("text", a.get("key", "?")) for a in new)
     if now - state.get("daily", 0) > DAILY_S:
@@ -207,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
             get(SCHED + "/proposals", token, {"text": out.split("PROPOSE:")[0].strip()[-600:] or why, "cmds": cmds})
         except Exception as e:
             print("could not file the proposal:", e)
-    state.setdefault("seen", {}).update({a.get("key", ""): now for a in alerts})
+    state.setdefault("seen", {}).update({alert_key(a): now for a in alerts})
     if "daily" in why or not alerts:
         state["daily"] = now
     save_state(state)
