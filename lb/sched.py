@@ -1399,7 +1399,8 @@ class Scheduler:
             saved = self.save_logs(r["id"], alloc["ID"], attempt)
             out = saved.get("stdout") if "stdout" in saved else self.logs(alloc["ID"], "stdout")
             err = saved.get("stderr") if "stderr" in saved else self.logs(alloc["ID"], "stderr")
-        self.purge(r["nomad_id"])
+        if not ok:          # a success is recorded first: stopped in between, it would be "disappeared" and run again
+            self.purge(r["nomad_id"])
         peaks = [int(x) for x in PEAK_RE.findall(err or "")]
         if peaks:
             self.db().execute("UPDATE jobs SET peak_mb=MAX(COALESCE(peak_mb, 0), ?) WHERE id=?", (max(peaks), r["id"]))
@@ -1424,6 +1425,7 @@ class Scheduler:
             self.update(r["id"], ("dispatched", "running"), state="done", exit_code=code or 0, error=None,
                         started=started, finished=finished, run_s=wall, stdout_tail=out, stderr_tail=err,
                         alloc_id=alloc["ID"] if alloc else r["alloc_id"])
+            self.purge(r["nomad_id"])
             log("done", r["id"], "on", r["node"], f"{wall:.1f}s" if wall is not None else "", "est", est.get("run"))
             return
         tried = sorted(set(json.loads(r["tried"] or "[]")) | {r["node"]})

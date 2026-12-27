@@ -372,6 +372,28 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(r["only"], "fast")              # snapshot is on that laptop
         self.assertNotIn(jid, [k for k, v in self.s._book.items() if v < 3000])   # no learned discount
 
+    def restart(self):
+        with mock.patch.object(sched, "load_speeds", return_value={"fast": 2.0, "slow": 0.5}):
+            self.s = Scheduler(os.path.join(self.tmp.name, "db"), self.nomad)
+
+    def test_restart_while_a_finished_job_is_recorded_does_not_run_it_again(self):
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        self.s.step()
+        nid = self.row(jid)["nomad_id"]
+        self.nomad.start(nid)
+        self.s.step()
+        self.nomad.end(nid)
+        purge = self.nomad.purge
+
+        def killed(job_id):
+            purge(job_id)
+            raise SystemExit("systemctl restart lb-sched")
+        with mock.patch.object(self.nomad, "purge", killed), self.assertRaises(SystemExit):
+            self.s.step()
+        self.restart()
+        self.s.step()
+        self.assertEqual((self.row(jid)["state"], self.row(jid)["attempts"]), ("done", 1))
+
     def _lost_after(self, run_s):
         jid = self.s.enqueue({"command": ["x"], "est_s": 7200}, "t")["id"]
         self.s.step()
