@@ -10,6 +10,16 @@ MAX_PCT=70; HOT_C=85; MIN_AVAIL_MB=3072
 DIR=/var/lib/boinc-client; PREFS=$DIR/global_prefs_override.xml
 log() { [ -t 1 ] && echo "$*"; logger -t lb-boinc-gov "$*"; }
 bc() { (cd "$DIR" && boinccmd "$@") >/dev/null 2>&1; }
+# Ubuntu ships an empty prefs file, so add the setting when it isn't there yet (without
+# this BOINC used every core). Rounded up: BOINC rounds the core count down.
+set_pct() {
+  if grep -q '<max_ncpus_pct>' "$PREFS"; then
+    sed -i "s|<max_ncpus_pct>[^<]*</max_ncpus_pct>|<max_ncpus_pct>$1</max_ncpus_pct>|" "$PREFS"
+  else
+    sed -i "s|</global_preferences>|<max_ncpus_pct>$1</max_ncpus_pct>\n&|" "$PREFS"
+  fi
+  grep -q "<max_ncpus_pct>$1</max_ncpus_pct>" "$PREFS" && bc --read_global_prefs_override
+}
 mkdir -p /run/lb
 cores=$(nproc); cap=$(( cores * MAX_PCT / 100 )); mode=""; pct=""; hot=0
 while sleep 5; do
@@ -22,6 +32,10 @@ while sleep 5; do
   temp=$(( $(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -1) / 1000 ))
   if [ "$temp" -ge "$HOT_C" ]; then hot=1; elif [ "$temp" -le $((HOT_C - 10)) ]; then hot=0; fi
   want=$(( job < cap ? job : cap ))
+  p=$(( (want * 100 + cores - 1) / cores ))
+  if [ "$want" -ge 1 ] && [ "$p" != "$pct" ]; then
+    if set_pct "$p"; then pct=$p; log "limit: $want of $cores cores"; fi
+  fi
   why=""
   [ "$want" -lt 1 ] && why="no filler job from lb-sched"
   [ "$avail" -lt "$MIN_AVAIL_MB" ] && why="low memory ${avail}MB"
@@ -29,11 +43,6 @@ while sleep 5; do
   if [ -n "$why" ]; then
     [ "$mode" != never ] && { bc --set_run_mode never; mode=never; log "paused: $why"; }
   else
-    p=$(( want * 100 / cores ))
-    if [ "$p" != "$pct" ]; then
-      sed -i "s|<max_ncpus_pct>[^<]*</max_ncpus_pct>|<max_ncpus_pct>$p</max_ncpus_pct>|" "$PREFS"
-      bc --read_global_prefs_override; pct=$p
-    fi
     [ "$mode" != auto ] && { bc --set_run_mode auto; mode=auto; log "running on $want of $cores cores"; }
   fi
   bmem=$(ps -u boinc -o rss= 2>/dev/null | awk '{s+=$1} END{printf "%.1f", s/1048576}')

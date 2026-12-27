@@ -10,8 +10,8 @@
 - hosts: "linux:!deb"
   become: true
   vars:
-    boinc_max_pct: "{{ 0 if inventory_hostname == 'emu' else 70 }}"   # emu: runs hot, spare its battery (Fred)
-    boinc_hot_c: "{{ 75 if inventory_hostname == 'emu' else 85 }}"
+    boinc_max_pct: "{{ {'emu': 0, 'possum': 30}.get(inventory_hostname, 70) }}"   # emu: runs hot, spare its battery; possum: hit 95 C+ all day (Fred)
+    boinc_hot_c: "{{ 75 if inventory_hostname in ('emu', 'possum') else 85 }}"
     projects_file: "{{ lookup('env', 'HOME') }}/.config/lb/boinc-projects"
     su_file: "{{ lookup('env', 'HOME') }}/.config/lb/scienceunited"
   tasks:
@@ -128,7 +128,7 @@
       changed_when: false
 
 # The scheduler's filler list: laptop -> most cores BOINC may use there (70% of each;
-# none on emu). Remove a laptop to take BOINC off it; delete the file to stop BOINC.
+# 30% on possum, none on emu). Remove a laptop to take BOINC off it; delete the file to stop BOINC.
 - hosts: wombat
   become: true
   tasks:
@@ -138,4 +138,4 @@
         owner: lb-sched
         content: |
           {"command": ["/usr/local/bin/lb-boinc-run"], "mem": 3072,
-           "nodes": {"wombat": 5, "possum": 9, "dingo": 8, "koala": 8, "numbat": 8}}
+           "nodes": {"wombat": 5, "possum": 4, "dingo": 8, "koala": 8, "numbat": 8}}
