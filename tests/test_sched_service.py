@@ -823,6 +823,32 @@ class BigCommandTest(ServiceTest):
         self.assertEqual(self.s.job_view(r, full=True)["command"][2], f"printf %s {blob} | base64 -d")
 
 
+class DashLoginTest(unittest.TestCase):
+    """Tailscale-User-Login counts only on a connection made by root (tailscaled), read from /proc/net/tcp."""
+
+    def login(self, *rows):
+        import types
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "dash_users.json"), "w") as f:
+                json.dump(["fred@example.com"], f)
+            with open(os.path.join(d, "tcp"), "w") as f:
+                f.write("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n")
+                for i, (state, uid) in enumerate(rows):     # 127.0.0.1:40000 -> 127.0.0.1:7490
+                    f.write(f"   {i}: 0100007F:9C40 0100007F:1D42 {state} 00000000:00000000 00:00000000 00000000  {uid}  0 1\n")
+            h = types.SimpleNamespace(
+                headers={"Tailscale-User-Login": "fred@example.com"}, client_address=("127.0.0.1", 40000),
+                connection=types.SimpleNamespace(getsockname=lambda: ("127.0.0.1", 7490)),
+                server=types.SimpleNamespace(server_address=("127.0.0.1", 7490), sched=types.SimpleNamespace(state_dir=d)))
+            with mock.patch.object(sched, "PROC_TCP", os.path.join(d, "tcp"), create=True):
+                return sched.Handler.tailnet_user(h)
+
+    def test_only_the_tailscale_proxy_may_say_who_is_logged_in(self):
+        self.assertEqual(self.login(("01", 0)), "dash:fred@example.com")
+        self.assertIsNone(self.login(("01", 997)))      # lb-ops or a job with curl -H
+        self.assertIsNone(self.login(("05", 0)))        # closed at once: the kernel then lists it as uid 0
+        self.assertIsNone(self.login())
+
+
 class AlertTest(ServiceTest):
     def test_leased_laptop_that_nomad_hears_is_not_down(self):
         import time as _t

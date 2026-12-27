@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import socket
 import shutil
 import time
 
@@ -2647,6 +2648,23 @@ class Scheduler:
 
 
 # ---------------------------------------------------------------- HTTP API
+PROC_TCP = "/proc/net/tcp"
+
+
+def from_root(client: tuple, server: tuple) -> bool:
+    """Is this local connection's other end a root process (tailscaled)? Only an open one (state 01)
+    counts: a closed socket is listed as uid 0 whoever made it. True where there is no /proc (tests on a Mac)."""
+    def hexed(a):
+        return f"{int.from_bytes(socket.inet_aton(a[0]), sys.byteorder):08X}:{a[1]:04X}"
+    try:
+        with open(PROC_TCP) as f:
+            rows = [line.split() for line in f][1:]
+    except FileNotFoundError:
+        return not sys.platform.startswith("linux")
+    want = [hexed(client), hexed(server), "01"]
+    return any(r[1:4] == want and r[7] == "0" for r in rows if len(r) > 7)
+
+
 class Api(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -2702,6 +2720,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         login = self.headers.get("Tailscale-User-Login", "")
         if not login or self.client_address[0] not in (self.server.server_address[0], "127.0.0.1"):
             return None
+        if not from_root(self.client_address, self.connection.getsockname()):
+            return None                 # a job or the caretaker on this laptop writing the header itself
         try:
             allowed = json.load(open(os.path.join(self.server.sched.state_dir, "dash_users.json")))
         except (OSError, ValueError):
