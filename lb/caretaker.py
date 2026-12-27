@@ -75,6 +75,11 @@ def load_state() -> dict:
         return {}
 
 
+def save_state(state: dict) -> None:
+    with open(STATE, "w") as f:
+        json.dump(state, f)
+
+
 def decide(alerts: list[dict], state: dict, usage: dict, now: float, force: bool) -> str | None:
     """Why to call Claude now, or None. Pure: tested."""
     five, week = usage.get("five"), usage.get("week")
@@ -120,14 +125,37 @@ def usage_now() -> dict:
         return {"five": None, "week": None}
 
 
+def report_done(pid: int, token: str, result: str, tries: int = 30, wait_s: float = 2.0) -> bool:
+    """Record a fix's result. The fix may have restarted lb-sched itself, so keep trying while it starts."""
+    for i in range(tries):
+        try:
+            get(SCHED + f"/proposals/{pid}/done", token, {"result": result})
+            return True
+        except Exception as e:
+            err = e
+            if i < tries - 1:
+                time.sleep(wait_s)
+    print(f"could not record proposal {pid} as done: {err}", flush=True)
+    return False
+
+
 def run_approved() -> None:
-    """Fixes Fred approved on the dashboard: run them (safe list only) and record the result."""
+    """Fixes Fred approved on the dashboard: run each once (safe list only) and record the result.
+    What ran is kept in STATE first, so a lost report is sent again, never the fix run again."""
     try:
         token = nomad_token()
         todo = [p for p in get(SCHED + "/proposals", token) if p.get("state") == "approved"]
     except Exception:
         return
+    state = load_state()
+    ran = state.setdefault("ran", {})
     for p in todo:
+        key = f"{p['id']}:{p.get('decided_at')}"
+        if key in ran:
+            report_done(p["id"], token, ran[key])
+            continue
+        ran[key] = "started, but the caretaker stopped before it had a result"
+        save_state(state)
         res = []
         for c in p.get("cmds") or []:
             if not PR.safe(c):
@@ -136,10 +164,9 @@ def run_approved() -> None:
             r = subprocess.run(shlex.split(c), capture_output=True, text=True, timeout=300, cwd="/opt/lb",
                                env=dict(os.environ, LB_SCHED=SCHED, LB_NO_SKILL_CHECK="1"))
             res.append(f"$ {c}\nexit {r.returncode}\n{(r.stdout + r.stderr).strip()[-800:]}")
-        try:
-            get(SCHED + f"/proposals/{p['id']}/done", token, {"result": "\n".join(res)})
-        except Exception:
-            pass
+        ran[key] = "\n".join(res)
+        save_state(state)
+        report_done(p["id"], token, ran[key])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -183,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
     state.setdefault("seen", {}).update({a.get("key", ""): now for a in alerts})
     if "daily" in why or not alerts:
         state["daily"] = now
-    json.dump(state, open(STATE, "w"))
+    save_state(state)
     try:
         get(SCHED + "/agents/beat", token, {**beat, "state": "idle", "summary": out[-1500:],
                                             "chat": [{"role": "user", "text": why},
