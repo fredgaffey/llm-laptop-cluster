@@ -136,3 +136,16 @@ def test_key_reaches_own_storage_added_after_the_cloud(home):
     offsite.add("od", "OneDrive-Me", 7, False)
     offsite.add("nas", ":local:" + str(home / "nas"), 7, True)
     assert (home / "nas/offsite-key.txt").read_text() == (home / "key").read_text()
+
+
+@rclone
+def test_onedrive_set_with_a_vanished_file_is_sent_again(home, monkeypatch):
+    offsite.add("od", "OneDrive-Me", 7, False)
+    says(home, 0)
+    assert offsite.run() == 0
+    gone = home / f"Cloud/OneDrive-Me/lb-backups/sched-{S1}.db.gz.bin"
+    gone.unlink()
+    t = offsite.time.time() + 700
+    monkeypatch.setattr(offsite.time, "time", lambda: t)
+    assert offsite.run() == 1 and "done" not in state(home, "od")
+    assert offsite.run() == 0 and gone.exists()

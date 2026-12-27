@@ -149,15 +149,19 @@ def stamp_of(files):
     return re.search(r"\d{8}-\d{4}", files[0])[0]
 
 
-def uploaded(dest, stamp, sent_at, now):
+class Gone(RuntimeError):
+    """A copy is no longer where it was put: send it again."""
+
+
+def uploaded(dest, stamp, sent_at, now, count=1):
     """For a OneDrive folder: has this set reached the cloud? Raises if OneDrive refused it.
     Not asked for the first 10 minutes: until OneDrive has tried, it can say "uploaded" about a file it hasn't sent."""
     if now - sent_at < 600:
         return False
     d = CLOUD + dest["folder"] + "/lb-backups"
     files = [os.path.join(d, f) for f in os.listdir(d) if stamp in f]
-    if not files:
-        raise RuntimeError("the copy is gone from the OneDrive folder")
+    if len(files) < count:
+        raise Gone(f"the copy is gone from the OneDrive folder ({len(files)} of {count} files left)")
     r = subprocess.run([UPLOADED, *files], capture_output=True, text=True, timeout=60)
     if r.returncode == 2:
         raise RuntimeError(f"OneDrive refused the upload; is the account full? ({r.stdout.strip()[:120]})")
@@ -195,15 +199,17 @@ def run(only=None):
                     if lost:
                         raise RuntimeError(lost)
                     send(dests[n], stage)
-                    s.update(sent=stamp, sent_at=time.time())
+                    s.update(sent=stamp, sent_at=time.time(), files=len(files))
                     log(f"{n}: {stamp} copied and read back")
-                if s.get("done") != stamp and (not dests[n].get("folder") or uploaded(dests[n], stamp, s["sent_at"], time.time())):
+                if s.get("done") != stamp and (not dests[n].get("folder") or uploaded(dests[n], stamp, s["sent_at"], time.time(), s.get("files", 1))):
                     s.update(done=stamp, done_at=time.time())
                     log(f"{n}: {stamp} safe")
                 s.pop("error", None)
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
                 bad += 1
                 s["error"] = str(e)[:300]
+                if isinstance(e, Gone):
+                    s.pop("sent", None)
                 log(f"{n}: {s['error']}")
             save(STATE, st)
     return 1 if bad else 0
