@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import functools
 import glob
+import ipaddress
 import json
 import math
 import os
@@ -410,6 +412,7 @@ import hashlib                  # noqa: E402
 import http.server              # noqa: E402
 import secrets                  # noqa: E402
 import sqlite3                  # noqa: E402
+import subprocess               # noqa: E402
 import sys                      # noqa: E402
 import threading                # noqa: E402
 import urllib.error             # noqa: E402
@@ -2665,6 +2668,27 @@ def from_root(client: tuple, server: tuple) -> bool:
     return any(r[1:4] == want and r[7] == "0" for r in rows if len(r) > 7)
 
 
+@functools.lru_cache(maxsize=256)
+def tailnet_ips(ip: str) -> frozenset[str]:
+    """Every tailnet address of the machine that has this one (a laptop's IPv6 address isn't in Nomad)."""
+    p = subprocess.run(["tailscale", "whois", "--json", ip], capture_output=True, text=True, timeout=10, check=True)
+    return frozenset(a.split("/")[0] for a in json.loads(p.stdout)["Node"]["Addresses"])
+
+
+def from_cluster(sched: Scheduler, ip: str) -> bool:
+    """Did the proxy get this request from a cluster laptop? They are all signed in to Tailscale as Fred, so a
+    job's (or the caretaker's) curl https://wombat.<tailnet> carries his login. True too when it can't be told."""
+    try:
+        ipaddress.ip_address(ip)
+        ips = {ip} if ip.startswith("100.") else tailnet_ips(ip)
+        daily = {r[0] for r in sched.db().execute("SELECT node FROM seen WHERE role='daily'")}
+        nodes = list(sched.raw_nodes)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+        return True
+    return not nodes or not any("." in a for a in ips) or \
+        any(n.get("Address") in ips and n["Name"] not in daily for n in nodes)
+
+
 class Api(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -2722,6 +2746,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         if not from_root(self.client_address, self.connection.getsockname()):
             return None                 # a job or the caretaker on this laptop writing the header itself
+        if from_cluster(self.server.sched, self.headers.get("X-Forwarded-For", "")):
+            return None                 # ... or going through the proxy, which vouches for them as Fred
         try:
             allowed = json.load(open(os.path.join(self.server.sched.state_dir, "dash_users.json")))
         except (OSError, ValueError):

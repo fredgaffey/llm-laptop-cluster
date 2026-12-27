@@ -826,8 +826,11 @@ class BigCommandTest(ServiceTest):
 class DashLoginTest(unittest.TestCase):
     """Tailscale-User-Login counts only on a connection made by root (tailscaled), read from /proc/net/tcp."""
 
-    def login(self, *rows):
+    def login(self, *rows, via="100.70.0.1", whois=None):
         import types
+        nodes = [{"Name": "wombat", "Address": "100.79.0.1"}, {"Name": "emu", "Address": "100.79.0.2"},
+                 {"Name": "deb", "Address": "100.79.0.3"}]
+        db = types.SimpleNamespace(execute=lambda q: [("wombat",), ("emu",)] if "!=" in q else [("deb",)])
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "dash_users.json"), "w") as f:
                 json.dump(["fred@example.com"], f)
@@ -836,10 +839,13 @@ class DashLoginTest(unittest.TestCase):
                 for i, (state, uid) in enumerate(rows):     # 127.0.0.1:40000 -> 127.0.0.1:7490
                     f.write(f"   {i}: 0100007F:9C40 0100007F:1D42 {state} 00000000:00000000 00:00000000 00000000  {uid}  0 1\n")
             h = types.SimpleNamespace(
-                headers={"Tailscale-User-Login": "fred@example.com"}, client_address=("127.0.0.1", 40000),
+                headers={"Tailscale-User-Login": "fred@example.com", **({"X-Forwarded-For": via} if via else {})},
+                client_address=("127.0.0.1", 40000),
                 connection=types.SimpleNamespace(getsockname=lambda: ("127.0.0.1", 7490)),
-                server=types.SimpleNamespace(server_address=("127.0.0.1", 7490), sched=types.SimpleNamespace(state_dir=d)))
-            with mock.patch.object(sched, "PROC_TCP", os.path.join(d, "tcp"), create=True):
+                server=types.SimpleNamespace(server_address=("127.0.0.1", 7490), sched=types.SimpleNamespace(
+                    state_dir=d, raw_nodes=nodes, db=lambda: db)))
+            with mock.patch.object(sched, "PROC_TCP", os.path.join(d, "tcp"), create=True), \
+                    mock.patch.object(sched, "tailnet_ips", lambda ip: whois or {ip}, create=True):
                 return sched.Handler.tailnet_user(h)
 
     def test_only_the_tailscale_proxy_may_say_who_is_logged_in(self):
@@ -847,6 +853,16 @@ class DashLoginTest(unittest.TestCase):
         self.assertIsNone(self.login(("01", 997)))      # lb-ops or a job with curl -H
         self.assertIsNone(self.login(("05", 0)))        # closed at once: the kernel then lists it as uid 0
         self.assertIsNone(self.login())
+
+    def test_a_request_through_the_proxy_from_a_cluster_laptop_is_not_fred(self):
+        root = ("01", 0)        # every laptop is signed in as Fred, so the proxy vouches for their jobs too
+        self.assertEqual(self.login(root, via="100.79.0.3"), "dash:fred@example.com")     # deb: his own laptop
+        self.assertIsNone(self.login(root, via="100.79.0.1"))       # the caretaker: curl https://wombat...
+        self.assertIsNone(self.login(root, via="100.79.0.2"))       # a job on emu
+        self.assertIsNone(self.login(root, via="fd7a::2", whois={"fd7a::2", "100.79.0.2"}))      # the same, IPv6
+        self.assertEqual(self.login(root, via="fd7a::9", whois={"fd7a::9", "100.70.0.1"}), "dash:fred@example.com")
+        self.assertIsNone(self.login(root, via="fd7a::9", whois={"fd7a::9"}))       # can't tell whose it is
+        self.assertIsNone(self.login(root, via=None))
 
 
 class AlertTest(ServiceTest):
