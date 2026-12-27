@@ -26,7 +26,9 @@ UNREACHABLE_S = 10 * 60      # the scheduler itself silent this long is an alert
 
 
 def notify(title: str, text: str, sound: str = "Sosumi") -> None:
-    script = f"display notification {json.dumps(text)} with title {json.dumps(title)} sound name {json.dumps(sound)}"
+    # AppleScript has no \\uXXXX: any escaped character is a syntax error and nothing is shown.
+    text, title, sound = (json.dumps(s, ensure_ascii=False) for s in (text, title, sound))
+    script = f"display notification {text} with title {title} sound name {sound}"
     subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
 
 
@@ -60,7 +62,11 @@ def check(st: dict, now: float) -> dict:
                    "Is wombat on? Is Tailscale on?")
         st.setdefault("last_ok", now)
         return st
-    alerts += offsite.alerts(st, now)       # NAS and OneDrive copies of the cluster databases
+    try:
+        alerts += offsite.alerts(st, now)   # NAS and OneDrive copies of the cluster databases
+    except Exception as e:                  # never let it silence the laptops' alerts
+        alerts.append({"node": "offsite", "kind": "backup", "level": "warning",
+                       "text": f"Can't check the off-site backups: {type(e).__name__}: {e}"[:300]})
     cur = {f"{a['node']}:{a['kind']}": a for a in alerts}
     for k, a in cur.items():
         last = open_.get(k)
