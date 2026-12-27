@@ -105,9 +105,20 @@ def test_signed_out_account_is_not_recreated_and_others_still_run(home):
 def test_damaged_database_is_never_sent(home):
     (home / f"src/sched-{S1}.db").write_bytes(b"SQLite format 3\0" + b"x" * 5000)
     offsite.add("nas", ":local:" + str(home / "nas"), 7, True)
-    with pytest.raises((RuntimeError, sqlite3.DatabaseError)):
-        offsite.run()
+    assert offsite.run() == 1
+    assert state(home, "nas")["error"]          # `status` and the alert say why
     assert not (home / "nas").exists()
+
+
+@rclone
+def test_empty_database_is_never_sent(home):
+    db = home / f"src/ledger-{S1}.db"           # what backup.yml makes when ledger.sqlite is missing
+    db.unlink()
+    subprocess.run(["sqlite3", str(home / "missing.sqlite"), f".backup {db}"], check=True)
+    assert db.exists()
+    offsite.add("nas", ":local:" + str(home / "nas"), 7, True)
+    assert offsite.run() == 1
+    assert "empty" in state(home, "nas")["error"] and "done" not in state(home, "nas")
 
 
 def test_alerts_after_three_days(home):

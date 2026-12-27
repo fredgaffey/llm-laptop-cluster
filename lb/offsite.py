@@ -112,6 +112,8 @@ def fetch(host, path, files, stage):
                 t.flush()
                 db = sqlite3.connect(f"file:{t.name}?mode=ro&immutable=1", uri=True)
                 ok = db.execute("pragma quick_check").fetchone()[0]
+                if ok == "ok" and not db.execute("select count(*) from sqlite_master").fetchone()[0]:
+                    ok = "empty, no tables"
                 db.close()
             if ok != "ok":
                 raise RuntimeError(f"{f} is damaged: {ok}")
@@ -180,12 +182,18 @@ def run(only=None):
     names = [n for n in dests if not only or n == only]
     todo = [n for n in names if st.get(n, {}).get("sent") != stamp]
     with tempfile.TemporaryDirectory(prefix="lb-offsite-") as stage:
+        lost = None
         if todo:
-            fetch(host, path, files, stage)
+            try:
+                fetch(host, path, files, stage)
+            except (RuntimeError, OSError, EOFError, sqlite3.Error, subprocess.TimeoutExpired) as e:
+                lost = f"nothing to copy: {e}"
         for n in names:
             s = st.setdefault(n, {})
             try:
                 if n in todo:
+                    if lost:
+                        raise RuntimeError(lost)
                     send(dests[n], stage)
                     s.update(sent=stamp, sent_at=time.time())
                     log(f"{n}: {stamp} copied and read back")
