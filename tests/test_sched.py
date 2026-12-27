@@ -455,3 +455,19 @@ class GrownCardTest(unittest.TestCase):
         self.assertIn("--mem 400 MB was too small", text)
         self.assertIn("UNDER-BOOKED: used 928 MB, booked 400 MB", text)
         self.assertEqual(c["next"]["mem"], 1288)
+
+
+class GroupWaitTest(unittest.TestCase):
+    def test_job_moved_to_another_group_does_not_hang_the_wait(self):
+        import argparse
+        from unittest import mock
+        from lb import sched
+        lists = [[{"id": "a", "state": "queued"}], []]      # then `lb.sched edit a --group other`
+
+        def api(method, path, *a):
+            if path.startswith("/jobs?"):
+                return lists.pop(0) if len(lists) > 1 else lists[0]
+            return {"id": "a", "state": "done", "exit_code": 0}
+        args = argparse.Namespace(id=[], group="g", timeout=0.01, json=True, stderr=False)
+        with mock.patch.object(sched, "api", api), mock.patch.object(sched.time, "sleep"), mock.patch("builtins.print"):
+            self.assertEqual(sched.cmd_wait(args), 0)

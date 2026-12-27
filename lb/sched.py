@@ -3336,12 +3336,12 @@ def cmd_wait(args) -> int:
     pending = set(ids)
     while pending:
         # A group: one small list tells which jobs ended; full records only for those.
-        ended = None
+        going: set[str] = set()
         if args.group:
-            ended = {j["id"] for j in api("GET", "/jobs?" + urllib.parse.urlencode(
-                {"group": args.group, "state": "all", "limit": "5000"})) if j["state"] in FINAL}
+            going = {j["id"] for j in api("GET", "/jobs?" + urllib.parse.urlencode(
+                {"group": args.group, "state": "all", "limit": "5000"})) if j["state"] not in FINAL}
         for job_id in sorted(pending):
-            if ended is not None and job_id not in ended and job_id not in args.id:
+            if job_id in going:         # not listed (moved to another group): ask for it by id
                 continue
             j = api("GET", f"/jobs/{job_id}")
             if j["state"] not in FINAL:
