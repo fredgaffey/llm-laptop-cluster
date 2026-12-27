@@ -2305,6 +2305,10 @@ class Scheduler:
                                     "charger; hold power 10 s if frozen."})
         with self.lock:
             roles = {n.name: n.role for n in self.all_nodes}
+        # Leased or drained: not in all_nodes, but still on, so its charger and heat matter.
+        for r in self.db().execute("SELECT node, role FROM seen").fetchall():
+            if r["node"] in getattr(self, "heard", set()) and r["node"] not in in_maint:
+                roles.setdefault(r["node"], r["role"])
         for name, hw in sorted(self.hw.items()):
             if roles.get(name) == "daily" or name not in roles or now - hw.get("at", 0) > 600:
                 continue
@@ -2531,7 +2535,7 @@ class Scheduler:
         """A laptop's own report (load, temperature, battery, charger). Unauthenticated
         (laptops hold no tokens), so: known node names only, numbers only."""
         with self.lock:
-            known = {n.name for n in self.all_nodes}
+            known = {n.name for n in self.all_nodes} | getattr(self, "heard", set())
         if node not in known:
             raise LookupError("unknown laptop")
         rec = {}

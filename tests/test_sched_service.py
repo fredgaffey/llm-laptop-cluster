@@ -841,6 +841,17 @@ class AlertTest(ServiceTest):
         self.s.step()
         self.assertIn((name, "down"), {(x["node"], x["kind"]) for x in self.s.alerts()})
 
+    def test_leased_laptop_on_battery_still_alerts(self):
+        self.s.step()
+        name = self.s.all_nodes[0].name
+        node = next(n for n in self.s.nomad.nodes if n["Name"] == name)
+        node["SchedulingEligibility"] = "ineligible"     # leased
+        self.s.step()
+        self.s.put_hw(name, {"on_ac": False, "battery": 12})
+        self.assertIn((name, "battery"), {(x["node"], x["kind"]) for x in self.s.alerts()})
+        with mock.patch.object(self.s, "maint_nodes", return_value={name}):     # someone is working on it
+            self.assertEqual(self.s.alerts(), [])
+
     def test_laptop_down_battery_and_push(self):
         import time as _t
         self.s.step()
