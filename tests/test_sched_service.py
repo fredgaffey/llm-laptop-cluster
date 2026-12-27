@@ -135,8 +135,8 @@ class HelpersTest(unittest.TestCase):
 class ServiceTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        # The fake allocations "started" at a fixed 2026 time: don't let the default time limit fire.
-        patch = mock.patch.object(sched, "TIMEOUT_MIN_S", 6 * 86400)
+        # The fake allocations "started" at a fixed 2026 time: never let the default time limit fire.
+        patch = mock.patch.object(sched, "TIMEOUT_MIN_S", 100 * 365 * 86400)
         patch.start()
         self.addCleanup(patch.stop)
         self.nomad = FakeNomad([nomad_node("fast", 4, 4000, 8000), nomad_node("slow", 4, 4000, 8000)])
@@ -471,8 +471,8 @@ class DailyTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        # The fake allocations "started" at a fixed 2026 time: don't let the default time limit fire.
-        patch = mock.patch.object(sched, "TIMEOUT_MIN_S", 6 * 86400)
+        # The fake allocations "started" at a fixed 2026 time: never let the default time limit fire.
+        patch = mock.patch.object(sched, "TIMEOUT_MIN_S", 100 * 365 * 86400)
         patch.start()
         self.addCleanup(patch.stop)
         deb = nomad_node("deb", 8, 8000, 16000)
