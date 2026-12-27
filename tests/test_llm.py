@@ -101,6 +101,16 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual((code, "2 times" in out), (1, True))
             self.assertEqual(tool(op="read", path="s/a.txt", start=2)[1], "two\ntwo\n")
 
+    def test_edit_keeps_crlf(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.txt")
+            with open(path, "wb") as f:
+                f.write(b"one\r\ntwo\r\nthree\r\n")
+            subprocess.run(["python3", "-I", "-c", llm_run.FILE_TOOL], check=True, capture_output=True, text=True, cwd=d,
+                           input=json.dumps({"op": "edit", "path": "a.txt", "old": "one\ntwo", "new": "1\n2"}))
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"1\r\n2\r\nthree\r\n")
+
     def test_bad_tool_calls_become_messages_not_crashes(self):
         with mock.patch.object(llm_run, "box", side_effect=AssertionError("must not run")):
             for name, raw in (("rm", "{}"), ("bash", "{"), ("bash", "{}"), ("bash", "[]"), ("write_file", '{"path": "a"}')):

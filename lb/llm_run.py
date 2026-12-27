@@ -64,14 +64,17 @@ else:
     if a["op"] == "write":
         new = a["content"]
     else:
-        s = open(p).read()
+        s = open(p, newline="").read()
+        if "\r\n" in s and s.count("\n") == s.count("\r\n"):      # the model is shown, and writes, plain \n
+            for k in ("old", "new"):
+                a[k] = a[k].replace("\r\n", "\n").replace("\n", "\r\n")
         n = s.count(a["old"]) if a["old"] else 0
         if n != 1:
             sys.exit(f"error: old text found {n} times in {p}, it must be there exactly once")
         new = s.replace(a["old"], a["new"])
     if os.path.dirname(p):
         os.makedirs(os.path.dirname(p), exist_ok=True)
-    open(p, "w").write(new)
+    open(p, "w", newline="").write(new)
     print("ok")
 """
 
