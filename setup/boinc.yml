@@ -11,7 +11,7 @@
   become: true
   vars:
     boinc_max_pct: "{{ {'emu': 0, 'possum': 30}.get(inventory_hostname, 70) }}"   # emu: runs hot, spare its battery; possum: hit 95 C+ all day (Fred)
-    boinc_hot_c: "{{ 75 if inventory_hostname in ('emu', 'possum') else 85 }}"
+    boinc_hot_c: "{{ {'emu': 75, 'possum': 60}.get(inventory_hostname, 85) }}"
     projects_file: "{{ lookup('env', 'HOME') }}/.config/lb/boinc-projects"
     su_file: "{{ lookup('env', 'HOME') }}/.config/lb/scienceunited"
   tasks:
@@ -125,6 +125,19 @@
         content: "w /sys/devices/system/cpu/cpufreq/boost - - - - 0\n"
     - name: Apply now
       ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/lb-emu-noboost.conf
+      changed_when: false
+
+# possum: no turbo boost either, for lb jobs too (Fred, 28 Dec 2026: keep it near 60 C).
+# Measured: all 14 cores busy level out at 60-62 C; with turbo it hit 95 C and more.
+- hosts: possum
+  become: true
+  tasks:
+    - name: No turbo boost on possum
+      ansible.builtin.copy:
+        dest: /etc/tmpfiles.d/lb-possum-noturbo.conf
+        content: "w /sys/devices/system/cpu/intel_pstate/no_turbo - - - - 1\n"
+    - name: Apply now
+      ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/lb-possum-noturbo.conf
       changed_when: false
 
 # The scheduler's filler list: laptop -> most cores BOINC may use there (70% of each;
