@@ -171,8 +171,12 @@ def run_approved() -> None:
             if not PR.safe(c):
                 res.append(f"$ {c}\nrefused: not on the safe list")
                 continue
-            r = subprocess.run(shlex.split(c), capture_output=True, text=True, timeout=300, cwd="/opt/lb",
-                               env=dict(os.environ, LB_SCHED=SCHED, LB_NO_SKILL_CHECK="1"))
+            try:
+                r = subprocess.run(shlex.split(c), capture_output=True, text=True, timeout=300, cwd="/opt/lb",
+                                   env=dict(os.environ, LB_SCHED=SCHED, LB_NO_SKILL_CHECK="1"))
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                res.append(f"$ {c}\nfailed: {e}")
+                continue
             res.append(f"$ {c}\nexit {r.returncode}\n{(r.stdout + r.stderr).strip()[-800:]}")
         ran[key] = "\n".join(res)
         save_state(state)
@@ -212,9 +216,12 @@ def main(argv: list[str] | None = None) -> int:
               ["Bash(curl:*)", "Bash(journalctl:*)", "Bash(systemctl status:*)", "Read"]
     env = dict(os.environ, CLAUDE_CODE_OAUTH_TOKEN=open("/etc/lb/claude.token").read().strip(),
                LB_NO_AGENTHOOK="1", LB_SCHED=SCHED, LB_NO_SKILL_CHECK="1")
-    p = subprocess.run([os.path.expanduser("~/.local/bin/claude"), "-p", prompt, "--model", "sonnet",
-                        "--max-turns", "25", "--allowedTools", *allowed],
-                       env=env, capture_output=True, text=True, timeout=1800, cwd="/opt/lb")
+    cmd = [os.path.expanduser("~/.local/bin/claude"), "-p", prompt, "--model", "sonnet",
+           "--max-turns", "25", "--allowedTools", *allowed]
+    try:
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1800, cwd="/opt/lb")
+    except subprocess.TimeoutExpired:       # counts as looked at, else it starts again every 10 minutes
+        p = subprocess.CompletedProcess(cmd, 1, "", "the check timed out after 30 minutes")
     out = (p.stdout or p.stderr or "").strip()
     print(out[-4000:])
     cmds = PR.parse(out)

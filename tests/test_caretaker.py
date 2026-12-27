@@ -81,6 +81,27 @@ class RunApprovedTest(unittest.TestCase):
         self.assertEqual(len(self.done), 1)
         self.assertIn("exit 0", self.done[0])
 
+    def test_a_hanging_fix_is_reported_and_the_check_goes_on(self):
+        self.run_cmd.side_effect = self.C.subprocess.TimeoutExpired("systemctl", 300)
+        self.C.run_approved()
+        self.assertIn("300", self.done[0])
+        self.assertNotIn("caretaker stopped", self.done[0])
+
+    def test_a_claude_timeout_counts_as_looked_at(self):
+        from unittest import mock
+        self.run_cmd.side_effect = self.C.subprocess.TimeoutExpired("claude", 1800)
+        alert = {"node": "emu", "kind": "disk", "text": "emu disk"}
+        with mock.patch.object(self.C, "get", lambda url, *a: {"alerts": [alert]} if url.endswith("/alerts") else {}), \
+                mock.patch.object(self.C, "run_approved"), mock.patch.object(self.C, "fallback_probe"), \
+                mock.patch("builtins.open", self.token_open(open)):
+            self.assertEqual(self.C.main([]), 1)
+        self.assertIn("emu:disk", self.C.load_state()["seen"])
+
+    @staticmethod
+    def token_open(real):
+        import io
+        return lambda p, *a, **kw: io.StringIO("tok") if p == "/etc/lb/claude.token" else real(p, *a, **kw)
+
     def test_lost_report_is_resent_without_running_the_fix_again(self):
         self.down = 30
         self.C.run_approved()
