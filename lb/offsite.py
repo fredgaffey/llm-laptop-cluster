@@ -112,6 +112,8 @@ def fetch(host, path, files, stage):
                 t.flush()
                 db = sqlite3.connect(f"file:{t.name}?mode=ro&immutable=1", uri=True)
                 ok = db.execute("pragma quick_check").fetchone()[0]
+                if ok == "ok" and not db.execute("select count(*) from sqlite_master").fetchone()[0]:
+                    ok = "empty, no tables"
                 db.close()
             if ok != "ok":
                 raise RuntimeError(f"{f} is damaged: {ok}")
@@ -147,15 +149,19 @@ def stamp_of(files):
     return re.search(r"\d{8}-\d{4}", files[0])[0]
 
 
-def uploaded(dest, stamp, sent_at, now):
+class Gone(RuntimeError):
+    """A copy is no longer where it was put: send it again."""
+
+
+def uploaded(dest, stamp, sent_at, now, count=1):
     """For a OneDrive folder: has this set reached the cloud? Raises if OneDrive refused it.
     Not asked for the first 10 minutes: until OneDrive has tried, it can say "uploaded" about a file it hasn't sent."""
     if now - sent_at < 600:
         return False
     d = CLOUD + dest["folder"] + "/lb-backups"
     files = [os.path.join(d, f) for f in os.listdir(d) if stamp in f]
-    if not files:
-        raise RuntimeError("the copy is gone from the OneDrive folder")
+    if len(files) < count:
+        raise Gone(f"the copy is gone from the OneDrive folder ({len(files)} of {count} files left)")
     r = subprocess.run([UPLOADED, *files], capture_output=True, text=True, timeout=60)
     if r.returncode == 2:
         raise RuntimeError(f"OneDrive refused the upload; is the account full? ({r.stdout.strip()[:120]})")
@@ -180,22 +186,30 @@ def run(only=None):
     names = [n for n in dests if not only or n == only]
     todo = [n for n in names if st.get(n, {}).get("sent") != stamp]
     with tempfile.TemporaryDirectory(prefix="lb-offsite-") as stage:
+        lost = None
         if todo:
-            fetch(host, path, files, stage)
+            try:
+                fetch(host, path, files, stage)
+            except (RuntimeError, OSError, EOFError, sqlite3.Error, subprocess.TimeoutExpired) as e:
+                lost = f"nothing to copy: {e}"
         for n in names:
             s = st.setdefault(n, {})
             try:
                 if n in todo:
+                    if lost:
+                        raise RuntimeError(lost)
                     send(dests[n], stage)
-                    s.update(sent=stamp, sent_at=time.time())
+                    s.update(sent=stamp, sent_at=time.time(), files=len(files))
                     log(f"{n}: {stamp} copied and read back")
-                if s.get("done") != stamp and (not dests[n].get("folder") or uploaded(dests[n], stamp, s["sent_at"], time.time())):
+                if s.get("done") != stamp and (not dests[n].get("folder") or uploaded(dests[n], stamp, s["sent_at"], time.time(), s.get("files", 1))):
                     s.update(done=stamp, done_at=time.time())
                     log(f"{n}: {stamp} safe")
                 s.pop("error", None)
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
                 bad += 1
                 s["error"] = str(e)[:300]
+                if isinstance(e, Gone):
+                    s.pop("sent", None)
                 log(f"{n}: {s['error']}")
             save(STATE, st)
     return 1 if bad else 0
@@ -251,6 +265,9 @@ def add(name, dest, keep, plain):
         for p in safe:
             need(rclone("copyto", KEY, p + ("" if p.endswith(":") else "/") + "offsite-key.txt"), "key copy")
         print("key copied to your own storage" if safe else f"WARNING: the only copy of the key is {KEY}; save it elsewhere")
+    elif os.path.exists(KEY):                   # cloud copies came first: their key belongs here too
+        need(rclone("copyto", KEY, target + ("" if target.endswith(":") else "/") + "offsite-key.txt"), "key copy")
+        print("key copied there")
     conf[name] = {"path": target, "keep": keep, **({"folder": folder} if folder else {}), **({"plain": True} if plain else {})}
     save(CONF, conf)
     print(f"added {name}; first copy: python3 -m lb.offsite run {name}")

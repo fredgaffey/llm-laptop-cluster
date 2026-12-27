@@ -33,6 +33,7 @@ CANT_RUN_HERE = 75
 SPARE_DISK = 30 * 10**9
 OUT_MAX = 6000          # characters of one tool result shown to the model
 PATCH_MAX = 1_000_000
+KEEP_MAX = 4_000_000    # bytes of one command's output held in memory
 
 BOX = r"""
 set -e
@@ -64,14 +65,17 @@ else:
     if a["op"] == "write":
         new = a["content"]
     else:
-        s = open(p).read()
+        s = open(p, newline="").read()
+        if "\r\n" in s and s.count("\n") == s.count("\r\n"):      # the model is shown, and writes, plain \n
+            for k in ("old", "new"):
+                a[k] = a[k].replace("\r\n", "\n").replace("\n", "\r\n")
         n = s.count(a["old"]) if a["old"] else 0
         if n != 1:
             sys.exit(f"error: old text found {n} times in {p}, it must be there exactly once")
         new = s.replace(a["old"], a["new"])
     if os.path.dirname(p):
         os.makedirs(os.path.dirname(p), exist_ok=True)
-    open(p, "w").write(new)
+    open(p, "w", newline="").write(new)
     print("ok")
 """
 
@@ -218,13 +222,24 @@ class Server:
                 "tps": round(1000 * s["tokens"] / s["ms"], 1) if s["ms"] else None}
 
 
-def box(root: str, cmd: str, stdin: str = "", timeout: int = 120, sub: str = "work") -> tuple[int, str]:
+def box(root: str, cmd: str, stdin: str = "", timeout: int = 120, sub: str = "work",
+        errors: str = "replace") -> tuple[int, str]:
     """Run cmd as nobody in <root>/<sub>, with no network, privileges or home folders."""
-    p = subprocess.run(["sudo", "-n", "timeout", "-k", "2", str(timeout), "unshare", "--net", "--mount", "--ipc",
-                        "--uts", "--pid", "--fork", "--kill-child", "--mount-proc",
-                        "bash", "-c", BOX, "box", root, sub, cmd],
-                       input=stdin.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out = p.stdout.decode(errors="replace")
+    with tempfile.TemporaryFile() as given:
+        given.write(stdin.encode())
+        given.seek(0)
+        p = subprocess.Popen(["sudo", "-n", "timeout", "-k", "2", str(timeout), "unshare", "--net", "--mount", "--ipc",
+                              "--uts", "--pid", "--fork", "--kill-child", "--mount-proc",
+                              "bash", "-c", BOX, "box", root, sub, cmd],
+                             stdin=given, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    raw = b""
+    with p.stdout:
+        while b := p.stdout.read(1 << 16):      # keep the start and the end; the model can print forever
+            raw += b
+            if len(raw) > KEEP_MAX:
+                raw = raw[:KEEP_MAX // 2] + raw[-KEEP_MAX // 4:]
+    p.wait()
+    out = raw.decode(errors=errors)
     return p.returncode, out + (f"\n[stopped after {timeout}s]" if p.returncode in (124, 137) else "")
 
 
@@ -297,7 +312,8 @@ def agent(srv: Server, spec: dict, root: str) -> dict:
         status = "out of time"
     except (RuntimeError, OSError) as e:
         status = f"error: {e}"
-    code, patch = box(root, "git diff --no-index --no-color --no-ext-diff --binary orig work", sub="", timeout=60)
+    code, patch = box(root, "git diff --no-index --no-color --no-ext-diff --binary orig work", sub="", timeout=60,
+                      errors="surrogateescape")        # other encodings must come back byte for byte
     if code > 1:
         status, patch = f"error: could not make the patch: {patch[:300]}", ""
     if len(patch) > PATCH_MAX:

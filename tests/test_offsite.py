@@ -105,9 +105,20 @@ def test_signed_out_account_is_not_recreated_and_others_still_run(home):
 def test_damaged_database_is_never_sent(home):
     (home / f"src/sched-{S1}.db").write_bytes(b"SQLite format 3\0" + b"x" * 5000)
     offsite.add("nas", ":local:" + str(home / "nas"), 7, True)
-    with pytest.raises((RuntimeError, sqlite3.DatabaseError)):
-        offsite.run()
+    assert offsite.run() == 1
+    assert state(home, "nas")["error"]          # `status` and the alert say why
     assert not (home / "nas").exists()
+
+
+@rclone
+def test_empty_database_is_never_sent(home):
+    db = home / f"src/ledger-{S1}.db"           # what backup.yml makes when ledger.sqlite is missing
+    db.unlink()
+    subprocess.run(["sqlite3", str(home / "missing.sqlite"), f".backup {db}"], check=True)
+    assert db.exists()
+    offsite.add("nas", ":local:" + str(home / "nas"), 7, True)
+    assert offsite.run() == 1
+    assert "empty" in state(home, "nas")["error"] and "done" not in state(home, "nas")
 
 
 def test_alerts_after_three_days(home):
@@ -118,3 +129,23 @@ def test_alerts_after_three_days(home):
     assert offsite.alerts(st, 104 * day)[0]["node"] == "nas"
     (home / "state.json").write_text(json.dumps({"nas": {"done_at": 103 * day}}))
     assert offsite.alerts(st, 104 * day) == []
+
+
+@rclone
+def test_key_reaches_own_storage_added_after_the_cloud(home):
+    offsite.add("od", "OneDrive-Me", 7, False)
+    offsite.add("nas", ":local:" + str(home / "nas"), 7, True)
+    assert (home / "nas/offsite-key.txt").read_text() == (home / "key").read_text()
+
+
+@rclone
+def test_onedrive_set_with_a_vanished_file_is_sent_again(home, monkeypatch):
+    offsite.add("od", "OneDrive-Me", 7, False)
+    says(home, 0)
+    assert offsite.run() == 0
+    gone = home / f"Cloud/OneDrive-Me/lb-backups/sched-{S1}.db.gz.bin"
+    gone.unlink()
+    t = offsite.time.time() + 700
+    monkeypatch.setattr(offsite.time, "time", lambda: t)
+    assert offsite.run() == 1 and "done" not in state(home, "od")
+    assert offsite.run() == 0 and gone.exists()

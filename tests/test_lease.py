@@ -149,9 +149,9 @@ class LeaseStateTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         nodes = [nomad_node("wombat", 4, 4000, 8000), nomad_node("emu", 6, 14250, 7000),
                  nomad_node("possum", 4, 4000, 8000)]
-        nodes[0]["HTTPAddr"] = "nomad.test:4646"
+        nodes[0]["Address"] = "nomad.test"          # /v1/nodes has Address, not HTTPAddr
         for n in nodes[1:]:
-            n["HTTPAddr"] = "10.0.0.9:4646"
+            n["Address"] = "10.0.0.9"
         self.nomad = FakeNomad(nodes)
         self.calls = []
         orig = self.nomad._req
@@ -197,6 +197,25 @@ class LeaseStateTest(unittest.TestCase):
         self.assertEqual(self.s.ready("emu", "test")["state"], "ready")
         self.assertIsNone(self.s.lease_row("emu"))
         self.assertIn(("/v1/node/id-emu/eligibility", {"Eligibility": "eligible"}), self.calls)
+
+    def test_lease_asked_for_mid_step_is_not_leased_while_jobs_still_drain(self):
+        orig = self.nomad._req
+
+        def req(method, path, body=None, timeout=10):
+            if path.startswith("/v1/nodes?"):
+                before = [dict(n) for n in orig(method, path, body, timeout)]
+                if not self.s.lease_row("emu"):         # the agent's request lands just after this list was made
+                    self.s.lease({"node": "emu", "reason": "x", "owner": "a"}, "t")
+                return before
+            return orig(method, path, body, timeout)
+        self.nomad._req = req
+        self.s.all_nodes = [mock.Mock(role="compute")]
+        with mock.patch.object(self.s, "track"):
+            self.s.step()
+        self.assertEqual(self.s.lease_row("emu")["state"], "draining")
+        self.nomad.nodes[1]["Drain"] = False
+        self.s.step()
+        self.assertEqual(self.s.lease_row("emu")["state"], "leased")
 
     def test_server_lease_warns(self):
         r = self.s.lease({"node": "wombat", "reason": "x", "owner": "a"}, "t")

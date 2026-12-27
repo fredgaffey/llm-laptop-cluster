@@ -15,6 +15,7 @@ reports on the agent board.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import shlex
 import json
 import os
@@ -76,8 +77,16 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    with open(STATE, "w") as f:
+    # Whole or not at all: a half-written file would forget which fixes already ran.
+    with open(STATE + ".tmp", "w") as f:
         json.dump(state, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(STATE + ".tmp", STATE)
+
+
+def alert_key(a: dict) -> str:
+    return a.get("key") or f"{a.get('node', '?')}:{a.get('kind', '?')}"      # as lb-sched's alert_tick names them
 
 
 def decide(alerts: list[dict], state: dict, usage: dict, now: float, force: bool) -> str | None:
@@ -88,7 +97,8 @@ def decide(alerts: list[dict], state: dict, usage: dict, now: float, force: bool
     if force:
         return "Fred asked for a check now."
     seen = state.get("seen", {})
-    new = [a for a in alerts if now - seen.get(a.get("key", ""), 0) > RECHECK_S]
+    # A proposal waiting for Fred is an alert too, but it is ours: nothing to look into.
+    new = [a for a in alerts if a.get("node") != "caretaker" and now - seen.get(alert_key(a), 0) > RECHECK_S]
     if new:
         return "new or unhandled alerts: " + "; ".join(a.get("text", a.get("key", "?")) for a in new)
     if now - state.get("daily", 0) > DAILY_S:
@@ -161,8 +171,12 @@ def run_approved() -> None:
             if not PR.safe(c):
                 res.append(f"$ {c}\nrefused: not on the safe list")
                 continue
-            r = subprocess.run(shlex.split(c), capture_output=True, text=True, timeout=300, cwd="/opt/lb",
-                               env=dict(os.environ, LB_SCHED=SCHED, LB_NO_SKILL_CHECK="1"))
+            try:
+                r = subprocess.run(shlex.split(c), capture_output=True, text=True, timeout=300, cwd="/opt/lb",
+                                   env=dict(os.environ, LB_SCHED=SCHED, LB_NO_SKILL_CHECK="1"))
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                res.append(f"$ {c}\nfailed: {e}")
+                continue
             res.append(f"$ {c}\nexit {r.returncode}\n{(r.stdout + r.stderr).strip()[-800:]}")
         ran[key] = "\n".join(res)
         save_state(state)
@@ -173,6 +187,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="lb-caretaker")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
+    lock = open(STATE + ".lock", "w")       # held until this process ends
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another caretaker is running; nothing done", flush=True)
+        return 0
     now = time.time()
     run_approved()
     print("usage:", fallback_probe(now), flush=True)
@@ -196,9 +216,12 @@ def main(argv: list[str] | None = None) -> int:
               ["Bash(curl:*)", "Bash(journalctl:*)", "Bash(systemctl status:*)", "Read"]
     env = dict(os.environ, CLAUDE_CODE_OAUTH_TOKEN=open("/etc/lb/claude.token").read().strip(),
                LB_NO_AGENTHOOK="1", LB_SCHED=SCHED, LB_NO_SKILL_CHECK="1")
-    p = subprocess.run([os.path.expanduser("~/.local/bin/claude"), "-p", prompt, "--model", "sonnet",
-                        "--max-turns", "25", "--allowedTools", *allowed],
-                       env=env, capture_output=True, text=True, timeout=1800, cwd="/opt/lb")
+    cmd = [os.path.expanduser("~/.local/bin/claude"), "-p", prompt, "--model", "sonnet",
+           "--max-turns", "25", "--allowedTools", *allowed]
+    try:
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1800, cwd="/opt/lb")
+    except subprocess.TimeoutExpired:       # counts as looked at, else it starts again every 10 minutes
+        p = subprocess.CompletedProcess(cmd, 1, "", "the check timed out after 30 minutes")
     out = (p.stdout or p.stderr or "").strip()
     print(out[-4000:])
     cmds = PR.parse(out)
@@ -207,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
             get(SCHED + "/proposals", token, {"text": out.split("PROPOSE:")[0].strip()[-600:] or why, "cmds": cmds})
         except Exception as e:
             print("could not file the proposal:", e)
-    state.setdefault("seen", {}).update({a.get("key", ""): now for a in alerts})
+    state.setdefault("seen", {}).update({alert_key(a): now for a in alerts})
     if "daily" in why or not alerts:
         state["daily"] = now
     save_state(state)

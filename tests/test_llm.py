@@ -61,6 +61,42 @@ class ClientTest(unittest.TestCase):
 
 
 class RunnerTest(unittest.TestCase):
+    def fake_sudo(self, d):
+        """`sudo ... box ROOT SUB CMD` runs CMD in ROOT/SUB, without the sandbox."""
+        with open(os.path.join(d, "sudo"), "w") as f:
+            f.write('#!/bin/bash\na=("$@"); n=$#; cd "${a[n-3]}/${a[n-2]}" && exec bash -c "${a[n-1]}"\n')
+        os.chmod(os.path.join(d, "sudo"), 0o755)
+        p = mock.patch.dict(os.environ, PATH=d + ":" + os.environ["PATH"])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_endless_output_is_not_all_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.fake_sudo(d)
+            os.mkdir(os.path.join(d, "work"))
+            code, out = llm_run.box(d, "cat; head -c 30000000 /dev/zero; echo; echo end; exit 3", stdin="start\n")
+            self.assertEqual((code, out[:6], out[-4:]), (3, "start\n", "end\n"))
+            self.assertLess(len(out), 5_000_000)
+
+    def test_patch_keeps_bytes_that_are_not_utf8(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.fake_sudo(d)
+            for sub, text in (("orig", b"caf\xe9\none\n"), ("work", b"caf\xe9\ntwo\n"), ("mine", b"caf\xe9\none\n")):
+                os.mkdir(os.path.join(d, sub))
+                with open(os.path.join(d, sub, "a.txt"), "wb") as f:
+                    f.write(text)
+            srv = mock.Mock()
+            srv.chat.return_value = ({"content": "done", "finish": "stop"}, 10)
+            res = llm_run.agent(srv, {"prompt": "x", "steps": 1, "ctx": 1000}, d)
+            back = llm.parse(llm_run.MARK + json.dumps(res))
+            with mock.patch("builtins.print"):
+                llm.show({"job": "j", **back}, True, os.path.join(d, "p.patch"))
+            p = subprocess.run(["git", "apply", "-p2", "../p.patch"], cwd=os.path.join(d, "mine"),
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(os.path.join(d, "mine", "a.txt"), "rb") as f:
+                self.assertEqual(f.read(), b"caf\xe9\ntwo\n")
+
     def test_file_tool(self):
         with tempfile.TemporaryDirectory() as d:
             def tool(**a):
@@ -72,6 +108,16 @@ class RunnerTest(unittest.TestCase):
             code, out = tool(op="edit", path="s/a.txt", old="two", new="2")
             self.assertEqual((code, "2 times" in out), (1, True))
             self.assertEqual(tool(op="read", path="s/a.txt", start=2)[1], "two\ntwo\n")
+
+    def test_edit_keeps_crlf(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.txt")
+            with open(path, "wb") as f:
+                f.write(b"one\r\ntwo\r\nthree\r\n")
+            subprocess.run(["python3", "-I", "-c", llm_run.FILE_TOOL], check=True, capture_output=True, text=True, cwd=d,
+                           input=json.dumps({"op": "edit", "path": "a.txt", "old": "one\ntwo", "new": "1\n2"}))
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"1\r\n2\r\nthree\r\n")
 
     def test_bad_tool_calls_become_messages_not_crashes(self):
         with mock.patch.object(llm_run, "box", side_effect=AssertionError("must not run")):

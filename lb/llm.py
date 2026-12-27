@@ -173,7 +173,7 @@ def result(job: str) -> dict:
 def show(r: dict, as_json: bool, patch_to: str | None) -> int:
     if r.get("patch"):
         path = os.path.abspath(patch_to or f"{r['job']}.patch")
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
             f.write(r["patch"])
         r["patch_file"] = path
     if as_json:

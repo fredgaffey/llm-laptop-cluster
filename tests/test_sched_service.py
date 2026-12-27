@@ -135,8 +135,8 @@ class HelpersTest(unittest.TestCase):
 class ServiceTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        # The fake allocations "started" at a fixed 2026 time: don't let the default time limit fire.
-        patch = mock.patch.object(sched, "TIMEOUT_MIN_S", 6 * 86400)
+        # The fake allocations "started" at a fixed 2026 time: never let the default time limit fire.
+        patch = mock.patch.object(sched, "TIMEOUT_MIN_S", 100 * 365 * 86400)
         patch.start()
         self.addCleanup(patch.stop)
         self.nomad = FakeNomad([nomad_node("fast", 4, 4000, 8000), nomad_node("slow", 4, 4000, 8000)])
@@ -372,6 +372,28 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(r["only"], "fast")              # snapshot is on that laptop
         self.assertNotIn(jid, [k for k, v in self.s._book.items() if v < 3000])   # no learned discount
 
+    def restart(self):
+        with mock.patch.object(sched, "load_speeds", return_value={"fast": 2.0, "slow": 0.5}):
+            self.s = Scheduler(os.path.join(self.tmp.name, "db"), self.nomad)
+
+    def test_restart_while_a_finished_job_is_recorded_does_not_run_it_again(self):
+        jid = self.s.enqueue({"command": ["x"], "est_s": 100}, "t")["id"]
+        self.s.step()
+        nid = self.row(jid)["nomad_id"]
+        self.nomad.start(nid)
+        self.s.step()
+        self.nomad.end(nid)
+        purge = self.nomad.purge
+
+        def killed(job_id):
+            purge(job_id)
+            raise SystemExit("systemctl restart lb-sched")
+        with mock.patch.object(self.nomad, "purge", killed), self.assertRaises(SystemExit):
+            self.s.step()
+        self.restart()
+        self.s.step()
+        self.assertEqual((self.row(jid)["state"], self.row(jid)["attempts"]), ("done", 1))
+
     def _lost_after(self, run_s):
         jid = self.s.enqueue({"command": ["x"], "est_s": 7200}, "t")["id"]
         self.s.step()
@@ -404,6 +426,33 @@ class ServiceTest(unittest.TestCase):
         jid, node = self._lost_after(3600)
         self.assertEqual(self.s.snapshots_back(node, [])["fresh"], [jid])
         self.assertEqual((self.row(jid)["only"], self.row(jid)["resume"]), (None, 0))
+
+    def test_lost_job_waits_for_its_snapshot_after_a_restart_too(self):
+        real = self.s.step
+
+        def step():         # the laptop died and lb-sched restarted before it saw that
+            if any(a["ClientStatus"] == "lost" for j in self.nomad.jobs.values() for a in j["allocs"]):
+                self.s.db().execute("UPDATE seen SET role='compute'")
+                self.nomad.nodes[0]["Status"] = "down"
+                self.restart()
+                self.s.step()
+            else:
+                real()
+        self.s.step = step
+        jid, node = self._lost_after(3600)
+        self.assertEqual((self.row(jid)["state"], self.row(jid)["only"]), ("queued", node))
+        self.assertTrue(self.row(jid)["back_by"])
+
+    def test_job_paused_for_memory_after_a_restart_still_fits_its_laptop(self):
+        jid = self.s.enqueue({"command": ["x"], "kind": "k", "mem": 5500, "est_s": 100}, "t")["id"]
+        self.s.step()
+        r = self.row(jid)
+        self.nomad.start(r["nomad_id"])
+        self.nomad.end(r["nomad_id"], code=sched.EXIT_PAUSED)
+        self.nomad.raw = lambda *a, **k: b"lb: paused for memory: snapshot\n"
+        self.restart()
+        self.s.step()
+        self.assertLessEqual(self.row(jid)["mem"], int((8000 - 1536) / 1.1))      # else it waits there for ever
 
     def test_short_lost_job_does_not_wait(self):
         for n in self.s.all_nodes:
@@ -471,8 +520,8 @@ class DailyTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        # The fake allocations "started" at a fixed 2026 time: don't let the default time limit fire.
-        patch = mock.patch.object(sched, "TIMEOUT_MIN_S", 6 * 86400)
+        # The fake allocations "started" at a fixed 2026 time: never let the default time limit fire.
+        patch = mock.patch.object(sched, "TIMEOUT_MIN_S", 100 * 365 * 86400)
         patch.start()
         self.addCleanup(patch.stop)
         deb = nomad_node("deb", 8, 8000, 16000)
@@ -508,6 +557,14 @@ class DailyTest(unittest.TestCase):
         self.assertEqual(view["deb"]["daily"]["state"], "no-report")
         self.assertFalse(view["deb"]["in_pool"])
         self.assertIsNone(view["slow"]["daily"])
+
+    def test_switch_survives_a_reservation_and_a_change_to_another_laptop(self):
+        self.s.step()
+        self.s.set_daily_mode("deb", "off", "t")
+        self.s.set_daily_mode("deb", "reserved", "t", hours=1)
+        self.s.set_daily_mode("freds-macbook-pro", "on", "t")
+        with mock.patch.object(sched.time, "time", return_value=time.time() + 2 * 3600):    # reservation over
+            self.assertEqual(self.s.daily_modes(), {"deb": "off", "freds-macbook-pro": "on"})
 
     def test_switch_off_moves_jobs_away_and_keeps_them_off(self):
         self.s.daily_report("deb", {"state": "idle", "available": True})
@@ -815,6 +872,48 @@ class BigCommandTest(ServiceTest):
         self.assertEqual(self.s.job_view(r, full=True)["command"][2], f"printf %s {blob} | base64 -d")
 
 
+class DashLoginTest(unittest.TestCase):
+    """Tailscale-User-Login counts only on a connection made by root (tailscaled), read from /proc/net/tcp."""
+
+    def login(self, *rows, via="100.70.0.1", whois=None):
+        import types
+        nodes = [{"Name": "wombat", "Address": "100.79.0.1"}, {"Name": "emu", "Address": "100.79.0.2"},
+                 {"Name": "deb", "Address": "100.79.0.3"}]
+        db = types.SimpleNamespace(execute=lambda q: [("wombat",), ("emu",)] if "!=" in q else [("deb",)])
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "dash_users.json"), "w") as f:
+                json.dump(["fred@example.com"], f)
+            with open(os.path.join(d, "tcp"), "w") as f:
+                f.write("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n")
+                for i, (state, uid) in enumerate(rows):     # 127.0.0.1:40000 -> 127.0.0.1:7490
+                    f.write(f"   {i}: 0100007F:9C40 0100007F:1D42 {state} 00000000:00000000 00:00000000 00000000  {uid}  0 1\n")
+            h = types.SimpleNamespace(
+                headers={"Tailscale-User-Login": "fred@example.com", **({"X-Forwarded-For": via} if via else {})},
+                client_address=("127.0.0.1", 40000),
+                connection=types.SimpleNamespace(getsockname=lambda: ("127.0.0.1", 7490)),
+                server=types.SimpleNamespace(server_address=("127.0.0.1", 7490), sched=types.SimpleNamespace(
+                    state_dir=d, raw_nodes=nodes, db=lambda: db)))
+            with mock.patch.object(sched, "PROC_TCP", os.path.join(d, "tcp"), create=True), \
+                    mock.patch.object(sched, "tailnet_ips", lambda ip: whois or {ip}, create=True):
+                return sched.Handler.tailnet_user(h)
+
+    def test_only_the_tailscale_proxy_may_say_who_is_logged_in(self):
+        self.assertEqual(self.login(("01", 0)), "dash:fred@example.com")
+        self.assertIsNone(self.login(("01", 997)))      # lb-ops or a job with curl -H
+        self.assertIsNone(self.login(("05", 0)))        # closed at once: the kernel then lists it as uid 0
+        self.assertIsNone(self.login())
+
+    def test_a_request_through_the_proxy_from_a_cluster_laptop_is_not_fred(self):
+        root = ("01", 0)        # every laptop is signed in as Fred, so the proxy vouches for their jobs too
+        self.assertEqual(self.login(root, via="100.79.0.3"), "dash:fred@example.com")     # deb: his own laptop
+        self.assertIsNone(self.login(root, via="100.79.0.1"))       # the caretaker: curl https://wombat...
+        self.assertIsNone(self.login(root, via="100.79.0.2"))       # a job on emu
+        self.assertIsNone(self.login(root, via="fd7a::2", whois={"fd7a::2", "100.79.0.2"}))      # the same, IPv6
+        self.assertEqual(self.login(root, via="fd7a::9", whois={"fd7a::9", "100.70.0.1"}), "dash:fred@example.com")
+        self.assertIsNone(self.login(root, via="fd7a::9", whois={"fd7a::9"}))       # can't tell whose it is
+        self.assertIsNone(self.login(root, via=None))
+
+
 class AlertTest(ServiceTest):
     def test_leased_laptop_that_nomad_hears_is_not_down(self):
         import time as _t
@@ -832,6 +931,17 @@ class AlertTest(ServiceTest):
         self.s.db().commit()
         self.s.step()
         self.assertIn((name, "down"), {(x["node"], x["kind"]) for x in self.s.alerts()})
+
+    def test_leased_laptop_on_battery_still_alerts(self):
+        self.s.step()
+        name = self.s.all_nodes[0].name
+        node = next(n for n in self.s.nomad.nodes if n["Name"] == name)
+        node["SchedulingEligibility"] = "ineligible"     # leased
+        self.s.step()
+        self.s.put_hw(name, {"on_ac": False, "battery": 12})
+        self.assertIn((name, "battery"), {(x["node"], x["kind"]) for x in self.s.alerts()})
+        with mock.patch.object(self.s, "maint_nodes", return_value={name}):     # someone is working on it
+            self.assertEqual(self.s.alerts(), [])
 
     def test_laptop_down_battery_and_push(self):
         import time as _t

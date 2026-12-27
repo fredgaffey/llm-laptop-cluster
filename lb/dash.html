@@ -368,6 +368,21 @@ function rate(rows, idx, hours, now) {   // %/h over the last `hours`, from read
   const dt = (win[win.length - 1][0] - win[0][0]) / H;
   return dt > 0.2 ? Math.max(0, (win[win.length - 1][idx] - win[0][idx]) / dt) : null;
 }
+// Round local clock times in [t0, t1], at most `max` of them. A day's label sits at its midnight, so
+// no weekday is repeated or missed. Built from calendar dates, so daylight saving doesn't shift them.
+function timeTicks(t0, t1, max) {
+  const M = 60, D = 86400, a = new Date(t0 * 1000);
+  const at = (step, i) => step < D ? new Date(a.getFullYear(), a.getMonth(), a.getDate(), 0, 0, i * step) / 1000
+                                   : new Date(a.getFullYear(), a.getMonth(), a.getDate() + i * step / D) / 1000;
+  let out = [];
+  for (const step of [M, 5 * M, 10 * M, 15 * M, 30 * M, H, 2 * H, 3 * H, 6 * H, 12 * H, D, 2 * D, 7 * D, 14 * D, 28 * D]) {
+    if ((t1 - t0) / step > max) continue;
+    out = [];
+    for (let i = 0, t; (t = at(step, i)) <= t1; i++) if (t >= t0 && t > (out[out.length - 1] ?? -1)) out.push(t);
+    break;
+  }
+  return out;
+}
 // Zoomable line chart. View: svg._mode ("focus" | "all" | seconds) or svg._view = [t0, t1]
 // from a drag. Double-click resets. The y axis fits whatever is in view.
 function lineChart(svg, rows, idx, resetIdx, windowS, opts) {
@@ -416,13 +431,12 @@ function lineChart(svg, rows, idx, resetIdx, windowS, opts) {
     g += `<line x1="${L}" x2="${W - R}" y1="${y(p)}" y2="${y(p)}" stroke="var(--line)" ${p === 100 ? 'stroke-width="1.5" stroke="var(--bad)" stroke-opacity=".5"' : ""}/>`;
     g += `<text x="${L - 6}" y="${y(p) + 4}" text-anchor="end">${p}%</text>`;
   }
-  const ticks = Math.max(3, Math.min(8, Math.round((W - L - R) / 110)));
-  for (let i = 0; i <= ticks; i++) {
-    const t = t0 + span * i / ticks;
-    const lbl = span > 9 * 86400 ? new Date(t * 1000).toLocaleDateString([], {day: "numeric", month: "short"})
-              : span > 3 * 86400 ? new Date(t * 1000).toLocaleDateString([], {weekday: "short"})
-              : span > 86400 ? new Date(t * 1000).toLocaleString([], {weekday: "short", hour: "numeric"})
-              : new Date(t * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+  for (const t of timeTicks(t0, t0 + span, Math.max(3, Math.floor((W - L - R) / 75)))) {
+    const d = new Date(t * 1000), midnight = !d.getHours() && !d.getMinutes();
+    const lbl = span > 9 * 86400 ? d.toLocaleDateString([], {day: "numeric", month: "short"})
+              : midnight ? d.toLocaleDateString([], span > 7.1 * 86400 ? {weekday: "short", day: "numeric"} : {weekday: "short"})
+              : d.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+    g += `<line x1="${x(t)}" x2="${x(t)}" y1="${Hh - B}" y2="${Hh - B + 4}" stroke="var(--muted)"/>`;
     g += `<text x="${x(t)}" y="${Hh - 6}" text-anchor="middle">${lbl}</text>`;
   }
   let inner = "";

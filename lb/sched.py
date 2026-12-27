@@ -24,11 +24,14 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import functools
 import glob
+import ipaddress
 import json
 import math
 import os
 import re
+import socket
 import shutil
 import time
 
@@ -409,6 +412,7 @@ import hashlib                  # noqa: E402
 import http.server              # noqa: E402
 import secrets                  # noqa: E402
 import sqlite3                  # noqa: E402
+import subprocess               # noqa: E402
 import sys                      # noqa: E402
 import threading                # noqa: E402
 import urllib.error             # noqa: E402
@@ -1008,6 +1012,8 @@ class Scheduler:
     # ---------------------------------------------------------------- loop
     def step(self) -> None:
         now = time.time()
+        if not self.all_nodes:          # just started: track() needs the laptops' sizes
+            self.all_nodes = self.snapshot(now)
         self.track(now)
         all_nodes = self.snapshot(now)
         self.lease_tick(now)
@@ -1184,6 +1190,8 @@ class Scheduler:
 
     def snapshot(self, now: float) -> list[Node]:
         nomad = self.nomad
+        # Leases whose drain Nomad had been told of before this list was made (lease_tick).
+        self.drains_listed = {r["id"] for r in self.db().execute("SELECT id FROM leases WHERE state='draining'")}
         raw = nomad._req("GET", "/v1/nodes?resources=true")
         self.raw_nodes = raw
         allocs = nomad._req("GET", "/v1/allocations?resources=true&namespace=*") or []
@@ -1395,7 +1403,8 @@ class Scheduler:
             saved = self.save_logs(r["id"], alloc["ID"], attempt)
             out = saved.get("stdout") if "stdout" in saved else self.logs(alloc["ID"], "stdout")
             err = saved.get("stderr") if "stderr" in saved else self.logs(alloc["ID"], "stderr")
-        self.purge(r["nomad_id"])
+        if not ok:          # a success is recorded first: stopped in between, it would be "disappeared" and run again
+            self.purge(r["nomad_id"])
         peaks = [int(x) for x in PEAK_RE.findall(err or "")]
         if peaks:
             self.db().execute("UPDATE jobs SET peak_mb=MAX(COALESCE(peak_mb, 0), ?) WHERE id=?", (max(peaks), r["id"]))
@@ -1420,6 +1429,7 @@ class Scheduler:
             self.update(r["id"], ("dispatched", "running"), state="done", exit_code=code or 0, error=None,
                         started=started, finished=finished, run_s=wall, stdout_tail=out, stderr_tail=err,
                         alloc_id=alloc["ID"] if alloc else r["alloc_id"])
+            self.purge(r["nomad_id"])
             log("done", r["id"], "on", r["node"], f"{wall:.1f}s" if wall is not None else "", "est", est.get("run"))
             return
         tried = sorted(set(json.loads(r["tried"] or "[]")) | {r["node"]})
@@ -1571,14 +1581,18 @@ class Scheduler:
         on (take jobs even while he uses it; its watcher stops pausing them) or off
         (no jobs at all), or reserved (no new jobs; running ones finish; for someone
         working on it over SSH; ends by itself, see reservations()). <state>/daily_mode.json."""
-        try:
-            modes = {k: v for k, v in json.load(open(os.path.join(self.state_dir, "daily_mode.json"))).items()
-                     if v in ("on", "off")}
-        except (OSError, ValueError):
-            modes = {}
+        modes = self._switches()
         for node in self.reservations():
             modes[node] = "reserved"
         return modes
+
+    def _switches(self) -> dict[str, str]:
+        """The saved switches alone, reservations not laid over them."""
+        try:
+            return {k: v for k, v in json.load(open(os.path.join(self.state_dir, "daily_mode.json"))).items()
+                    if v in ("on", "off")}
+        except (OSError, ValueError):
+            return {}
 
     def reservations(self, now: float | None = None) -> dict[str, dict]:
         """Live reservations {node: {by, note, since, until}} (<state>/daily_reserve.json)."""
@@ -1619,7 +1633,7 @@ class Scheduler:
                     "note": res[node]["note"], "running_jobs_finish": True}
         if res.pop(node, None) is not None:
             self._save_reservations(res)
-        modes = {k: v for k, v in self.daily_modes().items() if v != "reserved"}
+        modes = self._switches()
         modes.pop(node, None)
         if mode != "auto":
             modes[node] = mode
@@ -1990,7 +2004,7 @@ class Scheduler:
 
     def is_server(self, n: dict) -> bool:
         host = urllib.parse.urlparse(self.nomad.addr).hostname
-        return (n.get("HTTPAddr") or "").split(":")[0] == host
+        return (n.get("Address") or n.get("HTTPAddr") or "").split(":")[0] == host      # the list has no HTTPAddr
 
     def set_meta(self, name: str, value: str | None) -> None:
         try:
@@ -2171,7 +2185,8 @@ class Scheduler:
             try:
                 if r["expires"] < now:
                     self.release(r["node"], note="expired")
-                elif r["state"] == "draining" and r["node"] in by_name and not by_name[r["node"]].get("Drain"):
+                elif r["state"] == "draining" and r["id"] in getattr(self, "drains_listed", ()) \
+                        and r["node"] in by_name and not by_name[r["node"]].get("Drain"):
                     self.set_state(r, "leased", note="drained")
             except Exception as e:
                 log("lease tick", r["node"], e)
@@ -2301,6 +2316,10 @@ class Scheduler:
                                     "charger; hold power 10 s if frozen."})
         with self.lock:
             roles = {n.name: n.role for n in self.all_nodes}
+        # Leased or drained: not in all_nodes, but still on, so its charger and heat matter.
+        for r in self.db().execute("SELECT node, role FROM seen").fetchall():
+            if r["node"] in getattr(self, "heard", set()) and r["node"] not in in_maint:
+                roles.setdefault(r["node"], r["role"])
         for name, hw in sorted(self.hw.items()):
             if roles.get(name) == "daily" or name not in roles or now - hw.get("at", 0) > 600:
                 continue
@@ -2396,8 +2415,13 @@ class Scheduler:
     def may_have_reboot_snap(self, r, now: float) -> bool:
         """A job lost with its laptop that lb-netwatch may have frozen before rebooting."""
         node = next((n for n in self.all_nodes if n.name == r["node"]), None)
+        if node:
+            role = node.role
+        else:                           # already gone from the list, or lb-sched has just restarted
+            seen = self.db().execute("SELECT role FROM seen WHERE node=?", (r["node"],)).fetchone()
+            role = seen["role"] if seen else None
         keys = r.keys()
-        return bool(node and node.role == "compute" and not r["gpu"] and r["started"]
+        return bool(role == "compute" and not r["gpu"] and r["started"]
                     and now - r["started"] >= SNAP_WAIT_MIN_RUN_S
                     and not (r["only"] if "only" in keys else None))
 
@@ -2527,7 +2551,7 @@ class Scheduler:
         """A laptop's own report (load, temperature, battery, charger). Unauthenticated
         (laptops hold no tokens), so: known node names only, numbers only."""
         with self.lock:
-            known = {n.name for n in self.all_nodes}
+            known = {n.name for n in self.all_nodes} | getattr(self, "heard", set())
         if node not in known:
             raise LookupError("unknown laptop")
         rec = {}
@@ -2639,6 +2663,44 @@ class Scheduler:
 
 
 # ---------------------------------------------------------------- HTTP API
+PROC_TCP = "/proc/net/tcp"
+
+
+def from_root(client: tuple, server: tuple) -> bool:
+    """Is this local connection's other end a root process (tailscaled)? Only an open one (state 01)
+    counts: a closed socket is listed as uid 0 whoever made it. True where there is no /proc (tests on a Mac)."""
+    def hexed(a):
+        return f"{int.from_bytes(socket.inet_aton(a[0]), sys.byteorder):08X}:{a[1]:04X}"
+    try:
+        with open(PROC_TCP) as f:
+            rows = [line.split() for line in f][1:]
+    except FileNotFoundError:
+        return not sys.platform.startswith("linux")
+    want = [hexed(client), hexed(server), "01"]
+    return any(r[1:4] == want and r[7] == "0" for r in rows if len(r) > 7)
+
+
+@functools.lru_cache(maxsize=256)
+def tailnet_ips(ip: str) -> frozenset[str]:
+    """Every tailnet address of the machine that has this one (a laptop's IPv6 address isn't in Nomad)."""
+    p = subprocess.run(["tailscale", "whois", "--json", ip], capture_output=True, text=True, timeout=10, check=True)
+    return frozenset(a.split("/")[0] for a in json.loads(p.stdout)["Node"]["Addresses"])
+
+
+def from_cluster(sched: Scheduler, ip: str) -> bool:
+    """Did the proxy get this request from a cluster laptop? They are all signed in to Tailscale as Fred, so a
+    job's (or the caretaker's) curl https://wombat.<tailnet> carries his login. True too when it can't be told."""
+    try:
+        ipaddress.ip_address(ip)
+        ips = {ip} if ip.startswith("100.") else tailnet_ips(ip)
+        daily = {r[0] for r in sched.db().execute("SELECT node FROM seen WHERE role='daily'")}
+        nodes = list(sched.raw_nodes)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+        return True
+    return not nodes or not any("." in a for a in ips) or \
+        any(n.get("Address") in ips and n["Name"] not in daily for n in nodes)
+
+
 class Api(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -2694,6 +2756,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         login = self.headers.get("Tailscale-User-Login", "")
         if not login or self.client_address[0] not in (self.server.server_address[0], "127.0.0.1"):
             return None
+        if not from_root(self.client_address, self.connection.getsockname()):
+            return None                 # a job or the caretaker on this laptop writing the header itself
+        if from_cluster(self.server.sched, self.headers.get("X-Forwarded-For", "")):
+            return None                 # ... or going through the proxy, which vouches for them as Fred
         try:
             allowed = json.load(open(os.path.join(self.server.sched.state_dir, "dash_users.json")))
         except (OSError, ValueError):
@@ -3308,12 +3374,12 @@ def cmd_wait(args) -> int:
     pending = set(ids)
     while pending:
         # A group: one small list tells which jobs ended; full records only for those.
-        ended = None
+        going: set[str] = set()
         if args.group:
-            ended = {j["id"] for j in api("GET", "/jobs?" + urllib.parse.urlencode(
-                {"group": args.group, "state": "all", "limit": "5000"})) if j["state"] in FINAL}
+            going = {j["id"] for j in api("GET", "/jobs?" + urllib.parse.urlencode(
+                {"group": args.group, "state": "all", "limit": "5000"})) if j["state"] not in FINAL}
         for job_id in sorted(pending):
-            if ended is not None and job_id not in ended and job_id not in args.id:
+            if job_id in going:         # not listed (moved to another group): ask for it by id
                 continue
             j = api("GET", f"/jobs/{job_id}")
             if j["state"] not in FINAL:
