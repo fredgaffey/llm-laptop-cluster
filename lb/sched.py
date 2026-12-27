@@ -1190,6 +1190,8 @@ class Scheduler:
 
     def snapshot(self, now: float) -> list[Node]:
         nomad = self.nomad
+        # Leases whose drain Nomad had been told of before this list was made (lease_tick).
+        self.drains_listed = {r["id"] for r in self.db().execute("SELECT id FROM leases WHERE state='draining'")}
         raw = nomad._req("GET", "/v1/nodes?resources=true")
         self.raw_nodes = raw
         allocs = nomad._req("GET", "/v1/allocations?resources=true&namespace=*") or []
@@ -2183,7 +2185,8 @@ class Scheduler:
             try:
                 if r["expires"] < now:
                     self.release(r["node"], note="expired")
-                elif r["state"] == "draining" and r["node"] in by_name and not by_name[r["node"]].get("Drain"):
+                elif r["state"] == "draining" and r["id"] in getattr(self, "drains_listed", ()) \
+                        and r["node"] in by_name and not by_name[r["node"]].get("Drain"):
                     self.set_state(r, "leased", note="drained")
             except Exception as e:
                 log("lease tick", r["node"], e)
