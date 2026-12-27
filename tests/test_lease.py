@@ -149,9 +149,9 @@ class LeaseStateTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         nodes = [nomad_node("wombat", 4, 4000, 8000), nomad_node("emu", 6, 14250, 7000),
                  nomad_node("possum", 4, 4000, 8000)]
-        nodes[0]["HTTPAddr"] = "nomad.test:4646"
+        nodes[0]["Address"] = "nomad.test"          # /v1/nodes has Address, not HTTPAddr
         for n in nodes[1:]:
-            n["HTTPAddr"] = "10.0.0.9:4646"
+            n["Address"] = "10.0.0.9"
         self.nomad = FakeNomad(nodes)
         self.calls = []
         orig = self.nomad._req

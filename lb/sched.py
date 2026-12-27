@@ -2002,7 +2002,7 @@ class Scheduler:
 
     def is_server(self, n: dict) -> bool:
         host = urllib.parse.urlparse(self.nomad.addr).hostname
-        return (n.get("HTTPAddr") or "").split(":")[0] == host
+        return (n.get("Address") or n.get("HTTPAddr") or "").split(":")[0] == host      # the list has no HTTPAddr
 
     def set_meta(self, name: str, value: str | None) -> None:
         try:
