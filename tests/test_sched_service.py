@@ -427,6 +427,33 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.s.snapshots_back(node, [])["fresh"], [jid])
         self.assertEqual((self.row(jid)["only"], self.row(jid)["resume"]), (None, 0))
 
+    def test_lost_job_waits_for_its_snapshot_after_a_restart_too(self):
+        real = self.s.step
+
+        def step():         # the laptop died and lb-sched restarted before it saw that
+            if any(a["ClientStatus"] == "lost" for j in self.nomad.jobs.values() for a in j["allocs"]):
+                self.s.db().execute("UPDATE seen SET role='compute'")
+                self.nomad.nodes[0]["Status"] = "down"
+                self.restart()
+                self.s.step()
+            else:
+                real()
+        self.s.step = step
+        jid, node = self._lost_after(3600)
+        self.assertEqual((self.row(jid)["state"], self.row(jid)["only"]), ("queued", node))
+        self.assertTrue(self.row(jid)["back_by"])
+
+    def test_job_paused_for_memory_after_a_restart_still_fits_its_laptop(self):
+        jid = self.s.enqueue({"command": ["x"], "kind": "k", "mem": 5500, "est_s": 100}, "t")["id"]
+        self.s.step()
+        r = self.row(jid)
+        self.nomad.start(r["nomad_id"])
+        self.nomad.end(r["nomad_id"], code=sched.EXIT_PAUSED)
+        self.nomad.raw = lambda *a, **k: b"lb: paused for memory: snapshot\n"
+        self.restart()
+        self.s.step()
+        self.assertLessEqual(self.row(jid)["mem"], int((8000 - 1536) / 1.1))      # else it waits there for ever
+
     def test_short_lost_job_does_not_wait(self):
         for n in self.s.all_nodes:
             n.role = "compute"

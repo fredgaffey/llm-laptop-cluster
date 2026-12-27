@@ -1012,6 +1012,8 @@ class Scheduler:
     # ---------------------------------------------------------------- loop
     def step(self) -> None:
         now = time.time()
+        if not self.all_nodes:          # just started: track() needs the laptops' sizes
+            self.all_nodes = self.snapshot(now)
         self.track(now)
         all_nodes = self.snapshot(now)
         self.lease_tick(now)
@@ -2410,8 +2412,13 @@ class Scheduler:
     def may_have_reboot_snap(self, r, now: float) -> bool:
         """A job lost with its laptop that lb-netwatch may have frozen before rebooting."""
         node = next((n for n in self.all_nodes if n.name == r["node"]), None)
+        if node:
+            role = node.role
+        else:                           # already gone from the list, or lb-sched has just restarted
+            seen = self.db().execute("SELECT role FROM seen WHERE node=?", (r["node"],)).fetchone()
+            role = seen["role"] if seen else None
         keys = r.keys()
-        return bool(node and node.role == "compute" and not r["gpu"] and r["started"]
+        return bool(role == "compute" and not r["gpu"] and r["started"]
                     and now - r["started"] >= SNAP_WAIT_MIN_RUN_S
                     and not (r["only"] if "only" in keys else None))
 
