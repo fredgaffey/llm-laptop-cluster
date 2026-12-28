@@ -6,8 +6,9 @@ needs SSH, Ansible or Claude, none of which the hub has:
   lease     ask the hub, then snapshot a baseline of the laptop (packages,
             units, sysctl, /etc hashes, users, cron, ports, disk) and store
             it on the hub.
-  release   the owner says what it left: clean | dirty | wipe.
-  reclaim   for every dirty laptop: decide KEEP / RESTORE / WIPE, then act.
+  release   the owner says what it left: clean | dirty | wipe. The scheduler then
+            puts the laptop back by itself when jobs can use it (lb/returns.py).
+  reclaim   for the laptops it could not: decide KEEP / RESTORE / WIPE, then act.
 
 Deciding, deterministic first:
   1. The owner said: clean -> KEEP, dirty -> RESTORE, wipe -> WIPE.
@@ -25,8 +26,7 @@ sessions opened with it. The normal key still works: it is how Fred and this
 module get in, and agents are told not to use it on a leased laptop.
 Acting:
   KEEP     health check -> ready; failing that, RESTORE now.
-  RESTORE  lazily: only when the pool is full (or --force). Remove the
-           packages added during the lease, re-run the setup plays, health
+  RESTORE  Remove the packages (never their data) added during the lease, re-run the setup plays, health
            check -> ready; failing that -> needs-reinstall.
   WIPE     needs-reinstall at once. TODO(reinstall): boot the USB stick once
            (efibootmgr --bootnext) + reboot; not built yet. Never reboots.
@@ -291,14 +291,19 @@ done
 def health(node: str) -> tuple[bool, list[str]]:
     """Checks over SSH: Tailscale up, disk free, no CPU hogs. The Nomad part
     (client ready + tiny job) is the hub's probe, run by restore_and_check."""
-    problems = []
     try:
         r = ssh(node, "bash -s", HEALTH_SCRIPT.replace("HOG_PCT", str(HOG_PCT)), timeout=60)
     except subprocess.TimeoutExpired:
         return False, ["ssh timed out"]
     if r.returncode != 0 and not r.stdout:
         return False, [f"ssh failed: {r.stderr.strip()[-200:]}"]
-    lines = r.stdout.splitlines()
+    problems = health_problems(r.stdout)
+    return not problems, problems
+
+
+def health_problems(text: str) -> list[str]:
+    """What HEALTH_SCRIPT's output says is wrong (nothing = healthy)."""
+    problems, lines = [], text.splitlines()
     if "ts-ok" not in lines[:1]:
         problems.append("Tailscale not up")
     try:
@@ -310,7 +315,7 @@ def health(node: str) -> tuple[bool, list[str]]:
     hogs = [x for x in lines[2:] if x.strip()]
     if hogs:
         problems.append("CPU hogs: " + "; ".join(hogs[:5]))
-    return not problems, problems
+    return problems
 
 
 def owner_log_tail(owner: str, n: int = 15) -> str:
@@ -451,7 +456,7 @@ def restore(node: str, lease_row: dict | None = None) -> bool:
         added = []
     if added:
         say(f"{node}: removing {len(added)} package(s) added during the lease")
-        r = ssh(node, "sudo -n DEBIAN_FRONTEND=noninteractive apt-get -y -q purge " +
+        r = ssh(node, "sudo -n DEBIAN_FRONTEND=noninteractive apt-get -y -q remove " +
                 " ".join(shlex.quote(p) for p in added), timeout=900)
         if r.returncode != 0:
             say(f"{node}: package removal failed: {r.stderr.strip()[-300:]}")
@@ -490,10 +495,7 @@ def reclaim_once(force: bool = False, judge=claude_judge) -> None:
         if l["decision"] == "KEEP":
             keep(node, "KEEP: " + (l.get("decision_why") or "")[:200])
         elif l["decision"] == "RESTORE":
-            if force or view["pool_full"]:
-                restore(node, l)
-            else:
-                print(f"{node}: RESTORE waits until the pool is full (or --force)")
+            restore(node, l)
 
 
 def main_lease(args) -> int:
@@ -509,9 +511,16 @@ def main_lease(args) -> int:
         revoke_key(args.node)        # first, so nobody is still in when the laptop is handed on
         r = sched.api("DELETE", f"/leases/{args.node}{q}")
         sched.coord_log(f"{r['owner']}: STOP lease of {args.node} (left it {args.state or 'unsaid'})")
+        if r.get("returns_itself"):
+            print(f"{args.node}: released. The scheduler checks it and puts it back in the pool by itself, usually within"
+                  " 5 minutes. Nothing of yours is deleted"
+                  + (": to keep a folder in ~/work past 14 unused days, put a .lb-held file in it." if args.state == "clean" else
+                     ": folders you changed in ~/work are marked held (.lb-held; delete that file when you are done with them).")
+                  + f" To carry on later, lease {args.node} again.")
+            return 0
         print(f"{args.node}: {r['state']} ({r['note']}). No shared jobs go there until reclaim decides;"
               f" you can lease it again as it is meanwhile.")
-        if args.state in ("clean", "wipe"):
+        if args.state in ("clean", "wipe"):     # an older scheduler, which can't do it itself
             reclaim_once()
         return 0
     if not args.reason:

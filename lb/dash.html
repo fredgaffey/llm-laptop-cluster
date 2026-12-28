@@ -394,7 +394,7 @@ async function tick() {
     $("recent").innerHTML = jobTable(d.recent, true);
     $("leasesec").hidden = !d.leases.length;
     $("leases").innerHTML = d.leases.length ? `<table><tr><th>Laptop</th><th>State</th><th>Owner</th><th>Left</th><th>Reason</th></tr>` +
-      d.leases.map(l => `<tr><td>${esc(l.node)}</td><td>${esc(l.state)}</td><td>${esc(l.owner)}</td><td class="num">${dur(l.left_s)}</td><td class="err">${esc(l.reason)}</td></tr>`).join("") + `</table>` : "";
+      d.leases.map(l => `<tr><td>${esc(l.node)}</td><td>${esc(l.state)}</td><td>${esc(l.owner)}</td><td class="num">${dur(l.left_s)}</td><td class="err">${esc(l.needs ? "needs a person: " + l.needs : l.idle_s ? `not used for ${dur(l.idle_s)}: ${l.reason}` : l.reason)}</td></tr>`).join("") + `</table>` : "";
     $("when").textContent = "updated " + new Date().toLocaleTimeString();
   } catch (e) {
     $("when").innerHTML = `<span class="stale">can't reach the scheduler (${esc(e.message)})</span>`;

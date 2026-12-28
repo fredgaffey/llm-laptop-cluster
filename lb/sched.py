@@ -421,12 +421,14 @@ import urllib.parse             # noqa: E402
 import urllib.request           # noqa: E402
 
 from lb import heathub           # noqa: E402
+from lb import returns           # noqa: E402
 
 PORT = 7490
 LOOP_S = 5.0
 FOREIGN_END_S = 600.0          # a Nomad job we didn't place: assume it ends in this long
 PENDING_TIMEOUT_S = 180.0      # sent to Nomad but not placed by then: take it back, try elsewhere
 MAX_ATTEMPTS = 2               # infra failures: first try + one retry on a different laptop
+LABEL_KEEP_S = 14 * 86400      # a --needs label unused this long is forgotten: lb.janitor deletes such files
 LOAD_EVERY_S = 60              # load history: one sample per laptop a minute ...
 LOAD_KEEP_S = 90 * 86400       # ... kept 90 days (~1M small rows)
 EXIT_PAUSED = 76                # lb.submit's guard froze the job to disk (CRIU) for memory: resume it
@@ -444,6 +446,7 @@ LEARNED_BOOKING = True          # book what a kind really uses; the guard freeze
 FILLER_HOLD_S = 120             # after a filler gives way, the new job gets the laptop this long
 FILLER_FEED_S = 60              # how often the scheduler tops up the filler jobs (filler.json)
 REAL_MEM_HEADROOM_MB = 1024    # placement leaves this much of a laptop's measured free RAM untouched
+MEM_FIT_RUNS, MEM_FIT_SHARE, MEM_FIT_MARGIN = 30, 1, 1.25     # what is booked for a kind: mem_fit()
 MEM_LEARN_MIN_RUNS = 3          # past successful runs of a kind before --mem is learned / checked
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
 CANT_RUN_TTL_S = 6 * 3600       # an exit-75 "can't run on X" mark lapses after this, or when X is re-set-up
@@ -456,6 +459,10 @@ TIMEOUT_NO_EST_S = 12 * 3600   # default limit with no --est
 TIMEOUT_GPU_MIN_S = 24 * 3600  # default limit floor for --gpu jobs
 TIMEOUT_MAX_S = 7 * 86400      # hard cap, also for explicit --timeout
 MAX_RETRIES = 5                # --retries cap (retries of the job's own non-zero exits)
+
+
+class NotFound(LookupError):
+    pass
 
 
 OOM_MARK = "lb: killed: used more than its --mem"   # printed by lb.submit's wrapper
@@ -708,6 +715,7 @@ class Scheduler:
         self.raw_nodes: list[dict] = []
         self.starved: list[str] = []
         self.state_dir = os.path.dirname(os.path.abspath(db_path))
+        self._returning: set[int] = set()       # leases whose laptop is being looked at (lb/returns.py)
         self.wake = threading.Event()        # set by enqueue: run a step soon
         with self.db() as c:
             c.executescript(SCHEMA + heathub.SCHEMA)
@@ -727,9 +735,13 @@ class Scheduler:
                               ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
                               ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0"), ("filler", "INT DEFAULT 0"), ("cpu_book", "INT"),
                               ("cores_used", "REAL"), ("back_by", "REAL"), ("heat_speed", "REAL"), ("read_mb", "INT"), ("wrote_mb", "INT"),
-                              ("cache_hits", "INT"), ("cache_misses", "INT")):
+                              ("cache_hits", "INT"), ("cache_misses", "INT"),
+                              ("mem_full", "INT DEFAULT 0")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
+            returns.setup(c)
+
+    say = staticmethod(log)
 
     # ---------------------------------------------------------------- db
     def db(self) -> sqlite3.Connection:
@@ -765,7 +777,7 @@ class Scheduler:
 
     def cached(self) -> dict[str, set[str]]:
         out: dict[str, set[str]] = {}
-        for r in self.db().execute("SELECT node, key FROM cache"):
+        for r in self.db().execute("SELECT node, key FROM cache WHERE updated > ?", (time.time() - LABEL_KEEP_S,)):
             out.setdefault(r["node"], set()).add(r["key"])
         return out
 
@@ -829,7 +841,7 @@ class Scheduler:
         mem = num("mem", 1024, 32, 1000000)
         n_peaks, peak = self.mem_peaks(kind)
         if n_peaks >= MEM_LEARN_MIN_RUNS:
-            fit = max(256, int(peak * 1.25) + 128)
+            fit = max(256, int(peak * 1.25) + 128)      # the limit: roomy. Booked: mem_fit(), tighter
             if spec.get("mem_auto"):
                 mem = fit
                 notes.append(f"--mem {mem} MB learned from this kind's last {n_peaks} runs (peak {peak} MB)")
@@ -890,6 +902,20 @@ class Scheduler:
                 return len(fam), max(fam + [floor, self.mem_killed_floor(prefix, family=True)])
         return len(rows), max(rows + [floor], default=0)
 
+    def mem_fit(self, kind: str) -> int | None:
+        """MB to book for one job of this kind: the highest recent peak (mem_peaks) + 25 % + 128 MB.
+        None = too few runs: book its --mem. Only the booking: a job may still use its --mem,
+        and a run killed for memory is run again booked in full.
+        MEM_FIT_SHARE below 1 books for that share of the last MEM_FIT_RUNS runs instead. Off: with
+        released laptops back at once it saved no waiting and tripled memory kills (28 Dec 2026)."""
+        n, peak = self.mem_peaks(kind)
+        if n < MEM_LEARN_MIN_RUNS:
+            return None
+        if MEM_FIT_SHARE < 1:
+            used = sorted(self.history_of(kind, "peak_mb", MEM_FIT_RUNS)[:MEM_FIT_RUNS])
+            peak = max(used[math.ceil(MEM_FIT_SHARE * len(used)) - 1], self.mem_killed_floor(kind))
+        return max(256, int(peak * MEM_FIT_MARGIN) + 128)
+
     def history_of(self, kind: str, col: str, n: int = 10) -> list[float]:
         """Recent successful runs' `col` for this kind, or else for its name family
         (as in mem_peaks)."""
@@ -921,8 +947,7 @@ class Scheduler:
             "ORDER BY n DESC LIMIT ?", (time.time() - days * 86400, limit)).fetchall()
         out = []
         for r in rows:
-            n_mem, peak = self.mem_peaks(r["kind"])
-            fit = max(256, int(peak * 1.25) + 128) if n_mem >= MEM_LEARN_MIN_RUNS else None
+            fit = self.mem_fit(r["kind"])
             out.append({"kind": r["kind"], "runs": r["n"], "mem_asked_mb": round(r["mem_ask"] or 0),
                         "mem_peak_mb": r["peak"], "mem_booked_mb": min(fit, round(r["mem_ask"])) if fit else None,
                         "cores_asked": round((r["cpu_ask"] or 0) / 1000, 1), "cores_used": r["cores"],
@@ -1110,12 +1135,11 @@ class Scheduler:
         queue = []
         for r in rows.values():
             j = job_from_row(r)
-            # Book what this kind really uses (Google Autopilot style): recent peak
-            # + 25 %, when that's under its --mem. Its limit stays its --mem.
+            # Book what this kind really uses (Google Autopilot style; mem_fit),
+            # when that's under its --mem. Its limit stays its --mem.
             if r["kind"] not in fits:
-                n_runs, peak = self.mem_peaks(r["kind"])
-                fits[r["kind"]] = max(256, int(peak * 1.25) + 128) if n_runs >= MEM_LEARN_MIN_RUNS else None
-            resuming = "resume" in r.keys() and r["resume"]
+                fits[r["kind"]] = self.mem_fit(r["kind"])
+            resuming = r["resume"] or r["mem_full"]        # or killed for memory before: book all it may use
             if LEARNED_BOOKING and not resuming and fits[r["kind"]] and fits[r["kind"]] < j.mem and not j.exclusive:
                 j.mem = fits[r["kind"]]
             self._book[r["id"]] = j.mem
@@ -1529,13 +1553,19 @@ class Scheduler:
             return
         retries = (r["retries"] if "retries" in keys else 0) or 0
         infra = is_infra_failure(code, client_status)
+        more: dict = {}
         oom = next((ln.strip() for ln in (err or "").splitlines() if ln.startswith(OOM_MARK)), None)
         if oom:
-            # Over its --mem: the same job would be killed on any laptop, so no retry.
+            # Over its --mem: once more with twice as much (all of it booked), then it is final.
             error = oom[len("lb: "):]
-            retry = False
-            why = f"exit {code}: {error}"
+            top = max((n.mem_total for n in (self.all_nodes or self.nodes)
+                       if n.role != "daily" and r["only"] in (None, "", n.name)), default=0)
+            more["mem"] = min(r["mem"] * 2, int((top - 1536) / 1.1))      # its limit is --mem + 10 %, 1.5 GB under the RAM
+            retry = r["mem_full"] != 2 and more["mem"] > r["mem"] * 1.1
+            why = f"exit {code}: {error}" + (f"; once more with --mem {more['mem']} MB" if retry else "")
         elif infra:
+            if code == 137:          # killed outright, maybe because the laptop ran short: book all of its --mem
+                more["mem"] = r["mem"]
             retry = attempt < max(MAX_ATTEMPTS, 1 + retries)
             why = f"infrastructure failure ({error})"
         else:
@@ -1548,6 +1578,7 @@ class Scheduler:
         if retry:
             self.update(r["id"], ("dispatched", "running"), state="queued", tried=json.dumps(tried),
                         node=None, nomad_id=None, alloc_id=None, started=None, error=error,
+                        **({**more, "mem_full": 2 if oom else 1} if more else {}),   # 1: book all of its --mem; 2: raised once
                         stdout_tail=out, stderr_tail=err, attempt_log=json.dumps(hist))
             log("failed", r["id"], "on", r["node"], error, "- retrying elsewhere:", why)
         else:
@@ -2088,7 +2119,7 @@ class Scheduler:
                 # Same owner again: its setup is still there, no drain needed.
                 self.set_meta(name, owner)
                 return self.set_state(cur, "leased", expires=now + secs, released=None, owner_state=None,
-                                      decision=None, decision_why=None,
+                                      decision=None, decision_why=None, needs=None, looked=None, tries=0, active=now,
                                       reason=reason or cur["reason"], note="re-leased while dirty")
             raise ValueError(f"{name} is {cur['state']} (owner {cur['owner']})")
         warning = SERVER_WARNING if self.is_server(n) else None
@@ -2136,9 +2167,9 @@ class Scheduler:
         r = self.must_lease(name)
         if r["state"] in ("draining", "leased"):
             raise ValueError(f"{name} is still leased to {r['owner']}: release it first")
-        return self.set_state(r, "restoring", note="restore started")
+        return self.set_state(r, "restoring", note="restore started", looked=time.time(), needs=None)
 
-    def probe(self, name: str, timeout: float = 120) -> dict:
+    def probe(self, name: str, timeout: float = 120, command: str | None = None) -> dict:
         """The health-check part that goes through Nomad: client ready, and a
         tiny pinned job runs there. Nomad eligibility goes on for this; lb-sched
         still places no shared jobs there while the lease row is 'restoring'.
@@ -2152,8 +2183,9 @@ class Scheduler:
         self.set_eligible(name, True)
         nomad_id = f"{NOMAD_PREFIX}probe-{name}-{secrets.token_hex(2)}"
         row = {"id": nomad_id, "name": "lb-probe", "kind": "lb-probe", "origin": "lb-sched",
-               "command": json.dumps(["bash", "-c", "echo probe-ok $(hostname) $(nproc)"]),
-               "cpu": 100, "mem": 64, "gpu": 0, "inputs": "{}", "battery_ok": 1}
+               "command": json.dumps(["bash", "-c", command or "echo probe-ok $(hostname) $(nproc)"]),
+               "owner": "lb-sched", "trusted": 1,          # as fred, also where jobs get their own user
+               "cpu": 1000 if command else 100, "mem": 512 if command else 64, "gpu": 0, "inputs": "{}", "battery_ok": 1}
         job = nomad_job(row, name, nomad_id)
         job["Job"]["Constraints"] = [c for c in job["Job"]["Constraints"] if c["LTarget"] != "${meta.accepts}"]
         result = {"ok": False, "error": "probe job did not finish in time"}
@@ -2167,6 +2199,10 @@ class Scheduler:
                     out = self.logs(a["ID"], "stdout")
                     ok = a["ClientStatus"] == "complete" and "probe-ok" in out
                     result = {"ok": ok, "output": out.strip()[-200:]}
+                    if command:                # its whole output, not only the end
+                        result["output"] = self.nomad.raw(
+                            "GET", f"/v1/client/fs/logs/{a['ID']}?task=main&type=stdout&plain=true&origin=start&offset=0",
+                            timeout=30).decode("utf-8", "replace")
                     if not ok:
                         result["error"] = f"probe job {a['ClientStatus']}"
                     break
@@ -2186,7 +2222,7 @@ class Scheduler:
             raise ValueError(f"{name}'s Nomad client is {n.get('Status')}, not ready")
         self.set_eligible(name, True)
         self.set_meta(name, None)
-        return self.set_state(r, "ready", restored=time.time(), note=("back in the pool: " + why)[:500])
+        return self.set_state(r, "ready", restored=time.time(), needs=None, note=("back in the pool: " + why)[:500])
 
     def needs_reinstall(self, name: str, why: str, decision: str | None = None) -> dict:
         r = self.must_lease(name)
@@ -2221,6 +2257,7 @@ class Scheduler:
 
     def lease_tick(self, now: float) -> None:
         """draining -> leased once Nomad has finished draining; expiry -> dirty."""
+        returns.tick(self, now)
         rows = self.db().execute("SELECT * FROM leases WHERE state IN ('draining','leased')").fetchall()
         if not rows:
             return
@@ -2290,6 +2327,7 @@ class Scheduler:
     def lease_view(self, r) -> dict:
         d = dict(r)
         d["left_s"] = round(d["expires"] - time.time()) if d["state"] in ("draining", "leased") else None
+        d.update(returns_itself=True, idle_s=returns.idle_s(r, time.time()))
         d.update(self.lease_entry(r))
         return d
 
@@ -2299,7 +2337,7 @@ class Scheduler:
         what = " ".join((r["reason"] or r["owner"] or "?").split())
         what = what if len(what) <= 80 else what[:79] + "…"
         title = {"draining": f"Leased (running jobs finish first): {what}", "leased": f"Leased: {what}",
-                 "dirty": f"Waiting to be put back after: {what}", "restoring": f"Being put back after: {what}",
+                 "dirty": f"{'Needs a person' if r['needs'] else 'Waiting to be put back'} after: {what}", "restoring": f"Being put back after: {what}",
                  "needs-reinstall": f"Needs reinstalling after: {what}"}.get(r["state"], f"Lease ({r['state']}): {what}")
         raw = next((n for n in self.raw_nodes if n["Name"] == r["node"]), None)
         m = node_from_nomad(raw, {}, [], None, time.time(), {}, 1.0, set()) if raw else None
@@ -2401,6 +2439,7 @@ class Scheduler:
             out.append({"node": "wombat", "level": "warning", "kind": "metrics", "since": ms.get("at") or now,
                         "text": "The measurement database (lb-metrics) has stopped; laptops keep their readings meanwhile."})
         from lb import proposals as PR
+        out += returns.alerts(self, now)
         out += PR.alerts(self.db())             # caretaker fixes waiting for Fred's yes
         return out
 
@@ -2586,7 +2625,7 @@ class Scheduler:
                           (k, a["text"], a["level"], now, now))
                 why.append("new " + k)
                 log("ALERT", a["text"])
-            elif now - (r["last_push"] or 0) > self.REPUSH_S:
+            elif now - (r["last_push"] or 0) > self.REPUSH_S and not a.get("once"):
                 c.execute("UPDATE alert_state SET last_push=?, text=? WHERE key=?", (now, a["text"], k))
                 why.append("still " + k)
         for k in old:
@@ -2618,7 +2657,7 @@ class Scheduler:
 
     HW_FIELDS = {"load1": float, "temp_c": int, "battery": int, "on_ac": bool,
                  "mem_avail_gb": float, "disk_free_gb": float,
-                 "mem_total_gb": float, "boinc_mem_gb": float}
+                 "mem_total_gb": float, "boinc_mem_gb": float, "logins": int}
 
     def known_nodes(self) -> set[str]:
         """Laptops Nomad lists, or ever did (a leased one's Nomad may be stopped)."""
@@ -2640,6 +2679,7 @@ class Scheduler:
                     pass
         rec["at"] = time.time()
         self.hw[node] = rec
+        returns.activity(self, node, rec)
         return {"ok": True}
 
     def dash_data(self) -> dict:

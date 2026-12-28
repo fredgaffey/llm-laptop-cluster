@@ -418,8 +418,9 @@ python3 -m lb.sched lease --release numbat --state clean   # say what you left: 
   `rsync -e "ssh -F ..."` too). It uses a key made for that lease only. Releasing removes the key and ends its
   logins, and the laptop refuses it after the lease's end time. Don't use plain `ssh NAME` on a laptop you
   leased: that is Fred's own key. `lease --extend` keeps the same key working longer.
-- After release it is *dirty*: no shared jobs, but you can lease it again as it is. It is
-  restored (packages you added removed, setup plays re-run) only when the pool needs it.
+- After release the scheduler checks the laptop and puts it back in the pool by itself, usually within
+  5 minutes. Nothing of yours is deleted: folders you changed in ~/work are marked `.lb-held` (not after
+  `--state clean`). Delete that file when you no longer need the folder. To carry on, lease it again.
 - wombat runs Nomad and lb-sched: lease it only if nothing else will do, and never stop or
   reconfigure Nomad, lb-sched or Tailscale there or reboot it.
 - Don't lease to get "more CPU": shared jobs do that. Lease only for root/system work.
