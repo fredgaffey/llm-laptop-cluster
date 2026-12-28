@@ -242,7 +242,17 @@ def past(hub, kind, peaks, mem=8000):
                          (f"{kind}-{i}", kind, mem, p, float(i + 1)))
 
 
-def test_booking_ignores_one_odd_run_and_unknown_kinds_book_all(hub):
+def test_booking_is_the_highest_of_the_last_ten_peaks(hub):
+    past(hub, "fea", [7000] + [1000] * 9 + [1200])       # the 7000 is 11 runs ago
+    assert hub.mem_fit("fea") == int(1200 * 1.25) + 128 and hub.mem_fit("new") is None
+    hub.db().execute("INSERT INTO jobs (id, kind, state, mem, finished, error) VALUES ('k','fea','failed',4000,?,?)",
+                     (time.time(), sched.OOM_ERROR + " 4000 MB"))
+    assert hub.mem_fit("fea") == int(4000 * 1.25) + 128
+
+
+def test_tighter_booking_ignores_one_odd_run_and_unknown_kinds_book_all(hub, monkeypatch):
+    monkeypatch.setattr(sched, "MEM_FIT_SHARE", 0.9)      # off by default
+    monkeypatch.setattr(sched, "MEM_FIT_MARGIN", 1.15)
     past(hub, "fea", [1000] * 19 + [7000])
     assert hub.mem_fit("fea") == 1278 and hub.mem_fit("new") is None
     a = hub.enqueue({"command": ["x"], "kind": "fea", "mem": 5000}, "t")["id"]
@@ -269,7 +279,7 @@ def test_memory_kill_is_run_again_once_with_more_then_fails_loudly(hub):
     assert (r["state"], r["mem"]) == ("queued", 6000)
     hub.step()
     r = hub.db().execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
-    assert (r["state"], r["mem_book"]) == ("dispatched", 6000)         # all of it booked, not the learned 1278
+    assert (r["state"], r["mem_book"]) == ("dispatched", 6000)         # all of it booked, not the learned 1378
     r = end(hub, jid, sched.OOM_MARK + " 6000 MB\n")
     assert r["state"] == "failed" and sched.OOM_ERROR in r["error"]
 

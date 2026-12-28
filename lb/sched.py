@@ -446,7 +446,7 @@ LEARNED_BOOKING = True          # book what a kind really uses; the guard freeze
 FILLER_HOLD_S = 120             # after a filler gives way, the new job gets the laptop this long
 FILLER_FEED_S = 60              # how often the scheduler tops up the filler jobs (filler.json)
 REAL_MEM_HEADROOM_MB = 1024    # placement leaves this much of a laptop's measured free RAM untouched
-MEM_FIT_RUNS, MEM_FIT_SHARE, MEM_FIT_MARGIN = 30, 0.9, 1.15     # what is booked for a kind: mem_fit()
+MEM_FIT_RUNS, MEM_FIT_SHARE, MEM_FIT_MARGIN = 30, 1, 1.25     # what is booked for a kind: mem_fit()
 MEM_LEARN_MIN_RUNS = 3          # past successful runs of a kind before --mem is learned / checked
 EXIT_CANT_RUN_HERE = 75         # EX_TEMPFAIL: "this laptop can't run me" -> elsewhere, never back here
 CANT_RUN_TTL_S = 6 * 3600       # an exit-75 "can't run on X" mark lapses after this, or when X is re-set-up
@@ -903,15 +903,18 @@ class Scheduler:
         return len(rows), max(rows + [floor], default=0)
 
     def mem_fit(self, kind: str) -> int | None:
-        """MB to book for one job of this kind: 9 in 10 of its recent runs (or its name
-        family's) stayed under this, + 15 % + 128 MB. None = too few runs: book its --mem.
-        Only the booking: a job may still use its --mem, and a run killed for memory is
-        run again booked in full."""
-        used = sorted(self.history_of(kind, "peak_mb", MEM_FIT_RUNS)[:MEM_FIT_RUNS])
-        if len(used) < MEM_LEARN_MIN_RUNS:
+        """MB to book for one job of this kind: the highest recent peak (mem_peaks) + 25 % + 128 MB.
+        None = too few runs: book its --mem. Only the booking: a job may still use its --mem,
+        and a run killed for memory is run again booked in full.
+        MEM_FIT_SHARE below 1 books for that share of the last MEM_FIT_RUNS runs instead. Off: with
+        released laptops back at once it saved no waiting and tripled memory kills (28 Dec 2026)."""
+        n, peak = self.mem_peaks(kind)
+        if n < MEM_LEARN_MIN_RUNS:
             return None
-        peak = used[math.ceil(MEM_FIT_SHARE * len(used)) - 1]
-        return max(256, int(peak * MEM_FIT_MARGIN) + 128, self.mem_killed_floor(kind))
+        if MEM_FIT_SHARE < 1:
+            used = sorted(self.history_of(kind, "peak_mb", MEM_FIT_RUNS)[:MEM_FIT_RUNS])
+            peak = max(used[math.ceil(MEM_FIT_SHARE * len(used)) - 1], self.mem_killed_floor(kind))
+        return max(256, int(peak * MEM_FIT_MARGIN) + 128)
 
     def history_of(self, kind: str, col: str, n: int = 10) -> list[float]:
         """Recent successful runs' `col` for this kind, or else for its name family

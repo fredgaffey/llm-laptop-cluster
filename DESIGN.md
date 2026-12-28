@@ -269,8 +269,10 @@ isolates and enforces the battery rule. Classic HEFT-style list scheduling. Exam
   `--direct` = old raw Nomad submit). `python3 -m lb.sched status | wait ID | show ID |
   cancel ID`.
 
-- **Memory booked** (`mem_fit`): 9 in 10 of a kind's last 30 runs (or its name family's) stayed
-  under it, + 15 % + 128 MB, never over `--mem`; fewer than 3 runs: the full `--mem`. Only the
+- **Memory booked** (`mem_fit`): the highest peak of a kind's last 10 runs (or its name family's
+  last 30) + 25 % + 128 MB, never over `--mem`; fewer than 3 runs: the full `--mem`. Tighter (9 in 10
+  runs + 15 %: `MEM_FIT_SHARE, MEM_FIT_MARGIN = 0.9, 1.15`) is off: replaying 26-28 Dec, it saved no
+  waiting once released laptops came back at once, and tripled out-of-memory retries. Only the
   booking shrinks: a job may still use its whole `--mem`. Killed over `--mem`: run again once with
   double, all of it booked. Killed because the laptop ran short: again with its full `--mem` booked.
 - **Cached files** (`--needs` labels): lb.janitor looks daily, by name, whether the files it has
