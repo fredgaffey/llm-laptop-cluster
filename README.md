@@ -78,6 +78,7 @@ one queue that agents can use safely without a human in the loop:
 | `lb/sched.py` | The scheduler on the hub: queue, placement, learning, report cards, alerts, HTTP API and dashboard |
 | `lb/submit.py` | `python3 -m lb.submit`: queue a command, push a small folder with it, `--wait` |
 | `lb/idle.py` | The watcher on the daily laptops: away / active / GPU in use, preempts politely |
+| `lb/collect.py`, `lb/metrics*.py`, `lb/macsave.py` | Measurements: collector on each laptop, database on the hub, SQL and reports on :7493, time saved for the Mac, backup |
 | `lb/ledger.py`, `lb/usagedb.py` | Claude plan usage: readings, history, pacing advice |
 | `lb/caretaker.py`, `lb/proposals.py` | The caretaker, and the propose, approve on dashboard, run flow |
 | `lb/skills.py`, `skills/shard-compute/` | The Claude skill agents read, served by the hub with versions and an installer |
@@ -88,7 +89,7 @@ one queue that agents can use safely without a human in the loop:
 | `install-usb/` | Hands-free Ubuntu installer stick that turns a wiped laptop into a cluster node |
 | `DESIGN.md`, `ONBOARDING.md`, `NODES.md` | How it was designed and why, adding a laptop, the machines |
 
-Python standard library only, apart from the off-the-shelf services
+Python standard library only, apart from DuckDB for questions to the measurements and the off-the-shelf services
 (Nomad, Tailscale, systemd, CRIU, proxpi).
 
 ## Using it (agents and people)
@@ -106,6 +107,11 @@ python3 -m lb.sched logs <id>
 # What the cluster is doing
 python3 -m lb.sched status
 curl -s http://<hub>:7490/cluster
+
+# Heat limits: normal is easy on the batteries; a sprint runs hotter and ends by itself
+python3 -m lb.sched heat status
+python3 -m lb.sched heat sprint --for 20h --reason "big render" --by NAME   # at most 2 days, renewable
+python3 -m lb.sched heat normal
 
 # Working on a daily laptop by hand: no new jobs there (running ones finish)
 python3 -m lb.sched reserve deb --hours 3 --note "GPU work by hand"

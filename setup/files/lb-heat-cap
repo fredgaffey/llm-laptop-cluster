@@ -1,0 +1,28 @@
+#!/bin/sh
+# lb-heat-cap: the only root part of lb-heat. Two uses, anything else is refused:
+#   lb-heat-cap set N   (N = 40..100) CPU top speed = N % of what each core may do now
+#   lb-heat-cap reset   back to the kernel's default (no cap)
+# Writes scaling_max_freq only; turbo switches (emu, possum) are read, never changed.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+CPU=/sys/devices/system/cpu
+usage() { echo "usage: lb-heat-cap set 40..100 | reset" >&2; exit 2; }
+case "$#:${1-}" in
+  1:reset) pct=100 ;;
+  2:set) case "$2" in 100|[4-9][0-9]) pct=$2 ;; *) usage ;; esac ;;
+  *) usage ;;
+esac
+no_turbo=0
+[ ! -r "$CPU/intel_pstate/no_turbo" ] || read -r no_turbo < "$CPU/intel_pstate/no_turbo"
+for p in "$CPU"/cpufreq/policy[0-9]*; do
+  [ -w "$p/scaling_max_freq" ] || continue
+  read -r top < "$p/cpuinfo_max_freq"
+  if [ "$pct" -lt 100 ]; then
+    if [ "$no_turbo" = 1 ] && [ -r "$p/base_frequency" ]; then
+      read -r base < "$p/base_frequency"
+      [ "$base" -ge "$top" ] || top=$base
+    fi
+    top=$((top * pct / 100))
+  fi
+  echo "$top" > "$p/scaling_max_freq"
+done
