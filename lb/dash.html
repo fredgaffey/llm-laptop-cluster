@@ -217,7 +217,7 @@ function batteryTable(rows) {
       <td class="num">${b.change_pct == null ? "–" : `${b.change_pct > 0 ? "+" : ""}${b.change_pct} since ${esc(b.since)}`}</td>
       <td class="num">${b.cycles_ok ? v(b.cycles) : "?"}</td><td class="num">${v(b.charge_pct, "%")}</td><td>${esc(b.charge_limit)}</td>
       <td class="num">${b.battery_temp_c == null ? "no sensor" : b.battery_temp_c + "°C"}</td>
-      <td>${b.doubts.length ? "unreliable: " + b.doubts.map(esc).join("; ") : ""}
+      <td>${b.doubts.length ? (b.health_ok ? "" : "health unreliable: ") + b.doubts.map(esc).join("; ") : ""}
         ${b.history.length > 1 ? `<details style="padding:0"><summary>${b.history.length} days</summary>${b.history.slice(-60).reverse().map(h => `${esc(h[0])}: ${v(h[1], "%")}, charge ${v(h[3], "%")}`).join("<br>")}</details>` : ""}</td></tr>`).join("") + `</table></div>`;
 }
 function nodeCard(n) {
