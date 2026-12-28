@@ -492,6 +492,25 @@ def build_job(*, name: str, command: list[str], origin: str, cpu: int = 1000, me
     }}
 
 
+GENERIC_NAMES = {"bash", "sh", "zsh", "env", "python", "python3", "node", "npm", "npx", "make", "job", "test", "run"}
+
+
+def name_hints(name: str | None, kind: str | None) -> list[str]:
+    """What to improve in a job's name and kind, for whoever reads the queue. Advice only."""
+    out = []
+    first = (name or "").split("-")[0]
+    if not name or name.lower() in GENERIC_NAMES:
+        out.append("give it a name: -n PROJECT-TASK-PART, e.g. -n relift-check-structs-2of8")
+    elif "-" not in name or (len(first) < 4 and first != "lb"):
+        out.append(f"'{name}' doesn't say what it is: use PROJECT-TASK-PART, e.g. relift-check-structs-2of8")
+    elif re.search(r"\d{9,}", name):
+        out.append(f"'{name}' has a raw timestamp in it: use a date or a word, e.g. lb-replay-24dec-2of4")
+    if kind and re.search(r"-\d+$", kind):
+        out.append(f"--kind '{kind}' ends in a number, so the scheduler can't learn from earlier runs: "
+                   f"put the number in -n and use --kind {re.sub(r'(-r?[0-9]+)+$', '', kind)}")
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="lb-submit", usage="lb-submit [options] -- command ...")
     ap.add_argument("-n", "--name")
@@ -550,6 +569,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(str(e))
 
     origin = args.origin or local_origin()
+    for hint in name_hints(args.name, args.kind):
+        print(f"lb.submit: naming: {hint}", file=sys.stderr)
     name = args.name or re.sub(r"[^a-z0-9-]", "-", os.path.basename(command[0]).lower())
     if args.perf:
         if args.cpu > 4000:

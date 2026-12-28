@@ -224,6 +224,12 @@ Batches: give every piece the same `--group NAME`, then
 node, run_s, attempts), `status --group NAME`, `cancel --group NAME`.
 `status --owner X --kind Y --limit N` filters; `lb.sched kinds [--kind Y]` shows learned
 run times per laptop.
+- **Name every job so Fred can read the queue: `-n PROJECT-TASK-PART`.** Say which project, what it
+  does, and which piece: `relift-check-structs-2of8`, `hbc2js-hunt-loops-3of30`, `lb-replay-24dec-2of4`.
+  Spell words out. No private abbreviations (`plc`, `sad`, `t1`), bare `bash` or `python3`, raw
+  timestamps or commit hashes. Pieces are `2of8`, not just `2`. Always set `--group` for a batch.
+  `--kind` is `PROJECT-TASK` with no piece number, round or date, or nothing is learned from
+  earlier runs. `lb.submit` prints a `naming:` hint when a name is unclear: fix it from the next job on.
 - `--kind`: name the *sort* of work consistently (e.g. `hbc2js-tests`), so run times are
   learned; `--est` seconds on an average laptop for a new kind. `--wait` on submit =
   submit + wait.
@@ -408,6 +414,10 @@ python3 -m lb.sched lease --release numbat --state clean   # say what you left: 
 - **Say honestly what you left**: `clean` (nothing system-wide changed), `dirty` (packages
   or config the setup plays can redo), `wipe` (kernel, sources, users, anything odd). If
   you say nothing, a diff against the baseline (and maybe a small Claude check) decides.
+- **Log in with the command `lease` prints** (`ssh -F ~/.config/lb/lease-keys/NAME.conf NAME`; `scp -F` and
+  `rsync -e "ssh -F ..."` too). It uses a key made for that lease only. Releasing removes the key and ends its
+  logins, and the laptop refuses it after the lease's end time. Don't use plain `ssh NAME` on a laptop you
+  leased: that is Fred's own key. `lease --extend` keeps the same key working longer.
 - After release it is *dirty*: no shared jobs, but you can lease it again as it is. It is
   restored (packages you added removed, setup plays re-run) only when the pool needs it.
 - wombat runs Nomad and lb-sched: lease it only if nothing else will do, and never stop or
