@@ -384,6 +384,26 @@ States: ready -> draining -> leased -> dirty -> restoring -> ready (or needs-rei
   (deb, as a user service) for expiry to be handled unattended; until then expired leases
   stay dirty (safe: no shared jobs go there) until someone runs `reclaim`.
 
+## Heat limits and battery health (28 Dec 2026)
+
+The laptops live on the charger and ran at 80-96 C under load, which ages batteries.
+- **On the laptop** (`lb/heat.py`, service `lb-heat`, unprivileged): holds a target CPU
+  temperature by lowering `scaling_max_freq` in small steps (works on the Intel laptops and
+  on emu's acpi-cpufreq). Steps down above target+2, back up below target-4. The root part,
+  `setup/files/lb-heat-cap`, takes `set 40..100` or `reset` only. systemd resets the cap
+  however the service ends. Turbo switches (emu, possum: `setup/boinc.yml`) are not touched.
+- **On the hub** (`lb/heathub.py`): mode, targets (with the evidence for them), and a gate:
+  a laptop still 3 C over target 3 minutes after its cap reached the floor has a quarter of
+  its cores held back from new jobs, then another. Running jobs are never touched, and time
+  lost to a cap doesn't count towards a job's limit.
+- **Modes**: normal; sprint (90 C) always has an end, kept by the hub and by each laptop.
+  95 C drops the cap to its floor in both.
+- **Learning**: run times are learned at full speed (measured time x estimated speed under
+  the cap) and slowed again by the current cap when placing. The same estimate is used both
+  ways, so its error mostly cancels while the cap stays similar.
+- **Battery health** once a day per machine (`battery_health` table). CPU temperature is only
+  a stand-in for battery temperature: none of the Linux laptops has a battery sensor.
+
 ## Next: self-hosting (Fred, 2026-12-21; after the cluster works)
 
 - Migrate off DigitalOcean onto the compute laptops, served via Cloudflare Tunnel on

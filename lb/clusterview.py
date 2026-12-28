@@ -84,6 +84,7 @@ def overview(sched) -> dict:
         root = next((f for f in (dk or {}).get("df", []) if f["mount"] == "/"), None)
         machines.append({
             "name": n["name"], "role": n.get("role"), "down": bool(n.get("down")),
+            "state": n.get("state"), "lease": n.get("lease"), "off": n.get("off"), "heat": n.get("heat"),
             "in_pool": n.get("in_pool"), "cores": n.get("cores"),
             "load1": hw.get("load1"), "temp_c": hw.get("temp_c"), "battery": hw.get("battery"),
             "on_ac": hw.get("on_ac"),

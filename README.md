@@ -107,6 +107,11 @@ python3 -m lb.sched logs <id>
 python3 -m lb.sched status
 curl -s http://<hub>:7490/cluster
 
+# Heat limits: normal is easy on the batteries; a sprint runs hotter and ends by itself
+python3 -m lb.sched heat status
+python3 -m lb.sched heat sprint --for 7d
+python3 -m lb.sched heat normal
+
 # Working on a daily laptop by hand: no new jobs there (running ones finish)
 python3 -m lb.sched reserve deb --hours 3 --note "GPU work by hand"
 ```

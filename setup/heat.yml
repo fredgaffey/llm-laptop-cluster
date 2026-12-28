@@ -1,0 +1,92 @@
+# lb-heat on the compute laptops: holds a target CPU temperature with a gentle speed cap
+# (lb/heat.py) and records battery health. Install lb-sched first (sched.yml): it hands
+# out the mode and targets (lb/heathub.py). Never touches jobs.
+#   ansible-playbook heat.yml [--limit NAME] -e @<become-vars>
+# Undo (also lifts the cap):
+#   ansible-playbook heat.yml [--limit NAME] -e heat_remove=true -e @<become-vars>
+- hosts: linux
+  become: true
+  tasks:
+    - name: Only on compute laptops
+      ansible.builtin.meta: end_host
+      when: role != "compute"
+
+    - name: Remove lb-heat
+      when: heat_remove | default(false) | bool
+      block:
+        - name: Service off (its stop step lifts the cap)
+          ansible.builtin.shell: |
+            systemctl disable --now lb-heat 2>/dev/null || true
+            [ ! -x /usr/local/sbin/lb-heat-cap ] || /usr/local/sbin/lb-heat-cap reset
+        - name: Files gone
+          ansible.builtin.file: {path: "{{ item }}", state: absent}
+          loop:
+            - /etc/systemd/system/lb-heat.service
+            - /etc/sudoers.d/lb-heat
+            - /usr/local/bin/lb-heat
+            - /usr/local/sbin/lb-heat-cap
+        - name: User gone
+          ansible.builtin.user: {name: lb-heat, state: absent}
+        - ansible.builtin.systemd: {daemon_reload: true}
+        - ansible.builtin.meta: end_host
+
+    - name: Service user (no login, no home)
+      ansible.builtin.user:
+        name: lb-heat
+        system: true
+        shell: /usr/sbin/nologin
+        home: /nonexistent
+        create_home: false
+
+    - name: Root helper (set 40..100, or reset)
+      ansible.builtin.copy: {src: files/lb-heat-cap, dest: /usr/local/sbin/lb-heat-cap, owner: root, group: root, mode: "0755"}
+
+    - name: lb-heat may run that helper as root, nothing else
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/lb-heat
+        owner: root
+        group: root
+        mode: "0440"
+        validate: visudo -cf %s
+        content: |
+          lb-heat ALL=(root) NOPASSWD: /usr/local/sbin/lb-heat-cap
+
+    - name: lb-heat program
+      ansible.builtin.copy: {src: ../lb/heat.py, dest: /usr/local/bin/lb-heat, owner: root, group: root, mode: "0755"}
+      notify: restart lb-heat
+
+    - name: lb-heat service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-heat.service
+        mode: "0644"
+        content: |
+          # Managed by load_balancer/setup/heat.yml
+          [Unit]
+          Description=Hold a target CPU temperature (lb-heat)
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=lb-heat
+          Environment=LB_SCHED_URL=http://{{ nomad_server_ip }}:7490 LB_NODE={{ inventory_hostname }}
+          ExecStart=/usr/bin/python3 -I /usr/local/bin/lb-heat
+          # Runs however it ended (stopped, crashed, killed, hung): the cap never outlives it.
+          ExecStopPost=+/usr/local/sbin/lb-heat-cap reset
+          Restart=always
+          RestartSec=5
+          WatchdogSec=90
+          NotifyAccess=main
+          MemoryMax=60M
+          ProtectHome=true
+          PrivateTmp=true
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart lb-heat
+
+    - name: lb-heat on
+      ansible.builtin.systemd: {name: lb-heat, enabled: true, state: started, daemon_reload: true}
+
+  handlers:
+    - name: restart lb-heat
+      ansible.builtin.systemd: {name: lb-heat, state: restarted, daemon_reload: true}

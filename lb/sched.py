@@ -71,6 +71,7 @@ class Node:
     cached: set[str] = dataclasses.field(default_factory=set)   # dependency keys held here
     # (start, end, cpu, mem) of queued jobs booked to start here later
     held: list[tuple[float, float, int, int]] = dataclasses.field(default_factory=list)
+    heat_speed: float = 1.0    # share of full speed left under its heat cap now (lb/heathub.py)
 
 
 @dataclasses.dataclass
@@ -196,7 +197,7 @@ def run_s(job: Job, node: Node, hist: History, speeds: dict[str, float]) -> floa
     total_cores = max(node.cores or node.cpu_total / CPU_PER_CORE, 1.0)
     idle_cores = node.idle_frac * total_cores
     share = max(min(idle_cores / cores, 1.0), 0.25)
-    return base / share
+    return base / share / node.heat_speed     # history is kept at full speed (finish())
 
 
 def free_at(node: Node, t: float) -> tuple[int, int]:
@@ -418,6 +419,8 @@ import threading                # noqa: E402
 import urllib.error             # noqa: E402
 import urllib.parse             # noqa: E402
 import urllib.request           # noqa: E402
+
+from lb import heathub           # noqa: E402
 
 PORT = 7490
 LOOP_S = 5.0
@@ -681,6 +684,8 @@ class Scheduler:
         self._local = threading.local()
         self.lock = threading.Lock()        # guards the snapshot below
         self.hw: dict[str, dict] = {}        # per-laptop hardware report (lb-screen), for the dashboard
+        self.heat: dict[str, dict] = {}       # per-laptop heat report (lb-heat): speed cap, temperature
+        self.heat_gate: dict[str, dict] = {}  # hot laptops whose free cores are held back (lb/heathub.py)
         self.nodes: list[Node] = []           # the pool plan() uses now
         self.all_nodes: list[Node] = []       # every ready node, daily ones too (for status)
         self.node_info: dict[str, dict] = {}   # name -> {"id", "detail", "detail_at"}
@@ -690,7 +695,7 @@ class Scheduler:
         self.state_dir = os.path.dirname(os.path.abspath(db_path))
         self.wake = threading.Event()        # set by enqueue: run a step soon
         with self.db() as c:
-            c.executescript(SCHEMA)
+            c.executescript(SCHEMA + heathub.SCHEMA)
             # Columns added after the first deploy (CREATE TABLE IF NOT EXISTS
             # won't add them to an existing database).
             cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
@@ -706,7 +711,7 @@ class Scheduler:
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"), ("cannot_at", "TEXT DEFAULT '{}'"),
                               ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
                               ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0"), ("filler", "INT DEFAULT 0"), ("cpu_book", "INT"),
-                              ("cores_used", "REAL"), ("back_by", "REAL")):
+                              ("cores_used", "REAL"), ("back_by", "REAL"), ("heat_speed", "REAL")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -1033,9 +1038,12 @@ class Scheduler:
         # jobs) or their GPU is free (--gpu jobs).
         nodes = [n for n in all_nodes if n.name not in held
                  and (n.role != "daily" or n.cpu_ok or n.gpu_ok)]
+        for n in all_nodes:
+            n.heat_speed = heathub.speed_now(self, n.name, n.cores, now)
         with self.lock:
             self.nodes = nodes
             self.all_nodes = all_nodes
+        planned = heathub.hold_back(self, nodes, now)      # every step, so a quiet queue still cools the gate
         self.note_seen(all_nodes, now)
         rows = {r["id"]: r for r in self.db().execute("SELECT * FROM jobs WHERE state='queued'")}
         for jid, r in list(rows.items()):        # waiting for its laptop to come back with a snapshot
@@ -1060,6 +1068,11 @@ class Scheduler:
                 avail_mb = (hw["mem_avail_gb"] + (hw.get("boinc_mem_gb") or 0)) * 1024
                 measured[n.name] = int(avail_mb) - REAL_MEM_HEADROOM_MB
                 n.mem_free = min(n.mem_free, measured[n.name])
+        # A laptop too hot for its speed cap to cool takes fewer new jobs (copies: status and
+        # the dashboard keep the real free room).
+        for i, (n, p) in enumerate(zip(nodes, planned)):
+            if p is not n:
+                nodes[i] = dataclasses.replace(p, mem_free=n.mem_free)
         # Fillers (BOINC): real jobs see the room fillers hold as free (a filler is
         # stopped for them); fillers get only what is really free, after real jobs.
         fill_rows = {jid: r for jid, r in rows.items() if "filler" in r.keys() and r["filler"]}
@@ -1349,6 +1362,8 @@ class Scheduler:
             if cs in ("pending", "running"):
                 lim = r["timeout_s"] if "timeout_s" in r.keys() else None
                 t0 = r["started"] or started
+                if lim and t0 and now - t0 > lim:       # time lost to a heat cap doesn't count
+                    lim /= heathub.mean_speed(self, r["node"], t0, now)
                 if lim and t0 and cs == "running" and now - t0 > lim:
                     self.time_out(r, a, t0, now)
                     continue
@@ -1415,7 +1430,11 @@ class Scheduler:
         est = json.loads(r["estimate"] or "null") or {}
         wall = (finished - started) if (started and finished) else None
         if wall is not None:
-            learned = learned_run(wall, float(est.get("transfer", 0)))
+            heat = heathub.mean_speed(self, r["node"], started, finished)
+            if heat < 0.995:
+                self.db().execute("UPDATE jobs SET heat_speed=? WHERE id=?", (round(heat, 3), r["id"]))
+            # Learn the full-speed time: run_s() slows it again by whatever cap is on then.
+            learned = learned_run(wall, float(est.get("transfer", 0))) * heat
             self.db().execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                               (r["id"], r["attempts"], r["kind"], r["node"], started, finished, wall,
                                learned if ok else None, code, est.get("run"), est.get("transfer")))
@@ -1564,6 +1583,9 @@ class Scheduler:
     # there the moment the user comes back, and asks for a preemption when the
     # user's own use gets heavy or a pause lasts too long.
     def daily_report(self, node: str, body: dict) -> dict:
+        battery = body.pop("battery_health", None)      # a few times a day (lb/idle.py)
+        if isinstance(battery, dict):
+            heathub.put_battery(self, node, battery, time.time())
         state = str(body.get("state") or "unknown")[:20]
         avail = bool(body.get("available"))
         reason = str(body.get("reason") or "")[:200]
@@ -2368,8 +2390,10 @@ class Scheduler:
     def load_tick(self, now: float) -> None:
         """One row per laptop a minute: real use (load average, memory in use) next to
         what the scheduler has booked on it, for the load history."""
-        rows = []
+        rows, shown = [], []
         for n in self.dash_data()["nodes"]:
+            if n.get("off"):            # a daily machine that is away: nothing to record
+                continue
             hw = n.get("hw") or {}
             cores = n.get("cores") or 0
             booked = (n["cpu_total"] - n["cpu_free"]) / n["cpu_total"] * cores if n.get("cpu_total") else 0.0
@@ -2380,6 +2404,8 @@ class Scheduler:
                          round(booked, 2), (mt * 1024 if mt else n.get("mem_total")) or None, mu,
                          (n["mem_total"] - n["mem_free"]) if n.get("mem_total") else 0,
                          len(n.get("jobs") or []), hw.get("temp_c")))
+            shown.append(n)
+        heathub.sample(self, shown, now)
         c = self.db()
         c.executemany("INSERT INTO load_samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         if int(now) % 3600 < LOAD_EVERY_S:
@@ -2547,12 +2573,16 @@ class Scheduler:
                  "mem_avail_gb": float, "disk_free_gb": float,
                  "mem_total_gb": float, "boinc_mem_gb": float}
 
+    def known_nodes(self) -> set[str]:
+        """Laptops Nomad lists, or ever did (a leased one's Nomad may be stopped)."""
+        with self.lock:
+            known = {n.name for n in self.all_nodes} | getattr(self, "heard", set())
+        return known | {r["node"] for r in self.db().execute("SELECT node FROM seen")}
+
     def put_hw(self, node: str, body: dict) -> dict:
         """A laptop's own report (load, temperature, battery, charger). Unauthenticated
         (laptops hold no tokens), so: known node names only, numbers only."""
-        with self.lock:
-            known = {n.name for n in self.all_nodes} | getattr(self, "heard", set())
-        if node not in known:
+        if node not in self.known_nodes():
             raise LookupError("unknown laptop")
         rec = {}
         for k, t in self.HW_FIELDS.items():
@@ -2568,12 +2598,8 @@ class Scheduler:
     def dash_data(self) -> dict:
         now = time.time()
         nodes = self.nodes_view()
-        listed = {n["name"] for n in nodes}
-        for r in self.db().execute("SELECT * FROM seen WHERE role != 'daily' ORDER BY node"):
-            if r["node"] not in listed and now - r["last_seen"] < self.FORGET_AFTER_S:
-                nodes.append({"name": r["node"], "role": r["role"], "down": True, "last_seen": r["last_seen"],
-                              "in_pool": False, "jobs": [], "cpu_total": 0, "cpu_free": 0,
-                              "mem_total": 0, "mem_free": 0, "cores": 0})
+        nodes += self.absent_nodes({n["name"] for n in nodes}, now)
+        leases = {l["node"]: l for l in reversed(self.leases_view())}
         maint = {}
         for m in self.maint_view():
             maint.setdefault(m["node"], m)
@@ -2598,6 +2624,14 @@ class Scheduler:
             if hw:
                 hw["age_s"] = round(now - hw.pop("at"))
             n["hw"] = hw
+            if n["name"] in leases:
+                n["lease"] = {k: leases[n["name"]][k] for k in ("state", "owner", "left_s", "reason", "note")}
+            n["state"] = ("down" if n.get("down") else "off" if n.get("off") else
+                          n["lease"]["state"] if n.get("lease") else
+                          "daily" if n.get("role") == "daily" else
+                          "maintenance" if n.get("maint", {}).get("state", "scheduled") != "scheduled" else
+                          "ready" if n.get("in_pool") else "not taking jobs")
+            n["heat"] = heathub.node_view(self, n["name"], n.get("cores") or 0, now)
             try:
                 from lb import clusterview
                 he, hts = clusterview._get(self, n["name"], "health")
@@ -2629,12 +2663,46 @@ class Scheduler:
         compute = [n for n in nodes if n.get("role") != "daily"]
         return {"now": now, "nodes": nodes, "active": active, "recent": recent,
                 "leases": self.leases_view(), "alerts": self.alerts(now),
+                "heat": heathub.mode(self, now), "battery": heathub.battery_view(self),
                 "totals": {"running": sum(1 for j in active if j["state"] == "running"),
                            "queued": sum(1 for j in active if j["state"] != "running"),
                            "laptops": len(compute), "laptops_ready": sum(1 for n in compute if n.get("in_pool")),
                            "cores": sum(n.get("cores") or 0 for n in compute),
                            "cores_booked": round(sum((n["cpu_total"] - n["cpu_free"]) / 1000 for n in compute)),
                            "done_1h": by.get("done", 0), "failed_1h": by.get("failed", 0)}}
+
+    def absent_nodes(self, listed: set[str], now: float) -> list[dict]:
+        """Machines the scheduler knows but can't use now, for the dashboard. The pool's list
+        leaves out any laptop Nomad may not place on, so leased, dirty and restoring ones
+        used to look DOWN here; only one nothing hears from is. A daily machine (deb, the
+        Mac) that is away is just off: that is normal, never DOWN."""
+        out = []
+        raw = {n["Name"]: n for n in self.raw_nodes}
+        heard = getattr(self, "heard", None)
+        daily = self.daily_view(now)
+        for r in self.db().execute("SELECT * FROM seen ORDER BY node").fetchall():
+            name = r["node"]
+            if name in listed or now - r["last_seen"] > self.FORGET_AFTER_S:
+                continue
+            hw_at = (self.hw.get(name) or {}).get("at") or 0
+            reachable = (name in heard if heard is not None else now - r["last_seen"] < self.DOWN_AFTER_S) \
+                or now - hw_at < 120        # Nomad stopped, but the laptop still reports
+            n = {"name": name, "role": r["role"], "last_seen": max(r["last_seen"], hw_at), "in_pool": False,
+                 "jobs": [], "cpu_total": 0, "cpu_free": 0, "mem_total": 0, "mem_free": 0, "cores": 0}
+            if reachable and name in raw:
+                m = node_from_nomad(raw[name], {}, [], None, now, {}, 1.0, set())
+                n.update(cores=m.cores, cpu_total=m.cpu_total, cpu_free=m.cpu_total,
+                         mem_total=m.mem_total, mem_free=m.mem_total)
+            if r["role"] == "daily":
+                d = daily.get(name) or {"state": "no-report", "reason": "no idle watcher report yet"}
+                n["daily"] = dict(d, available=False, mode=self.daily_modes().get(name, "auto"),
+                                  reserved=self.reservations().get(name))
+                if not reachable:
+                    n["off"] = "stopped on purpose" if d["state"] == "stopped" else "asleep, switched off or offline"
+            elif not reachable:
+                n["down"] = True
+            out.append(n)
+        return out
 
     def nodes_view(self) -> list[dict]:
         with self.lock:
@@ -2933,6 +3001,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(200, self.server.sched.put_hw(parts[1], json.loads(self.rfile.read(n) or b"{}")))
             except (LookupError, ValueError) as e:
                 return self.send(400, {"error": str(e)})
+        if method == "GET" and parts == ["heat"]:
+            return self.send(200, heathub.view(self.server.sched))
+        if method == "POST" and len(parts) == 2 and parts[0] == "heat":      # lb-heat on a laptop
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 4000:
+                return self.send(413, {"error": "too big"})
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("a JSON object, please")
+                return self.send(200, heathub.put(self.server.sched, parts[1], body))
+            except (LookupError, ValueError) as e:
+                return self.send(400, {"error": str(e)})
         who = self.authed()
         if who is None:
             return
@@ -3029,6 +3110,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if parts[0] == "daily" and parts[2] == "preempt":
                     return self.send(200, s.preempt(parts[1], str(body.get("reason", "")),
                                                     str(body.get("which") or "cpu")))
+            if method == "POST" and parts == ["heat"]:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(n, 4000)) or b"{}")
+                res = heathub.set_mode(s, str(body.get("mode") or ""), who, body.get("seconds"))
+                log("heat mode", res["mode"], "until", res["until"], "by", who)
+                return self.send(200, res)
             if method == "GET" and parts == ["daily"]:
                 return self.send(200, s.daily_view())
             if parts[:1] == ["leases"]:
@@ -3350,6 +3437,8 @@ def report_card(j: dict) -> dict:
             out["loud"].append(f"TIME ESTIMATE OFF {max(run / est, est / run):.0f}x: --est {est:.0f}, took "
                                f"{run:.0f} s. Next time --est {run:.0f}")
         out["next"]["est"] = round(run)
+        if j.get("heat_speed"):
+            out["time"] += f" at ~{j['heat_speed']:.0%} speed (laptop held cool; allowed for in what is learned)"
     return out
 
 
@@ -3619,6 +3708,9 @@ def main(argv: list[str] | None = None) -> int:
     mt.add_argument("--every", help="repeat, e.g. 30d")
     mt.add_argument("--note")
     mt.add_argument("-a", "--all", action="store_true", help="list finished ones too")
+    ht = sub.add_parser("heat", help="heat limits: normal (easy on the batteries), or sprint for a set time")
+    ht.add_argument("mode", nargs="?", default="status", choices=["normal", "sprint", "status"])
+    ht.add_argument("--for", dest="duration", default="7d", help="sprint: how long (default 7d, max 14d)")
     rs = sub.add_parser("restore", help="restore one dirty laptop now (plays + health check)")
     rs.add_argument("node")
     args = ap.parse_args(argv)
@@ -3649,6 +3741,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_logs(args)
     if args.cmd == "maint":
         return cmd_maint(args)
+    if args.cmd == "heat":
+        if args.mode != "status":
+            api("POST", "/heat", {"mode": args.mode, **({"seconds": parse_duration(args.duration)}
+                                                        if args.mode == "sprint" else {})})
+        heathub.print_view(api("GET", "/heat"))
+        return 0
     if args.cmd == "forgive":
         res = api("POST", f"/nodes/{args.node}/forgive", {})
         print(f"{res['node']}: {res['jobs_cleared']} queued job(s) may try it again")

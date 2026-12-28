@@ -62,6 +62,7 @@ import urllib.error
 import urllib.request
 
 from lb.nomad import Nomad
+from lb.heat import BATTERY_EVERY_S, battery_health
 from lb.power import battery_pct, mem_total_gb, temp_c
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -642,8 +643,13 @@ class Watcher:
                 "mem_total_gb": mem_total_gb(),
                 "gpu_ok": self.gpu_state[0], "gpu_why": self.gpu_state[1], "gpu_jobs": self.gpu_allocs,
                 "paused_s": round(now - self.policy.paused_since) if self.policy.paused else None}
+        health = battery_health() if now - getattr(self, "battery_sent", 0) >= BATTERY_EVERY_S else None
+        if health:
+            body["battery_health"] = health
         try:
             res = self.post(f"/daily/{self.node}", body)
+            if health:
+                self.battery_sent = now
             mode = res.get("mode", "auto") if isinstance(res, dict) else "auto"
             if mode != getattr(self, "mode", "auto"):
                 log(f"mode from lb-sched: {mode}")
