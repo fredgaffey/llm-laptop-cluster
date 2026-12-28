@@ -195,6 +195,17 @@ function meter(label, used, total, unit) {
 function leaseText(l) {
   return `${esc(l.state)} · ${esc(l.owner)}${l.left_s != null ? " · " + dur(Math.max(0, l.left_s)) + " left" : ""}`;
 }
+function leaseWhen(l) {
+  return `since ${new Date(l.started * 1000).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"})}` +
+    (l.left_s != null ? `, ${dur(Math.max(0, l.left_s))} left` : "");
+}
+function leaseEntry(l) {      // a lease in the laptop's job list: it is in use, by a person or agent
+  return `<li title="${esc(l.reason || "")}">🔑 <b>${esc(l.title)}</b><br><span class="muted">${esc(l.owner)} · ${leaseWhen(l)}${l.cores ? ` · all ${l.cores} cores, ${(l.mem_mb / 1024).toFixed(0)} GB` : ""}</span></li>`;
+}
+function leaseRows(ls) {      // the same in the table of running jobs
+  return ls.map(l => `<tr><td>🔑 ${esc(l.title)}</td><td>${esc(l.state)}</td><td class="hide-sm">${esc(l.owner)}</td><td class="hide-sm">lease</td><td>${esc(l.node)}</td>
+    <td class="num">${dur(Math.max(0, hubNow() - l.started))}</td><td>${l.left_s != null ? dur(Math.max(0, l.left_s)) + " left" : ""}</td></tr>`).join("");
+}
 function heatFacts(n) {     // speed cap and held-back cores, only while they do something
   const h = n.heat || {}, out = [];
   if (h.cap_pct != null && h.cap_pct < 100) out.push(`<span class="warnv" title="Speed cap to hold ${h.target_c}°C; speed is an estimate">capped ${h.cap_pct}% · ~${h.speed_pct}% speed</span>`);
@@ -206,8 +217,8 @@ function heatBar(h) {
   const sprint = h.mode === "sprint";
   const btn = !CAN ? "" : sprint
     ? `<button class="act" onclick="act('POST','/heat',{mode:'normal'})">back to normal</button>`
-    : `<button class="act" onclick="act('POST','/heat',{mode:'sprint',seconds:604800},'Sprint for 7 days? Laptops run hotter, which wears their batteries faster.')">sprint for 7 days</button>`;
-  return `Heat limits: <b>${sprint ? "sprint" : "normal"}</b>${sprint ? `, back to normal in ${dur(h.left_s)}` : ""} <span class="acts">${btn}</span>`;
+    : `<button class="act" onclick="act('POST','/heat',{mode:'sprint',seconds:172800,by:'Fred (dashboard)'},'Sprint for 2 days? Laptops run hotter, which wears their batteries faster.')">sprint for 2 days</button>`;
+  return `Heat limits: <b>${sprint ? "sprint" : "normal"}</b>${sprint ? `, until ${new Date(h.until * 1000).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"})} (${dur(h.left_s)} left), then normal · set by ${esc(h.by || "?")}${h.reason ? ": " + esc(h.reason) : ""}` : ""} <span class="acts">${btn}</span>`;
 }
 function batteryTable(rows) {
   if (!rows || !rows.length) return `<div class="empty">no battery readings yet</div>`;
@@ -245,6 +256,8 @@ function nodeCard(n) {
   else if (!n.in_pool) tag = `<span class="tag warn">${esc(n.state || "not taking jobs")}</span>`;
   const coresUsed = ((n.cpu_total - n.cpu_free) / 1000).toFixed(1).replace(/\.0$/, "");
   const cores = n.cores || n.cpu_total / 1000;
+  const taken = !!n.lease;      // leased, dirty or being restored: all of it is in use
+  const njobs = n.jobs.length + (taken ? 1 : 0);
   const memTotGb = hw.mem_total_gb || null;
   const facts = [];
   if (hw.load1 != null) facts.push(`load ${hw.load1.toFixed(1)}`);
@@ -256,19 +269,18 @@ function nodeCard(n) {
                        hw.gpu.mem_used_gb, hw.gpu.mem_total_gb, " GB")}` : "";
   const mline = n.maint ? `<div class="jobs">🔧 ${esc(n.maint.task)} · ${n.maint.state === "scheduled" ? "due " + new Date(n.maint.due * 1000).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"}) : n.maint.state}</div>` : "";
   const stale = hw.age_s != null && hw.age_s > 90 ? ` <span class="stale">(no report ${dur(hw.age_s)})</span>` : "";
-  return `<div class="card ${n.in_pool === false && n.role !== "daily" ? "off" : ""}">
+  return `<div class="card ${n.in_pool === false && n.role !== "daily" && !n.lease ? "off" : ""}">
     <div class="name"><span>${esc(n.name)}</span>${tag}</div>
     ${hw.load1 != null ? meter("CPU used", Math.min(hw.load1, cores).toFixed(1), cores, " cores") : ""}
     ${hw.mem_avail_gb != null && memTotGb ? meter("memory used", Math.max(memTotGb - hw.mem_avail_gb, 0).toFixed(1), memTotGb.toFixed(0), " GB") : ""}
-    ${n.role === "daily" && !n.jobs.length ? "" : meter("cores booked", coresUsed, cores, "")}
-    ${n.role === "daily" && !n.jobs.length ? "" : meter("memory booked", ((n.mem_total - n.mem_free) / 1024).toFixed(1), (n.mem_total / 1024).toFixed(0), " GB")}
+    ${n.role === "daily" && !n.jobs.length ? "" : meter(taken ? "cores taken (lease)" : "cores booked", taken ? cores : coresUsed, cores, "")}
+    ${n.role === "daily" && !n.jobs.length ? "" : meter(taken ? "memory taken (lease)" : "memory booked", taken ? (n.mem_total / 1024).toFixed(0) : ((n.mem_total - n.mem_free) / 1024).toFixed(1), (n.mem_total / 1024).toFixed(0), " GB")}
     ${gpu}
     <div class="facts">${facts.length ? facts.map(f => f.startsWith("<span") ? f : `<span>${f}</span>`).join("") : "<span>no hardware report</span>"}${stale}</div>
-    ${n.lease ? `<div class="jobs">🔑 ${leaseText(n.lease)}${n.lease.reason ? `<br><span class="muted">${esc(n.lease.reason)}</span>` : ""}</div>` : ""}
     ${mline}
     ${(n.setup_problems || []).length ? `<div class="jobs"><span class="warnv">⚠ setup: ${n.setup_problems.map(esc).join(", ")}</span> <span class="muted">(python3 -m lb.doctor --fix ${esc(n.name)})</span></div>` : ""}
     ${n.reboot_pending ? `<div class="jobs">↻ reboot pending (updates): python3 -m lb.rollreboot</div>` : ""}
-    <div class="jobs">${nodeActions(n)}${n.jobs.length} job${n.jobs.length === 1 ? "" : "s"}${n.jobs.length ? `<ul>${n.jobs.map(j => `<li title="${esc(j)}">${esc(j)}</li>`).join("")}</ul>` : ""}</div>
+    <div class="jobs">${nodeActions(n)}${taken && !n.jobs.length ? "in use" : `${njobs} job${njobs === 1 ? "" : "s"}`}${njobs ? `<ul>${taken ? leaseEntry(n.lease) : ""}${n.jobs.map(j => `<li title="${esc(j)}">${esc(j)}</li>`).join("")}</ul>` : ""}</div>
   </div>`;
 }
 // Times by the hub's clock: this device's clock may be off (a Mac ran an hour slow).
@@ -318,11 +330,12 @@ function nodeActions(n) {
   if (m) return "";
   return `<span class="acts"><button class="act" title="No new jobs here; running ones finish" onclick="act('POST','/maint',{node:'${name}',task:'inactive (dashboard)',lead_s:0},'Make ${name} inactive? Running jobs finish; no new ones start.')">⏸ inactive</button></span>`;
 }
-function jobTable(rows, finished) {
-  if (!rows.length) return `<div class="empty">${finished ? "nothing finished recently" : "nothing running or queued"}</div>`;
+function jobTable(rows, finished, leases) {
+  leases = leases || [];
+  if (!rows.length && !leases.length) return `<div class="empty">${finished ? "nothing finished recently" : "nothing running or queued"}</div>`;
   const now = hubNow();
   return `<div class="tblwrap"><table><tr><th>Job</th><th>State</th><th class="hide-sm">Owner</th><th class="hide-sm">Kind</th><th>Laptop</th>
-    <th style="text-align:right">${finished ? "Ran" : "Time"}</th>${finished ? "<th>Exit / note</th>" : "<th>Note</th>"}</tr>` +
+    <th style="text-align:right">${finished ? "Ran" : "Time"}</th>${finished ? "<th>Exit / note</th>" : "<th>Note</th>"}</tr>` + leaseRows(leases) +
     rows.map(j => {
       const t = finished ? dur(j.run_s) : j.state === "running" && j.started ? dur(now - j.started)
               : j.est_wait != null ? "wait ~" + dur(j.est_wait) : "–";
@@ -377,7 +390,7 @@ async function tick() {
     $("nodes").innerHTML = d.nodes.map(nodeCard).join("");
     $("heatbar").innerHTML = heatBar(d.heat);
     if (!$("battery").querySelector("details[open]")) $("battery").innerHTML = batteryTable(d.battery);
-    $("active").innerHTML = jobTable(d.active, false);
+    $("active").innerHTML = jobTable(d.active, false, d.leases);
     $("recent").innerHTML = jobTable(d.recent, true);
     $("leasesec").hidden = !d.leases.length;
     $("leases").innerHTML = d.leases.length ? `<table><tr><th>Laptop</th><th>State</th><th>Owner</th><th>Left</th><th>Reason</th></tr>` +

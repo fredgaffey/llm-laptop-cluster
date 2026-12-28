@@ -2268,7 +2268,21 @@ class Scheduler:
     def lease_view(self, r) -> dict:
         d = dict(r)
         d["left_s"] = round(d["expires"] - time.time()) if d["state"] in ("draining", "leased") else None
+        d.update(self.lease_entry(r))
         return d
+
+    def lease_entry(self, r) -> dict:
+        """How a lease reads in a list of jobs: a title, when it started and the whole laptop's
+        cores and memory. Display only: it is never a job row, so nothing learns or counts it."""
+        what = " ".join((r["reason"] or r["owner"] or "?").split())
+        what = what if len(what) <= 80 else what[:79] + "…"
+        title = {"draining": f"Leased (running jobs finish first): {what}", "leased": f"Leased: {what}",
+                 "dirty": f"Waiting to be put back after: {what}", "restoring": f"Being put back after: {what}",
+                 "needs-reinstall": f"Needs reinstalling after: {what}"}.get(r["state"], f"Lease ({r['state']}): {what}")
+        raw = next((n for n in self.raw_nodes if n["Name"] == r["node"]), None)
+        m = node_from_nomad(raw, {}, [], None, time.time(), {}, 1.0, set()) if raw else None
+        return {"title": title, "started": r["created"] if r["state"] in ("draining", "leased") else
+                r["released"] or r["created"], "cores": m.cores if m else None, "mem_mb": m.mem_total if m else None}
 
     def leases_view(self, all_: bool = False) -> list[dict]:
         if all_:
@@ -2625,7 +2639,8 @@ class Scheduler:
                 hw["age_s"] = round(now - hw.pop("at"))
             n["hw"] = hw
             if n["name"] in leases:
-                n["lease"] = {k: leases[n["name"]][k] for k in ("state", "owner", "left_s", "reason", "note")}
+                n["lease"] = {k: leases[n["name"]][k] for k in ("state", "owner", "left_s", "reason", "note", "title",
+                                                                  "started", "cores", "mem_mb")}
             n["state"] = ("down" if n.get("down") else "off" if n.get("off") else
                           n["lease"]["state"] if n.get("lease") else
                           "daily" if n.get("role") == "daily" else
@@ -2661,6 +2676,7 @@ class Scheduler:
                           (now - 3600,)).fetchall()
         by = {r["state"]: r["c"] for r in hour}
         compute = [n for n in nodes if n.get("role") != "daily"]
+        leased = [n for n in compute if n.get("lease")]        # all of a leased laptop is taken
         return {"now": now, "nodes": nodes, "active": active, "recent": recent,
                 "leases": self.leases_view(), "alerts": self.alerts(now),
                 "heat": heathub.mode(self, now), "battery": heathub.battery_view(self),
@@ -2668,7 +2684,9 @@ class Scheduler:
                            "queued": sum(1 for j in active if j["state"] != "running"),
                            "laptops": len(compute), "laptops_ready": sum(1 for n in compute if n.get("in_pool")),
                            "cores": sum(n.get("cores") or 0 for n in compute),
-                           "cores_booked": round(sum((n["cpu_total"] - n["cpu_free"]) / 1000 for n in compute)),
+                           "cores_booked": round(sum((n["cpu_total"] - n["cpu_free"]) / 1000 for n in compute if n not in leased)
+                                                 + sum(n.get("cores") or 0 for n in leased)),
+                           "cores_leased": sum(n.get("cores") or 0 for n in leased),
                            "done_1h": by.get("done", 0), "failed_1h": by.get("failed", 0)}}
 
     def absent_nodes(self, listed: set[str], now: float) -> list[dict]:
@@ -3113,8 +3131,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if method == "POST" and parts == ["heat"]:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(min(n, 4000)) or b"{}")
-                res = heathub.set_mode(s, str(body.get("mode") or ""), who, body.get("seconds"))
-                log("heat mode", res["mode"], "until", res["until"], "by", who)
+                res = heathub.set_mode(s, str(body.get("mode") or ""), who, body.get("seconds"),
+                                       str(body.get("by") or ""), str(body.get("reason") or ""))
+                log("heat mode", res["mode"], "until", res["until"], "by", res["by"] or who, "login", who, res["reason"] or "")
                 return self.send(200, res)
             if method == "GET" and parts == ["daily"]:
                 return self.send(200, s.daily_view())
@@ -3314,9 +3333,15 @@ def cmd_status(args) -> int:
             note = ""
         est = f"{fmt_s(e.get('run'))}/{fmt_s(e.get('finish'))}" if e else "-"
         print(f"{j['id']:<30} {j['state']:<10} {j['priority']:>3} {j['kind'][:16]:<16} {where:<10} {est:>12}  {note}")
-    if not jobs:
-        print("(no active jobs)")
     leases = api("GET", "/leases")
+    for l in leases:            # a laptop someone holds is in use: show it like a job
+        since = f"since {time.strftime('%a %H:%M', time.localtime(l['started']))}" if l.get("started") else ""
+        print(f"{'(lease ' + str(l['id']) + ')':<30} {l['state']:<10} {'-':>3} {'lease':<16} {l['node']:<10} {'-':>12}  "
+              + ", ".join(x for x in (l.get("title") or l["reason"], l["owner"], since,
+                                      f"{fmt_s(l['left_s'])} left" if l["left_s"] is not None else "",
+                                      f"all {l['cores']} cores, {l['mem_mb'] / 1024:.0f} GB" if l.get("cores") else "") if x))
+    if not jobs and not leases:
+        print("(no active jobs)")
     if leases:
         print(f"\n{'LEASED':<8} {'STATE':<15} {'OWNER':<18} {'LEFT':>6}  REASON / NOTE")
         for l in leases:
@@ -3336,6 +3361,10 @@ def cmd_status(args) -> int:
             line += (f"  DAILY {d['state'].upper()}" + (" (fake)" if d.get("fake") else "")
                      + (f": {d['reason']}" if d.get("reason") else ""))
         print(line)
+    for l in leases:
+        if l.get("cores") and l["node"] not in {n["name"] for n in nodes}:
+            c, m = l["cores"] * CPU_PER_CORE, l["mem_mb"]
+            print(f"{l['node']:<{w}} {'-':>5} {'-':>5} {0:>6}/{c:<6} {0:>6}/{m:<6}  taken: {l['title']}")
     return 0
 
 
@@ -3710,7 +3739,10 @@ def main(argv: list[str] | None = None) -> int:
     mt.add_argument("-a", "--all", action="store_true", help="list finished ones too")
     ht = sub.add_parser("heat", help="heat limits: normal (easy on the batteries), or sprint for a set time")
     ht.add_argument("mode", nargs="?", default="status", choices=["normal", "sprint", "status"])
-    ht.add_argument("--for", dest="duration", default="7d", help="sprint: how long (default 7d, max 14d)")
+    ht.add_argument("--for", dest="duration", default="2d", help="sprint: how long from now (default and most: 2d; renew it as needed)")
+    ht.add_argument("--reason", default="", help="sprint: why, shown on the dashboard")
+    ht.add_argument("--by", default="", help="who asks (default: as lb.submit works it out)")
+    ht.add_argument("--json", action="store_true", help="print the state as JSON")
     rs = sub.add_parser("restore", help="restore one dirty laptop now (plays + health check)")
     rs.add_argument("node")
     args = ap.parse_args(argv)
@@ -3743,9 +3775,11 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_maint(args)
     if args.cmd == "heat":
         if args.mode != "status":
-            api("POST", "/heat", {"mode": args.mode, **({"seconds": parse_duration(args.duration)}
-                                                        if args.mode == "sprint" else {})})
-        heathub.print_view(api("GET", "/heat"))
+            from lb.submit import default_owner
+            api("POST", "/heat", {"mode": args.mode, "by": args.by or default_owner(), "reason": args.reason,
+                                  **({"seconds": parse_duration(args.duration)} if args.mode == "sprint" else {})})
+        d = api("GET", "/heat")
+        print(json.dumps(d)) if args.json else heathub.print_view(d)
         return 0
     if args.cmd == "forgive":
         res = api("POST", f"/nodes/{args.node}/forgive", {})

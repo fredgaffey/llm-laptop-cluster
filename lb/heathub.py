@@ -4,7 +4,8 @@ jobs from a laptop its own speed cap can't cool, how much the cap slows jobs (so
 run times stay honest), and battery health day by day.
 
     GET  /heat               mode, targets, caps, battery history (open, read-only)
-    POST /heat               {"mode": "normal"} | {"mode": "sprint", "seconds": N}   (signed in)
+    POST /heat               {"mode": "normal"} | {"mode": "sprint", "seconds": N, "by":, "reason":}
+                             (signed in: Fred on the dashboard, or an agent with its token)
     POST /heat/<node>        a laptop's report; the answer is its settings
 
 Targets, from a week of temp_c (21-28 Dec 2026) and what Fred already chose:
@@ -29,7 +30,7 @@ import time
 NORMAL_C = {"possum": 65, "emu": 70, "deb": 85}
 DEFAULT_C = 75
 SPRINT_C = 90                   # lb/heat.py's 95 C ceiling holds in every mode
-SPRINT_DEFAULT_S, SPRINT_MAX_S = 7 * 86400, 14 * 86400
+SPRINT_DEFAULT_S = SPRINT_MAX_S = 2 * 86400        # each grant; renewing is allowed (Fred, 28 Dec)
 FLOOR = {"possum": 60, "emu": 60}       # no turbo there: 60% of an already low top speed
 DEFAULT_FLOOR = 45
 # Clock with every core busy, as a share of the top clock (dingo measured 2.9 of 5.0 GHz,
@@ -46,6 +47,7 @@ STUCK_S = 900                           # hot with nothing of ours on it: holdin
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS heat_samples(ts REAL, node TEXT, cap_pct INT, speed REAL);
 CREATE INDEX IF NOT EXISTS heat_samples_node ON heat_samples(node, ts);
+CREATE TABLE IF NOT EXISTS heat_log(ts REAL, mode TEXT, until REAL, by TEXT, reason TEXT, login TEXT);
 CREATE TABLE IF NOT EXISTS battery_health(
   node TEXT, day TEXT, ts REAL, full REAL, design REAL, cycles INT, charge_pct INT,
   charge_limit TEXT, battery_temp_c REAL, PRIMARY KEY(node, day));
@@ -64,22 +66,30 @@ def mode(sched, now: float | None = None) -> dict:
             d = json.load(f)
         until = float(d["until"])
         if d.get("mode") == "sprint" and now < until <= now + SPRINT_MAX_S + 60:
-            return {"mode": "sprint", "until": until, "left_s": round(until - now), "by": d.get("by")}
+            return {"mode": "sprint", "until": until, "left_s": round(until - now),
+                    "by": d.get("by"), "reason": d.get("reason"), "since": d.get("since")}
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    return {"mode": "normal", "until": None, "left_s": None}
+    return {"mode": "normal", "until": None, "left_s": None, "by": None, "reason": None, "since": None}
 
 
-def set_mode(sched, new: str, who: str, seconds: float | None = None) -> dict:
+def set_mode(sched, new: str, login: str, seconds: float | None = None, by: str = "", reason: str = "") -> dict:
+    """Start or renew a sprint (at most SPRINT_MAX_S from now), or go back to normal. `login`
+    is who the hub knows is asking; `by` is the name they gave."""
     if new not in ("normal", "sprint"):
         raise ValueError("heat mode is normal or sprint")
     secs = SPRINT_DEFAULT_S if seconds is None else float(seconds)
     if new == "sprint" and not 600 <= secs <= SPRINT_MAX_S:
-        raise ValueError(f"a sprint lasts 10 minutes .. {SPRINT_MAX_S // 86400} days")
+        raise ValueError(f"a sprint lasts 10 minutes .. {SPRINT_MAX_S // 86400} days (renew it later if needed)")
+    now, by, reason = time.time(), (by or login)[:64], reason[:200]
+    until = now + secs if new == "sprint" else 0
+    old = mode(sched, now)
+    since = old["since"] if old["mode"] == new == "sprint" else now
     tmp = _path(sched) + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"mode": new, "until": time.time() + secs if new == "sprint" else 0, "by": who}, f)
+        json.dump({"mode": new, "until": until, "by": by, "reason": reason, "since": since}, f)
     os.replace(tmp, _path(sched))
+    sched.db().execute("INSERT INTO heat_log VALUES (?,?,?,?,?,?)", (now, new, until or None, by, reason, login))
     return mode(sched)
 
 
@@ -251,12 +261,15 @@ def view(sched) -> dict:
     return {**mode(sched, now), "sprint_target_c": SPRINT_C, "ceiling_c": 95,
             "laptops": {n: {**node_view(sched, n, cores.get(n, 0), now), "temp_c": temp_of(sched, n, now)}
                         for n in sorted(set(sched.heat) | set(sched.heat_gate) | set(cores))},
-            "battery": battery_view(sched)}
+            "battery": battery_view(sched),
+            "log": [dict(r) for r in sched.db().execute("SELECT * FROM heat_log ORDER BY ts DESC LIMIT 10")]}
 
 
 def print_view(d: dict) -> None:
     left = d.get("left_s")
-    print(f"heat mode: {d['mode']}" + (f", {left / 86400:.1f} days left, then normal" if left else "")
+    print(f"heat mode: {d['mode']}" + (f" until {time.strftime('%a %H:%M', time.localtime(d['until']))} "
+                                       f"({left / 3600:.1f} h left), then normal; set by {d.get('by') or '?'}"
+                                       + (f": {d['reason']}" if d.get("reason") else "") if left else "")
           + f"  (hard ceiling {d['ceiling_c']} C in both)")
     show = lambda v, unit="": "-" if v is None else f"{v:g}{unit}"
     print(f"\n{'LAPTOP':<18} {'NOW':>6} {'TARGET':>7} {'CPU CAP':>8} {'SPEED~':>7} {'HELD BACK':>10}")

@@ -396,7 +396,8 @@ The laptops live on the charger and ran at 80-96 C under load, which ages batter
   a laptop still 3 C over target 3 minutes after its cap reached the floor has a quarter of
   its cores held back from new jobs, then another. Running jobs are never touched, and time
   lost to a cap doesn't count towards a job's limit.
-- **Modes**: normal; sprint (90 C) always has an end, kept by the hub and by each laptop.
+- **Modes**: normal; sprint (90 C), set by Fred or an agent with who and why, at most 2 days a
+  grant (renewable). Its end is kept by the hub and by each laptop. The burn skill sets it.
   95 C drops the cap to its floor in both.
 - **Learning**: run times are learned at full speed (measured time x estimated speed under
   the cap) and slowed again by the current cap when placing. The same estimate is used both

@@ -109,7 +109,7 @@ curl -s http://<hub>:7490/cluster
 
 # Heat limits: normal is easy on the batteries; a sprint runs hotter and ends by itself
 python3 -m lb.sched heat status
-python3 -m lb.sched heat sprint --for 7d
+python3 -m lb.sched heat sprint --for 20h --reason "big render" --by NAME   # at most 2 days, renewable
 python3 -m lb.sched heat normal
 
 # Working on a daily laptop by hand: no new jobs there (running ones finish)

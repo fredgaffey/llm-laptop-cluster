@@ -214,13 +214,43 @@ def hub(tmp_path):
 def test_sprint_has_an_end_and_falls_back(hub):
     assert heathub.mode(hub)["mode"] == "normal"
     with pytest.raises(ValueError):
-        heathub.set_mode(hub, "sprint", "t", 30 * 86400)
+        heathub.set_mode(hub, "sprint", "t", 2 * 86400 + 60)
     assert heathub.set_mode(hub, "sprint", "t", 3600)["mode"] == "sprint"
     r = heathub.put(hub, "dingo", {"cap_pct": 100})
     assert (r["target"], r["sprint_target"]) == (75, 90) and 3500 < r["sprint_left_s"] <= 3600
     assert heathub.target(hub, "dingo") == 90
     assert heathub.mode(hub, time.time() + 3601)["mode"] == "normal"
+    first = heathub.mode(hub)["since"]
+    m = heathub.set_mode(hub, "sprint", "nomad:agents", by="burn", reason="week needs it")      # renewed
+    assert m["left_s"] == 2 * 86400 and (m["by"], m["reason"], m["since"]) == ("burn", "week needs it", first)
     assert heathub.set_mode(hub, "normal", "t")["mode"] == "normal"
+    assert [(x["mode"], x["login"]) for x in heathub.view(hub)["log"]] == [
+        ("normal", "t"), ("sprint", "nomad:agents"), ("sprint", "t")]
+
+
+def test_an_agent_cannot_raise_the_ceiling(hub):
+    heathub.set_mode(hub, "sprint", "agent")
+    s = heat.Settings()
+    s.update({**heathub.put(hub, "dingo", {}), "ceiling": 120, "sprint_target": 120}, 0.0)
+    c = heat.Controller()
+    for t in (0, 5):
+        c.step(t, 95, s.target(t), s.floor)
+    assert c.cap == s.floor
+
+
+def test_heat_command(capsys):
+    calls = []
+
+    def api(method, path, body=None, timeout=15):
+        calls.append((method, path, body))
+        return {"mode": "sprint", "until": time.time() + 72000, "left_s": 72000, "by": "me", "reason": "why",
+                "ceiling_c": 95, "laptops": {}, "battery": []}
+    with mock.patch.object(sched, "api", api), mock.patch.dict(os.environ, LB_NO_SKILL_CHECK="1"):
+        assert sched.main(["heat", "sprint", "--for", "20h", "--reason", "why", "--by", "me"]) == 0
+        assert calls[0] == ("POST", "/heat", {"mode": "sprint", "by": "me", "reason": "why", "seconds": 72000.0})
+        assert "set by me: why" in capsys.readouterr().out
+        assert sched.main(["heat", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["mode"] == "sprint"
 
 
 def test_reports_known_laptops_and_sane_numbers_only(hub):
@@ -357,6 +387,34 @@ def test_leased_dirty_restoring_are_shown_as_such(hub, state):
     # Nomad stopped by the lease holder, laptop still reporting: not down
     hub.put_hw("dingo", {"load1": 0.1})
     assert not card(hub, "dingo").get("down")
+
+
+@pytest.mark.parametrize("state,title", [("leased", "Leased: VM feature test"),
+                                         ("dirty", "Waiting to be put back after: VM feature test"),
+                                         ("restoring", "Being put back after: VM feature test")])
+def test_a_lease_reads_like_a_job_but_is_not_one(hub, state, title, capsys):
+    now = time.time()
+    hub.nomad.nodes[0]["SchedulingEligibility"] = "ineligible"
+    hub.db().execute("INSERT INTO leases (node, owner, reason, state, created, expires) VALUES (?,?,?,?,?,?)",
+                     ("dingo", "vms-feature", "VM feature test", state, now - 60, now + 3600))
+    hub.step()
+    l = card(hub, "dingo")["lease"]
+    assert (l["title"], l["owner"], l["cores"], l["mem_mb"]) == (title, "vms-feature", 4, 8000)
+    assert l["started"] == pytest.approx(now - 60)
+    t = hub.dash_data()["totals"]
+    assert (t["cores_booked"], t["cores_leased"], t["cores"]) == (4, 4, 8)
+    # not a job anywhere: no row, no count, no history, nothing booked in the load history
+    hub.load_tick(now)
+    count = lambda q: hub.db().execute(q).fetchone()[0]
+    assert (count("SELECT COUNT(*) FROM jobs"), count("SELECT COUNT(*) FROM runs"), count("SELECT COUNT(*) FROM history")) == (0, 0, 0)
+    assert tuple(hub.db().execute("SELECT cpu_booked, jobs FROM load_samples WHERE node='dingo'").fetchone()) == (0, 0)
+    assert t["running"] == t["queued"] == 0 and card(hub, "dingo")["jobs"] == []
+    answers = {"/jobs": [], "/nodes": hub.nodes_view(), "/leases": hub.leases_view()}
+    with mock.patch.object(sched, "api", lambda m, p, *a: answers[p.split("?")[0]]), \
+            mock.patch.object(sched, "hub_now", time.time), mock.patch.dict(os.environ, LB_NO_SKILL_CHECK="1"):
+        assert sched.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert title in out and "all 4 cores" in out and f"taken: {title}" in out and "no active jobs" not in out
 
 
 def test_daily_machine_switched_off_is_off_not_down_and_not_missing(hub):

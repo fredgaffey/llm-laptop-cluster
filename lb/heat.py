@@ -146,7 +146,7 @@ class Settings:
         self.normal = num("target", self.normal, 55, 90)
         self.sprint = num("sprint_target", self.sprint, 55, 92)
         self.floor = num("floor", self.floor, MIN_FLOOR, 100)
-        self.sprint_ends = now + num("sprint_left_s", 0, 0, 14 * 86400)
+        self.sprint_ends = now + num("sprint_left_s", 0, 0, 2 * 86400)
 
     def target(self, now: float) -> int:
         return self.sprint if now < self.sprint_ends else self.normal
