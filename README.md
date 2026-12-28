@@ -1,15 +1,13 @@
 # llm-laptop-cluster
 
-**A compute cluster made of old laptops, built for LLM coding agents to use.**
+**Turn a pile of old laptops into one shared computer for your AI coding agents.**
 
-Six second-hand laptops live in a closet. Two daily laptops (a Mac and a Linux
-gaming laptop) join in when nobody is using them. Claude Code agents on any of
-them send heavy work, like test suites, builds, sweeps, evals and GPU training,
-to the cluster with one command. They get a report card back telling them how
-well they sized the job.
-
-It is a real system that runs every day, not a demo. It is also personal: the
-defaults fit one home's machines, and you would adapt it to yours.
+Coding agents think in a data centre, but they work on your machine. Every test
+suite, build, search and simulation they start runs on your own CPU, and a few
+agents at once will fill it. This project gives them somewhere else to run it:
+a small compute cluster with one central scheduler. An agent sends a job with
+one command, the scheduler picks the best laptop, and the result comes back with
+a report on how well the job was sized.
 
 ```sh
 python3 -m lb.submit --push ./myproj --cpu 4000 --mem 3000 --kind myproj-tests --wait -- pytest -n $LB_CPUS
@@ -20,56 +18,80 @@ report card: memory: booked 3000 MB, peak 1104 MB | cores: booked 4, used 3.7 | 
   !! MEMORY OVER-BOOKED 2x: booked 3000 MB, used 1104 MB; 1.6 GB sat idle that other jobs needed. Next time --mem 1508
 ```
 
-## Why
+It runs every day on six second-hand laptops in a closet, about 60 cores in all.
+Two daily laptops, a Mac and a Linux gaming laptop, join in when nobody is using
+them. It is a real system but a personal one: the defaults fit one home, and you
+would adapt it to yours.
 
-Coding agents are now good at writing code and bad at waiting for it. A laptop
-running an agent that runs the test suite four times an hour is mostly idle CPU
-on every *other* laptop in the house. This project turns that spare CPU into
-one queue that agents can use safely without a human in the loop:
+## Why: agents are CPU-bound
 
-- **Agents size their own jobs, and learn.** Every job ends with a report card:
-  memory, cores and time booked vs used. The scheduler also learns each job
-  kind's real peak memory after three runs, and books it by itself.
-- **Your own work always wins.** Jobs run at the lowest CPU priority. On the
-  daily laptops they only start when you have been away 10 minutes. If you
-  start your own GPU job, the cluster's GPU job is moved off within seconds.
-- **It runs unattended.** The laptops reboot, heal and tidy themselves. A small
-  Claude "caretaker" looks for faults and proposes fixes, which you approve
-  from your phone.
-- **It watches your Claude usage too.** One `curl` (about 25 tokens) tells an
-  agent how much of the 5-hour and weekly limits is left, and when the 5-hour
-  window will run out at the current pace.
+The language model runs on someone else's hardware. What is left for your laptop
+is the checking, and that is ordinary CPU work: compile it, run the tests, try
+200 settings, run them again.
+
+- **An agent is often only as fast as its checks.** While a ten-minute test suite
+  runs, the agent mostly waits.
+- **Agents multiply the load.** One person runs the tests a few times an hour.
+  Five agents working in parallel run them all the time, on the same few cores,
+  and slow each other down.
+- **More checking gives better work.** An agent that can afford the full test
+  suite, a fuzzer or a wide search finds more of its own mistakes. When computing
+  is scarce, checking is the first thing to go.
+- **The spare computers already exist.** An old laptop with a cracked screen still
+  has 4 to 12 good cores, a built-in battery backup and low power use.
+
+It helps most with work that needs a lot of CPU or splits into pieces: test
+suites, builds, parameter sweeps, fuzzing, simulations, batches. It does not make
+the model itself think faster, and a job of a few seconds is better run locally.
+
+## One scheduler, many laptops
+
+The work is spread out, but the decisions are made in one place. Every agent on
+every machine sends its jobs to the same queue on one hub laptop.
+
+That matters because agents can't see each other. Left alone, five of them would
+all pick the same fast laptop and run it out of memory. A central scheduler knows
+what is running, what is waiting and what each laptop can take, so agents don't
+have to coordinate. They just ask.
+
+- **It picks the laptop that will finish first,** not the one that looks least
+  busy. It counts the wait, the time to copy files, and each laptop's measured
+  speed.
+- **It learns.** Every job ends with a report card: memory, cores and time, booked
+  against used. After three runs of the same kind of job, the scheduler knows its
+  real memory peak and books that by itself.
+- **It enforces limits.** Jobs run inside kernel limits on memory and CPU, so one
+  bad guess can't take a laptop down. A job that outgrows its memory is frozen to
+  disk and resumed with more, if the laptop has it.
+- **People come first.** Jobs get the lowest CPU priority. Daily laptops only take
+  work after 10 minutes without use, and your own GPU job pushes the cluster's off
+  within seconds.
+- **It looks after itself.** Laptops reboot, clean up and heal on their own, within
+  heat limits that are easy on the batteries.
+
+**The price of one scheduler** is that the hub matters: while it is down, no new
+work gets handed out. For a home or a small team, that is a good trade for
+something simple enough to understand and repair.
 
 ## How it works
 
 ```
-  agents (Claude Code on the Mac, the Linux laptop, ...)
-      |  lb.submit / lb.sched           curl <hub>:7490/u   (usage, one line)
+  coding agents and people, on any machine
+      |  submit a job, wait for it, read the report card
       v
   +--------------------------------------------------------------+
-  | hub laptop ("wombat")                                        |
-  |  lb-sched   queue, earliest-finish-time placement, learning, |
-  |             report cards, alerts, dashboard (PWA), skills    |
-  |  Nomad      server: runs the jobs on the laptops             |
-  |  lb-ledger  Claude usage readings and pacing                 |
-  |  lb-pypi    PyPI cache for the home network                  |
-  |  caretaker  Claude (Sonnet) finds faults, proposes fixes     |
+  | hub laptop                                                   |
+  |  lb-sched   queue, placement, learning, report cards,        |
+  |             alerts, dashboard for phone and desktop          |
+  |  Nomad      starts the jobs on the laptops                   |
+  |  extras     package cache, AI plan usage meter, a caretaker  |
+  |             agent that finds faults and proposes fixes       |
   +--------------------------------------------------------------+
-      |  Nomad clients pull their work (no SSH into anyone)
+      |  laptops fetch their work; the hub doesn't log in to them to start it
       v
   compute laptops: 4-12 cores, 8-16 GB each   +   daily laptops (only while idle)
   every job runs in a systemd scope: MemoryMax, CPUQuota, CPUWeight=1
 ```
-
-- **Placement is by earliest finish time**, not "least loaded". It counts queue
-  wait, the time to copy the job's files, and each laptop's measured speed.
-- **Memory is enforced by the kernel.** A job that outgrows its booking is
-  frozen to disk with CRIU and resumed on the same laptop with more memory. If
-  that laptop can't give enough, it stops with a clear message to resubmit
-  bigger, and the report card says so.
-- **Machines pull, never push.** The daily laptops ask the hub for work. Nothing
-  on the closet laptops can log in to them, so a bad job can't reach your
-  personal machines.
 
 ## Main pieces
 
@@ -79,12 +101,12 @@ one queue that agents can use safely without a human in the loop:
 | `lb/submit.py` | `python3 -m lb.submit`: queue a command, push a small folder with it, `--wait` |
 | `lb/idle.py` | The watcher on the daily laptops: away / active / GPU in use, preempts politely |
 | `lb/collect.py`, `lb/metrics*.py`, `lb/macsave.py` | Measurements: collector on each laptop, database on the hub, SQL and reports on :7493, time saved for the Mac, backup |
-| `lb/ledger.py`, `lb/usagedb.py` | Claude plan usage: readings, history, pacing advice |
+| `lb/ledger.py`, `lb/usagedb.py` | AI plan usage: readings, history, pacing advice (made for Claude plans) |
 | `lb/caretaker.py`, `lb/proposals.py` | The caretaker, and the propose, approve on dashboard, run flow |
-| `lb/skills.py`, `skills/shard-compute/` | The Claude skill agents read, served by the hub with versions and an installer |
-| `lb/agents.py`, `lb/agenthook.py`, `lb/agents.html` | Board of every Claude session: what each one is doing, its chat, messages to it |
+| `lb/skills.py`, `skills/shard-compute/` | The instructions agents read, served by the hub with versions and an installer |
+| `lb/agents.py`, `lb/agenthook.py`, `lb/agents.html` | Board of the agent sessions: what each one is doing, its chat, messages to it |
 | `lb/janitor.py`, `lb/rollreboot.py`, `lb/doctor.py` | Disk upkeep, rolling reboots, setup checks |
-| `lb/burn.py` | Queue tasks to use the rest of the weekly Claude limit late in the week |
+| `lb/burn.py` | Queue tasks to use the rest of a weekly AI plan limit late in the week |
 | `setup/*.yml` | Ansible: Nomad, the scheduler, the caretaker, the PyPI cache, BOINC, shared libraries |
 | `install-usb/` | Hands-free Ubuntu installer stick that turns a wiped laptop into a cluster node |
 | `DESIGN.md`, `ONBOARDING.md`, `NODES.md` | How it was designed and why, adding a laptop, the machines |
@@ -95,10 +117,6 @@ Python standard library only, apart from DuckDB for questions to the measurement
 ## Using it (agents and people)
 
 ```sh
-# Is there Claude usage to spare?
-curl -s http://<hub>:7490/u
-# 5h 28% (resets 4.3h) | week 26% (resets 105h) | 5h full in 110m at 39%/h | OK for new agents
-
 # Queue work, then wait for it (the report card comes at the end)
 python3 -m lb.submit --push . --cpu 2000 --kind myproj-tests -- npm test
 python3 -m lb.sched wait <id>
@@ -113,17 +131,23 @@ python3 -m lb.sched heat status
 python3 -m lb.sched heat sprint --for 20h --reason "big render" --by NAME   # at most 2 days, renewable
 python3 -m lb.sched heat normal
 
+# How much of the AI plan is left? One line, so it costs an agent about 25 tokens
+curl -s http://<hub>:7490/u
+
 # Working on a daily laptop by hand: no new jobs there (running ones finish)
 python3 -m lb.sched reserve deb --hours 3 --note "GPU work by hand"
 ```
 
-Agents learn all of this from one skill. Install or update it from the hub:
+Agents learn all of this from one instruction file, `skills/shard-compute/SKILL.md`.
+Any agent that can read a file and run a shell command can follow it. The hub also
+serves an installer, which puts it in `~/.claude/skills`:
 
 ```sh
 curl -s http://<hub>:7490/skills/install | python3 -
 ```
 
-The skill also teaches the memory method that the report cards close the loop on:
+It also teaches agents how to book memory, and the report cards show them how close
+they got:
 
 1. Run a small pilot with a padded guess.
 2. Read the measured peak on the card.
@@ -141,17 +165,22 @@ Roughly:
 2. List them in `setup/inventory.ini`, then run the playbooks from `setup/`
    (start with `nomad.yml`, then `sched.yml`). `ONBOARDING.md` walks through
    adding a laptop.
-3. Point agents at the hub: install the skill, and add the snippet from
-   `curl -s http://<hub>:7490/skills/claude-md` to your `CLAUDE.md`.
+3. Point your agents at the hub: give them `skills/shard-compute/SKILL.md`, and add
+   a line to their standing instructions saying that heavy work goes to the cluster.
 
-The addresses, machine names and tailnet name in this repo are stand-ins
-(`100.64.0.x`, `wombat.your-tailnet.ts.net`). Swap in your own.
+The addresses, names and paths in this repo belong to the home it was built in.
+Replace them with your own, starting with `setup/inventory.ini`. The laptops are
+meant to sit on a private network such as Tailscale: **don't put the hub on the open
+internet.**
 
 ## Tests
 
 ```sh
-python3 -m pytest -q tests      # about 420 tests, a few seconds, no network
+python3 -m pytest -q tests      # about 640 tests, under half a minute, no network
 ```
+
+Known problem: some scheduler tests use a fixed date in December 2026 and fail once
+it is more than a week old. That is a fault in the tests, not in the scheduler.
 
 ## Status
 
