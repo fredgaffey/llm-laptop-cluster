@@ -18,6 +18,11 @@ Deciding, deterministic first:
      /etc edits, removed packages) -> 3.
   3. A small Claude call (Haiku, on deb: no Claude logins on compute laptops)
      answers KEEP | RESTORE | WIPE. No Claude -> RESTORE.
+Access: each lease gets its own SSH key, made here and put on that laptop with
+an end time, so the laptop itself refuses it once the lease is over even if
+the hub and this machine are off. Releasing removes the key and ends the
+sessions opened with it. The normal key still works: it is how Fred and this
+module get in, and agents are told not to use it on a leased laptop.
 Acting:
   KEEP     health check -> ready; failing that, RESTORE now.
   RESTORE  lazily: only when the pool is full (or --force). Remove the
@@ -45,10 +50,91 @@ MIN_FREE_GB = 20
 HOG_PCT = 50.0
 DISK_GROWTH_GB = 20
 
+# ---------------------------------------------------------------- lease keys
+KEY_DIR = os.path.expanduser("~/.config/lb/lease-keys")
+KEY_TAG = "lb-lease"          # comment on the key: "lb-lease:<node>:<lease id>"
+
+# Rewrites authorized_keys in one step: drops the old lease keys, adds the line on stdin (if any).
+# With END=1 it then ends the logins those keys opened, found by fingerprint in sshd's log.
+KEYS_SCRIPT = r"""
+set -eu
+umask 077; mkdir -p ~/.ssh; f=~/.ssh/authorized_keys; touch "$f"
+mine=' lb-lease:[A-Za-z0-9.-]*:[0-9]*$'
+fps=$(grep "$mine" "$f" | sed 's/^expiry-time="[^"]*" //' | ssh-keygen -lf - 2>/dev/null | awk '{print $2}' | sort -u || true)
+IFS= read -r new || true
+t=$(mktemp ~/.ssh/.lb-keys.XXXXXX)
+grep -v "$mine" "$f" > "$t" || true
+[ -z "$new" ] || printf '%s\n' "$new" >> "$t"
+chmod 600 "$t"; mv "$t" "$f"
+[ "${END:-0}" = 1 ] && [ -n "$fps" ] || exit 0
+sudo -n journalctl -b -t sshd -t sshd-session -g '^Accepted publickey' -o short-monotonic --no-pager 2>/dev/null \
+| grep -F "$fps" | sed -nE 's/.* sshd(-session)?\[([0-9]+)\]: .*/\2/p' | sort -u | while read -r p; do
+  case "$(ps -o comm= -p "$p" 2>/dev/null)" in
+    sshd*) for c in $(pgrep -P "$p"); do sudo -n pkill -HUP -P "$c" || true; sudo -n kill "$c" || true; done
+           sudo -n kill "$p" 2>/dev/null || true; echo "ended $p";;
+  esac
+done
+"""
+
+
+def key_paths(node: str) -> tuple[str, str]:
+    return os.path.join(KEY_DIR, node), os.path.join(KEY_DIR, node + ".conf")
+
+
+def key_line(pub: str, expires: float) -> str:
+    """An authorized_keys line the laptop stops accepting at `expires` (UTC)."""
+    return time.strftime('expiry-time="%Y%m%d%H%MZ" ', time.gmtime(expires)) + pub.strip()
+
+
+def grant_key(node: str, lease_id: int, expires: float) -> str:
+    """Make (or, on extend, reuse) this lease's key and put it on the laptop. Returns the ssh command."""
+    key, conf = key_paths(node)
+    tag = f"{KEY_TAG}:{node}:{lease_id}"
+    os.makedirs(KEY_DIR, mode=0o700, exist_ok=True)
+    try:
+        pub = open(key + ".pub").read()
+    except OSError:
+        pub = ""
+    if not pub.strip().endswith(" " + tag) or not os.path.exists(key):     # none yet, or an older lease's
+        for f in (key, key + ".pub"):
+            if os.path.exists(f):
+                os.remove(f)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", tag, "-f", key], check=True)
+        pub = open(key + ".pub").read()
+    r = ssh(node, KEYS_SCRIPT_CMD, stdin=key_line(pub, expires) + "\n")
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip()[-200:] or "could not install the key")
+    # First match wins in ssh config, so this block overrides the usual key for this laptop only.
+    with open(conf, "w") as f:
+        f.write(f"Host {node}\n  IdentityFile {key}\n  IdentitiesOnly yes\n  IdentityAgent none\n"
+                f"  ControlMaster no\n  ControlPath none\n  PasswordAuthentication no\nMatch all\n  Include ~/.ssh/config\n")
+    return f"ssh -F {conf} {node}"
+
+
+def revoke_key(node: str) -> bool:
+    """Take the lease key off the laptop, end its logins, forget it here. Safe to repeat, from any master."""
+    try:
+        r = ssh(node, "END=1 " + KEYS_SCRIPT_CMD, stdin="\n")
+        ok = r.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        ok = False
+    key, conf = key_paths(node)
+    for f in (key, key + ".pub", conf):         # useless from now on, whatever the laptop said
+        if os.path.exists(f):
+            os.remove(f)
+    if not ok:
+        say(f"{node}: could not remove the lease key; the laptop refuses it at the lease's end time anyway")
+    return ok
+
+
+KEYS_SCRIPT_CMD = "bash -c " + shlex.quote(KEYS_SCRIPT)
+
+
 # ---------------------------------------------------------------- baseline
 BASELINE_SCRIPT = r"""
 set +e
 sec() { echo "### $1"; }
+sha256sum_lines() { while IFS= read -r l; do printf '%s' "$l" | sha256sum | cut -c1-24; done; }
 sec kernel; uname -r
 sec dpkg; dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1=="ii"{print $2}' | sort
 sec units-enabled; systemctl list-unit-files --state=enabled --no-legend --plain 2>/dev/null | awk '{print $1}' | sort
@@ -61,11 +147,12 @@ sec users; getent passwd | cut -d: -f1,3,6,7 | sort
 sec cron; for u in $(ls /var/spool/cron/crontabs 2>/dev/null); do crontab -l -u "$u" 2>/dev/null | grep -v '^#' | sed "s|^|$u: |"; done
 sec ports; ss -ltnH 2>/dev/null | awk '{print $4}' | sort -u
 sec apt; cat /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null | grep -v '^#' | sed '/^$/d' | sort
+sec ssh-keys; for h in /root /home/*; do grep -hv -e '^#' -e ' lb-lease:' "$h/.ssh/authorized_keys" 2>/dev/null | sed "s|^|$h |"; done | sha256sum_lines
 sec disk; df -BG --output=used / | tail -1 | tr -dc 0-9; echo
 """
 
 SECTIONS = ("kernel", "dpkg", "units-enabled", "units-running", "sysctl", "etc", "users",
-            "cron", "ports", "apt", "disk")
+            "cron", "ports", "apt", "ssh-keys", "disk")
 
 # sysctl keys that change on their own
 SYSCTL_NOISE = re.compile(
@@ -105,6 +192,8 @@ def diff(base: dict[str, set[str]], now: dict[str, set[str]]) -> dict[str, tuple
     out = {}
     for s in SECTIONS:
         a, b = base.get(s, set()), now.get(s, set())
+        if s == "ssh-keys" and not a:
+            continue             # a baseline from before keys were recorded
         if s == "sysctl":
             a = {x for x in a if not SYSCTL_NOISE.match(x)}
             b = {x for x in b if not SYSCTL_NOISE.match(x)}
@@ -126,7 +215,7 @@ def classify(d: dict[str, tuple[list[str], list[str]]]) -> tuple[str, list[str]]
     unclear, restore = [], []
     for sec, why in (("kernel", "kernel changed"), ("sysctl", "sysctl settings changed"),
                      ("apt", "apt sources changed"), ("users", "users changed"),
-                     ("cron", "crontabs changed")):
+                     ("cron", "crontabs changed"), ("ssh-keys", "login keys changed")):
         if sec in d:
             unclear.append(f"{why}: {', '.join((d[sec][0] + d[sec][1])[:5])}")
     pk_add, pk_del = d.get("dpkg", ([], []))
@@ -282,12 +371,20 @@ def say(msg: str) -> None:
 def lease(node: str, seconds: float, reason: str, owner: str) -> dict:
     r = sched.api("POST", "/leases", {"node": node, "seconds": seconds, "reason": reason, "owner": owner})
     if r.get("note") == "re-leased while dirty":
-        return r                     # same owner, setup kept: the old baseline still applies
+        return with_key(node, r)     # same owner, setup kept: the old baseline still applies
     try:
         sched.api("POST", f"/leases/{node}/baseline", {"text": snapshot(node)}, timeout=60)
     except Exception as e:
         print(f"warning: no baseline for {node} ({e}); after release it will be RESTOREd or judged",
               file=sys.stderr)
+    return with_key(node, r)
+
+
+def with_key(node: str, r: dict) -> dict:
+    try:
+        r["ssh"] = grant_key(node, r["id"], r["expires"])
+    except Exception as e:
+        print(f"warning: no lease key for {node} ({e}); try `lease --extend {node}` to make one", file=sys.stderr)
     return r
 
 
@@ -382,6 +479,7 @@ def reclaim_once(force: bool = False, judge=claude_judge) -> None:
     for l in view["dirty"]:
         node = l["node"]
         if not l.get("decision"):
+            revoke_key(node)         # a lease that just ran out: its key is refused already, its logins aren't
             decision, why = decide(node, l, judge)
             sched.api("POST", f"/leases/{node}/decide", {"decision": decision, "why": why})
             sched.coord_log(f"lb-sched: {node} after {l['owner']}'s lease: {decision} ({why[:200]})")
@@ -401,10 +499,14 @@ def reclaim_once(force: bool = False, judge=claude_judge) -> None:
 def main_lease(args) -> int:
     if args.extend:
         r = sched.api("POST", f"/leases/{args.node}/extend", {"seconds": sched.parse_duration(args.duration)})
+        with_key(args.node, r)
         print(f"{args.node}: lease now ends {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['expires']))}")
+        if r.get("ssh"):
+            print(f"  {r['ssh']}    # the same key, good until then")
         return 0
     if args.release:
         q = f"?state={args.state}" if args.state else ""
+        revoke_key(args.node)        # first, so nobody is still in when the laptop is handed on
         r = sched.api("DELETE", f"/leases/{args.node}{q}")
         sched.coord_log(f"{r['owner']}: STOP lease of {args.node} (left it {args.state or 'unsaid'})")
         print(f"{args.node}: {r['state']} ({r['note']}). No shared jobs go there until reclaim decides;"
@@ -422,7 +524,9 @@ def main_lease(args) -> int:
         print("\n!!! WARNING: " + r["warning"].upper() + " !!!\n")
     print(f"{args.node} leased to {owner} until {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['expires']))}"
           f" ({r['state']}: Nomad moves running jobs off within {sched.fmt_s(sched.DRAIN_DEADLINE_S)}).")
-    print(f"  ssh {args.node}    # yours: sudo, packages, services, config. Don't reboot others' machines.")
+    print(f"  {r.get('ssh') or 'ssh ' + args.node}    # yours: sudo, packages, services, config. Don't reboot others' machines.")
+    if r.get("ssh"):
+        print("  Use that command (scp and rsync -e take the same -F file), not your usual key: it stops working when the lease ends.")
     print(f"  python3 -m lb.sched lease --extend {args.node} --for 4h")
     print(f"  python3 -m lb.sched lease --release {args.node} --state clean|dirty|wipe   # say what you left")
     return 0
