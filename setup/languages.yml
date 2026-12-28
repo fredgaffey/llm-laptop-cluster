@@ -1,0 +1,64 @@
+# The same compilers on every Linux machine, deb included, for relift (comparing languages, fuzzing).
+# setup/libs.yml already puts gcc, clang, Go, Rust, Java and Node on the compute laptops; this adds
+# what's missing and brings deb level. Versions are pinned: the same seed must give the same machine
+# code everywhere. Safe to run again. Undo: apt remove the packages, rm -r /opt/lb/lean-*,
+# rm /usr/local/bin/{lean,lake,leanc}
+#   ansible-playbook languages.yml [--limit NAME]
+- hosts: linux
+  become: true
+  vars:
+    lean_version: "4.37.1"
+    lean_sha256: dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1
+    rust_version: "1.100.1"
+  tasks:
+    - name: Compilers, plus a random C program generator and a test-case shrinker
+      ansible.builtin.apt:
+        name: [build-essential, clang, lld, gdb, valgrind, golang-go, openjdk-17-jdk-headless, gfortran, csmith, creduce, zstd]
+        update_cache: true
+        cache_valid_time: 86400
+        lock_timeout: 300
+
+    - name: Rust {{ rust_version }} (where there is none)
+      ansible.builtin.shell: curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain {{ rust_version }}
+      args:
+        creates: "/home/{{ ansible_user }}/.cargo/bin/cargo"
+      become_user: "{{ ansible_user }}"
+
+    - name: Lean {{ lean_version }}, checked against its published checksum
+      ansible.builtin.shell: |
+        set -e
+        d=/opt/lb/lean-{{ lean_version }}; mkdir -p /opt/lb; t=$(mktemp -d /opt/lb/.lean-XXXXXX); trap 'rm -rf "$t"' EXIT
+        curl -fsSL --retry 5 -C - -o "$t/lean.tar.zst" https://github.com/leanprover/lean4/releases/download/v{{ lean_version }}/lean-{{ lean_version }}-linux.tar.zst
+        echo "{{ lean_sha256 }}  $t/lean.tar.zst" | sha256sum -c --quiet
+        mkdir "$t/x"; tar --zstd -xf "$t/lean.tar.zst" -C "$t/x" --strip-components=1
+        chmod -R a+rX "$t/x"; mv "$t/x" "$d"
+        for b in lean lake leanc; do ln -sfn "$d/bin/$b" /usr/local/bin/$b; done
+      args:
+        executable: /bin/bash
+        creates: /opt/lb/lean-{{ lean_version }}/bin/lean
+
+    - name: Every compiler really compiles and runs something
+      ansible.builtin.shell: |
+        set -e
+        export PATH=$PATH:$HOME/.cargo/bin:/opt/lb/node/bin
+        d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; cd "$d"
+        echo '#include <stdio.h>
+        int main(){puts("ok");}' > a.c; gcc a.c -o c1; clang a.c -o c2; g++ -x c++ a.c -o c3
+        echo 'package main
+        func main(){ print("ok") }' > a.go; GOCACHE=$d/gc go build -o go1 a.go
+        echo 'fn main(){println!("ok")}' > a.rs; rustc a.rs -o rs1
+        printf '      print *, "ok"\n      end\n' > a.f; gfortran a.f -o f1
+        echo 'class A{public static void main(String[] a){System.out.println("ok");}}' > A.java; javac A.java
+        echo 'def main : IO Unit := IO.println "ok"' > a.lean
+        r="$(./c1) $(./c2) $(./c3) $(./go1 2>&1) $(./rs1) $(./f1 | tr -d ' ') $(java A) $(lean --run a.lean) $(node -e 'console.log("ok")')"
+        echo "$r"; [ "$r" = "ok ok ok ok ok ok ok ok ok" ]
+        echo "$(gcc -dumpfullversion) $(clang --version | head -1) $(go version) $(rustc --version) $(gfortran -dumpfullversion) $(lean --version)"
+      args:
+        executable: /bin/bash
+      become_user: "{{ ansible_user }}"
+      register: check
+      changed_when: false
+
+    - name: Versions
+      ansible.builtin.debug:
+        var: check.stdout_lines
