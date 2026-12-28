@@ -1,6 +1,7 @@
 """Whole-laptop leases: the baseline diff classifier, the decision order
 (owner > deterministic > Claude > RESTORE), and the hub's lease states."""
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -261,6 +262,84 @@ class LeaseStateTest(unittest.TestCase):
         self.assertTrue(v["pool_full"])
         self.assertEqual([d["node"] for d in v["dirty"]], ["emu"])
 
+
+
+class LeaseKeyTest(unittest.TestCase):
+    """The laptop is this machine with a throwaway home: the real scripts run, over a fake ssh."""
+    MINE = "ssh-ed25519 AAAAFREDKEY fred@mac\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = os.path.join(self.tmp.name, "home")
+        os.makedirs(self.home + "/.ssh")
+        self.auth = self.home + "/.ssh/authorized_keys"
+        open(self.auth, "w").write(self.MINE)
+        self.up = True
+
+        def fake_ssh(node, cmd, stdin=None, timeout=120):
+            if not self.up:
+                raise subprocess.TimeoutExpired("ssh", timeout)
+            return subprocess.run(["bash", "-c", cmd], input=stdin, capture_output=True, text=True,
+                                  env={"HOME": self.home, "PATH": self.home + "/bin:" + os.environ["PATH"]})
+        os.makedirs(self.home + "/bin")          # no real sudo from a test
+        open(self.home + "/bin/sudo", "w").write("#!/bin/sh\nexit 1\n")
+        os.chmod(self.home + "/bin/sudo", 0o755)
+        for name, val in (("ssh", fake_ssh), ("KEY_DIR", self.tmp.name + "/keys")):
+            p = mock.patch.object(L, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def lines(self):
+        return open(self.auth).read().splitlines()
+
+    def test_grant_adds_one_expiring_key_and_keeps_the_others(self):
+        cmd = L.grant_key("koala", 7, 1798416000)
+        self.assertIn("koala.conf koala", cmd)
+        self.assertEqual(self.lines()[0] + "\n", self.MINE)
+        self.assertRegex(self.lines()[1], r'^expiry-time="202612280000Z" ssh-ed25519 \S+ lb-lease:koala:7$')
+        self.assertEqual(os.stat(self.tmp.name + "/keys/koala").st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.auth).st_mode & 0o777, 0o600)
+
+    def test_extend_keeps_the_key_and_moves_the_end(self):
+        L.grant_key("koala", 7, 1798416000)
+        first = self.lines()[1].split(" ", 1)
+        L.grant_key("koala", 7, 1798416000 + 3600)
+        self.assertEqual(len(self.lines()), 2)
+        self.assertEqual(self.lines()[1].split(" ", 1)[1], first[1])
+        self.assertNotEqual(self.lines()[1].split(" ", 1)[0], first[0])
+
+    def test_next_lease_gets_a_different_key_and_the_old_one_goes(self):
+        L.grant_key("koala", 7, 1798416000)
+        old = self.lines()[1].split()[2]
+        L.grant_key("koala", 8, 1798416000)
+        self.assertEqual(len(self.lines()), 2)
+        self.assertNotIn(old, self.lines()[1])
+
+    def test_revoke_removes_only_lease_keys_and_the_private_key(self):
+        L.grant_key("koala", 7, 1798416000)
+        self.assertTrue(L.revoke_key("koala"))
+        self.assertEqual("\n".join(self.lines()) + "\n", self.MINE)
+        self.assertEqual(os.listdir(self.tmp.name + "/keys"), [])
+        self.assertTrue(L.revoke_key("koala"))          # again: nothing to do
+
+    def test_unreachable_laptop_still_loses_the_local_key(self):
+        L.grant_key("koala", 7, 1798416000)
+        self.up = False
+        with mock.patch.object(L, "say"):
+            self.assertFalse(L.revoke_key("koala"))
+        self.assertEqual(os.listdir(self.tmp.name + "/keys"), [])
+
+    def test_a_lease_without_a_key_is_still_a_lease(self):
+        self.up = False
+        with mock.patch("sys.stderr"):
+            self.assertNotIn("ssh", L.with_key("koala", {"id": 7, "expires": 1798416000}))
+
+    def test_a_login_key_left_behind_is_noticed(self):
+        base = L.parse(BASE + "### ssh-keys\naaa\n")
+        now = L.parse(BASE + "### ssh-keys\naaa\nbbb\n")
+        self.assertEqual(L.classify(L.diff(base, now))[0], "unclear")
+        self.assertEqual(L.classify(L.diff(L.parse(BASE), now))[0], "empty")    # an older baseline
 
 if __name__ == "__main__":
     unittest.main()
