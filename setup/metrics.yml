@@ -1,0 +1,331 @@
+# Measurements: lb-collect on every Linux laptop, the database lb-metrics on wombat,
+# and its nightly backup on deb. Run sched.yml first (it brings the code to wombat).
+#   ansible-playbook metrics.yml [--limit NAME] -e @<become-vars>
+# Undo (keeps the data in /var/lib/lb-metrics and ~/backups/lb-metrics):
+#   ansible-playbook metrics.yml [--limit NAME] -e metrics_remove=true -e @<become-vars>
+# Ports, on Tailscale addresses only: 7493 the database (wombat), 7494 the other end of
+# a speed test (compute laptops).
+- name: Database on wombat
+  hosts: linux
+  become: true
+  vars:
+    m_dir: /opt/lb-metrics
+    # name=address, for "a laptop sends only its own readings"
+    peers: "{% for h in groups['linux'] %}{{ h }}={{ hostvars[h].ansible_host }}{{ '' if loop.last else ',' }}{% endfor %}"
+    homes: "{{ groups['linux'] | map('extract', hostvars) | selectattr('role', 'equalto', 'compute') | map(attribute='inventory_hostname') | join(',') }}"
+  tasks:
+    - name: Only the hub
+      ansible.builtin.meta: end_host
+      when: not (nomad_server | default(false) | bool)
+
+    - name: Remove lb-metrics (its data stays)
+      when: metrics_remove | default(false) | bool
+      block:
+        - name: Services off
+          ansible.builtin.shell: systemctl disable --now lb-metrics lb-metrics-snapshot.timer 2>/dev/null || true
+        - name: Files gone (and status.json, so lb-sched raises no alert and deletes no history)
+          ansible.builtin.file: {path: "{{ item }}", state: absent}
+          loop:
+            - /etc/systemd/system/lb-metrics.service
+            - /etc/systemd/system/lb-metrics-snapshot.service
+            - /etc/systemd/system/lb-metrics-snapshot.timer
+            - /var/lib/lb-metrics/status.json
+            - "{{ m_dir }}"
+        - ansible.builtin.systemd: {daemon_reload: true}
+        - ansible.builtin.meta: end_host
+
+    - name: Python environment
+      ansible.builtin.apt: {name: [python3-venv], update_cache: false}
+
+    - name: DuckDB, pinned
+      ansible.builtin.pip:
+        name: [duckdb==1.5.6, pytz]
+        virtualenv: "{{ m_dir }}/venv"
+        virtualenv_command: /usr/bin/python3 -m venv
+
+    - name: DuckDB's SQLite reader (signed by DuckDB, fetched once, never at run time)
+      ansible.builtin.command:
+        argv:
+          - "{{ m_dir }}/venv/bin/python"
+          - -c
+          - "import duckdb; c = duckdb.connect(); c.execute(\"SET extension_directory='{{ m_dir }}/ext'\"); c.execute('INSTALL sqlite')"
+        creates: "{{ m_dir }}/ext"
+
+    - name: lb-metrics service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-metrics.service
+        mode: "0644"
+        content: |
+          # Managed by load_balancer/setup/metrics.yml
+          [Unit]
+          Description=Measurement database of the laptops (lb-metrics)
+          After=network-online.target tailscaled.service lb-sched.service
+          Wants=network-online.target
+
+          [Service]
+          User=lb-sched
+          Group=lb-sched
+          WorkingDirectory=/opt/lb
+          Environment=PYTHONPATH=/opt/lb PYTHONDONTWRITEBYTECODE=1 LB_DUCKDB_EXT={{ m_dir }}/ext
+          Environment=LB_PEERS={{ peers }} LB_TEST_NODES={{ homes }}
+          ExecStart={{ m_dir }}/venv/bin/python -m lb.metricsdb serve --host {{ nomad_server_ip }}
+          Restart=always
+          RestartSec=10
+          StateDirectory=lb-metrics
+          StateDirectoryMode=0755
+          # Never in the scheduler's way: it can read sched.db, not write it, and gives up
+          # CPU, disk and memory first.
+          ReadOnlyPaths=/var/lib/lb-sched
+          InaccessiblePaths=/etc/lb-sched -/var/lib/lb-sched/vapid.pem
+          Nice=15
+          CPUWeight=20
+          IOWeight=20
+          MemoryHigh=700M
+          MemoryMax=1000M
+          OOMScoreAdjust=500
+          OOMPolicy=continue
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart lb-metrics
+
+    - name: Nightly snapshot for the backup
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-metrics-snapshot.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=lb-metrics: consistent copy for the backup
+
+          [Service]
+          Type=oneshot
+          User=lb-sched
+          Environment=PYTHONPATH=/opt/lb PYTHONDONTWRITEBYTECODE=1
+          ExecStart=/usr/bin/python3 -m lb.metricsdb snapshot
+          WorkingDirectory=/opt/lb
+          ProtectSystem=strict
+          ReadWritePaths=/var/lib/lb-metrics
+          Nice=19
+          IOSchedulingClass=idle
+
+    - name: Snapshot timer (03:20)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-metrics-snapshot.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=lb-metrics: nightly snapshot
+
+          [Timer]
+          OnCalendar=*-*-* 03:20:00
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: On
+      ansible.builtin.systemd: {name: "{{ item }}", enabled: true, state: started, daemon_reload: true}
+      loop: [lb-metrics.service, lb-metrics-snapshot.timer]
+
+    - ansible.builtin.meta: flush_handlers
+
+    - name: lb-metrics answers
+      ansible.builtin.uri: {url: "http://{{ nomad_server_ip }}:7493/health"}
+      register: health
+      until: health.status == 200
+      retries: 15
+      delay: 2
+
+  handlers:
+    - name: restart lb-metrics
+      ansible.builtin.systemd: {name: lb-metrics, state: restarted, daemon_reload: true}
+
+- name: Collector on every laptop
+  hosts: linux
+  become: true
+  vars:
+    home_router: 10.0.20.1        # speed tests only behind this router
+    nas_ip: 10.0.1.43
+    peers: "{% for h in groups['linux'] if hostvars[h].role == 'compute' %}{{ h }}={{ hostvars[h].ansible_host }}{{ '' if loop.last else ',' }}{% endfor %}"
+  tasks:
+    - name: Remove lb-collect
+      when: metrics_remove | default(false) | bool
+      block:
+        - name: Services off
+          ansible.builtin.shell: systemctl disable --now lb-collect lb-smart.timer 2>/dev/null || true
+        - name: Files gone
+          ansible.builtin.file: {path: "{{ item }}", state: absent}
+          loop:
+            - /etc/systemd/system/lb-collect.service
+            - /etc/systemd/system/lb-smart.service
+            - /etc/systemd/system/lb-smart.timer
+            - /usr/local/bin/lb-collect
+        - name: User gone
+          ansible.builtin.user: {name: lb-collect, state: absent}
+        - ansible.builtin.systemd: {daemon_reload: true}
+        - ansible.builtin.meta: end_host
+
+    - name: smartctl (reads SSD wear) and iw (reads the Wi-Fi link)
+      ansible.builtin.apt: {name: [smartmontools, iw], install_recommends: false, update_cache: false}
+
+    - name: smartmontools' own monitor isn't needed
+      ansible.builtin.shell: systemctl disable --now smartmontools smartd 2>/dev/null || true
+      changed_when: false
+
+    - name: Service user (no login, no home)
+      ansible.builtin.user: {name: lb-collect, system: true, shell: /usr/sbin/nologin, home: /nonexistent, create_home: false}
+
+    - name: SSD health, read as root every 30 minutes (stock smartctl, fixed arguments, read-only)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-smart.service
+        mode: "0644"
+        content: |
+          # Managed by load_balancer/setup/metrics.yml
+          [Unit]
+          Description=Read SSD wear for lb-collect
+
+          [Service]
+          Type=oneshot
+          RuntimeDirectory=lb-smart
+          RuntimeDirectoryPreserve=yes
+          ExecStart=/bin/sh -c 'for d in /dev/nvme[0-9]; do /usr/sbin/smartctl -j -A "$d"; done > /run/lb-smart/new; mv /run/lb-smart/new /run/lb-smart/nvme.json'
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateNetwork=true
+          Nice=19
+
+    - name: Its timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-smart.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Read SSD wear every 30 minutes
+
+          [Timer]
+          OnBootSec=2min
+          OnUnitActiveSec=30min
+          AccuracySec=1min
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: lb-collect program
+      ansible.builtin.copy: {src: ../lb/collect.py, dest: /usr/local/bin/lb-collect, owner: root, group: root, mode: "0755"}
+      notify: restart lb-collect
+
+    - name: lb-collect service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/lb-collect.service
+        mode: "0644"
+        content: |
+          # Managed by load_balancer/setup/metrics.yml
+          [Unit]
+          Description=Read this laptop's sensors for lb-metrics (lb-collect)
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=lb-collect
+          Group=lb-collect
+          Environment=LB_METRICS_URL=http://{{ nomad_server_ip }}:7493 LB_NODE={{ inventory_hostname }}
+          Environment=LB_HUB_IP={{ nomad_server_ip }} LB_NAS_IP={{ nas_ip }}
+          Environment=LB_HOME_ROUTER={{ home_router if role == 'compute' else '' }} LB_PEERS={{ peers }}
+          # The CPU's energy counter is root-only; let this one group read it.
+          ExecStartPre=-+/bin/sh -c 'chgrp lb-collect /sys/class/powercap/*/energy_uj && chmod 0440 /sys/class/powercap/*/energy_uj'
+          ExecStart=/usr/bin/python3 -I /usr/local/bin/lb-collect
+          Restart=always
+          RestartSec=30
+          StateDirectory=lb-collect
+          Nice=10
+          CPUQuota=20%
+          MemoryMax=80M
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: restart lb-collect
+
+    - name: On
+      ansible.builtin.systemd: {name: "{{ item }}", enabled: true, state: started, daemon_reload: true}
+      loop: [lb-smart.timer, lb-collect.service]
+
+  handlers:
+    - name: restart lb-collect
+      ansible.builtin.systemd: {name: lb-collect, state: restarted, daemon_reload: true}
+
+- name: Backup on deb
+  hosts: linux
+  become: false
+  vars:
+    home: "/home/{{ ansible_user }}"
+  tasks:
+    - name: Only the everyday laptop
+      ansible.builtin.meta: end_host
+      when: role != "daily"
+
+    - name: Remove the backup job (the copies stay)
+      when: metrics_remove | default(false) | bool
+      block:
+        - name: Timer off
+          ansible.builtin.shell: XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user disable --now lb-metrics-backup.timer 2>/dev/null || true
+        - name: Files gone
+          ansible.builtin.file: {path: "{{ item }}", state: absent}
+          loop:
+            - "{{ home }}/.config/systemd/user/lb-metrics-backup.service"
+            - "{{ home }}/.config/systemd/user/lb-metrics-backup.timer"
+            - "{{ home }}/.local/lib/lb-metrics-backup"
+        - ansible.builtin.meta: end_host
+
+    - name: Folders
+      ansible.builtin.file: {path: "{{ item }}", state: directory, mode: "0755"}
+      loop: ["{{ home }}/.local/lib/lb-metrics-backup/lb", "{{ home }}/.config/systemd/user"]
+
+    - name: Program
+      ansible.builtin.copy: {src: "../lb/{{ item }}", dest: "{{ home }}/.local/lib/lb-metrics-backup/lb/{{ item }}", mode: "0644"}
+      loop: [__init__.py, collect.py, metricsdb.py, metricsbackup.py]
+
+    - name: Service
+      ansible.builtin.copy:
+        dest: "{{ home }}/.config/systemd/user/lb-metrics-backup.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=lb: pull and check the measurement database's backup
+
+          [Service]
+          Type=oneshot
+          WorkingDirectory=%h/.local/lib/lb-metrics-backup
+          Environment=LB_METRICS_URL=http://{{ nomad_server_ip }}:7493
+          ExecStart=/usr/bin/python3 -m lb.metricsbackup pull
+          Nice=19
+          IOSchedulingClass=idle
+
+    - name: Timer (hourly; does something only when the last good backup is over 20 hours old)
+      ansible.builtin.copy:
+        dest: "{{ home }}/.config/systemd/user/lb-metrics-backup.timer"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=lb: backup of the measurement database
+
+          [Timer]
+          OnCalendar=*-*-* *:40:00
+          RandomizedDelaySec=300
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Timer on
+      ansible.builtin.shell: |
+        export XDG_RUNTIME_DIR=/run/user/$(id -u)
+        systemctl --user daemon-reload && systemctl --user enable --now lb-metrics-backup.timer
+      changed_when: false

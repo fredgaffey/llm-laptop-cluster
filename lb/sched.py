@@ -436,6 +436,9 @@ SNAP_WAIT_S = 20 * 60           # a job lost with its laptop waits this long for
                                 # back with its snapshot (lb-netwatch freezes jobs before rebooting)
 SNAP_WAIT_MIN_RUN_S = 15 * 60   # ... if it had run this long (else restarting elsewhere costs little)   # laptop short, not the job over --mem
 PEAK_RE = re.compile(r"^lb: peak memory (\d+) MB", re.M)
+DISK_RE = re.compile(r"^lb: disk read (\d+) MB, wrote (\d+) MB", re.M)
+CACHE_RE = re.compile(r"^lb: cache (hit|miss)\b", re.M)       # a job may say so, once per --needs label it looked for
+METRICS_STATUS = "/var/lib/lb-metrics/status.json"           # lb/metricsdb.py: what is copied there, last backup
 CPU_RE = re.compile(r"^lb: cpu (\d+) core-seconds over (\d+) s", re.M)   # ... and its average cores   # printed by lb.submit's guard at the end
 LEARNED_BOOKING = True          # book what a kind really uses; the guard freezes a job if the laptop runs short
 FILLER_HOLD_S = 120             # after a filler gives way, the new job gets the laptop this long
@@ -541,6 +544,18 @@ CREATE TABLE IF NOT EXISTS maint(
   id INTEGER PRIMARY KEY AUTOINCREMENT, node TEXT, task TEXT, due REAL, lead_s REAL,
   every_s REAL, state TEXT, note TEXT, created REAL, updated REAL, done_at REAL);
 """
+
+
+METRICS_BACKUP_S = 3 * 86400
+
+
+def metrics_status() -> dict:
+    try:
+        with open(METRICS_STATUS) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def log(*a) -> None:
@@ -711,7 +726,8 @@ class Scheduler:
                               ("grp", "TEXT"), ("cannot", "TEXT DEFAULT '[]'"), ("cannot_at", "TEXT DEFAULT '{}'"),
                               ("only", "TEXT"), ("timeout_s", "REAL"), ("resume", "INT DEFAULT 0"),
                               ("peak_mb", "INT"), ("mem_book", "INT"), ("exclusive", "INT DEFAULT 0"), ("filler", "INT DEFAULT 0"), ("cpu_book", "INT"),
-                              ("cores_used", "REAL"), ("back_by", "REAL"), ("heat_speed", "REAL")):
+                              ("cores_used", "REAL"), ("back_by", "REAL"), ("heat_speed", "REAL"), ("read_mb", "INT"), ("wrote_mb", "INT"),
+                              ("cache_hits", "INT"), ("cache_misses", "INT")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
 
@@ -1427,6 +1443,12 @@ class Scheduler:
         if cpu and int(cpu[-1][1]) >= 30:          # too short a run says little about its CPU
             self.db().execute("UPDATE jobs SET cores_used=? WHERE id=?",
                               (round(int(cpu[-1][0]) / int(cpu[-1][1]), 2), r["id"]))
+        disk, cache = DISK_RE.findall(err or ""), CACHE_RE.findall(err or "")
+        if disk:
+            self.db().execute("UPDATE jobs SET read_mb=?, wrote_mb=? WHERE id=?", (int(disk[-1][0]), int(disk[-1][1]), r["id"]))
+        if cache:
+            self.db().execute("UPDATE jobs SET cache_hits=?, cache_misses=? WHERE id=?",
+                              (cache.count("hit"), cache.count("miss"), r["id"]))
         est = json.loads(r["estimate"] or "null") or {}
         wall = (finished - started) if (started and finished) else None
         if wall is not None:
@@ -2370,6 +2392,14 @@ class Scheduler:
             if hw.get("disk_free_gb") is not None and hw["disk_free_gb"] < 20:
                 out.append({"node": name, "level": "warning", "kind": "disk", "since": hw["at"],
                             "text": f"{name} disk nearly full ({hw['disk_free_gb']:.0f} GB free)."})
+        ms = metrics_status()
+        old = now - float(ms.get("last_backup") or ms.get("since") or now)
+        if old > METRICS_BACKUP_S:
+            out.append({"node": "wombat", "level": "warning", "kind": "metrics-backup", "since": now - old,
+                        "text": f"The measurement database has had no good backup for {fmt_s(old)} (deb makes one when it is on)."})
+        if ms and now - float(ms.get("at") or 0) > 6 * 3600:
+            out.append({"node": "wombat", "level": "warning", "kind": "metrics", "since": ms.get("at") or now,
+                        "text": "The measurement database (lb-metrics) has stopped; laptops keep their readings meanwhile."})
         from lb import proposals as PR
         out += PR.alerts(self.db())             # caretaker fixes waiting for Fred's yes
         return out
@@ -2423,7 +2453,10 @@ class Scheduler:
         c = self.db()
         c.executemany("INSERT INTO load_samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
         if int(now) % 3600 < LOAD_EVERY_S:
-            c.execute("DELETE FROM load_samples WHERE ts < ?", (now - LOAD_KEEP_S,))
+            # Only what the measurement database already holds; without one, nothing goes.
+            edge = min(now - LOAD_KEEP_S, float(metrics_status().get("load_copied_to") or 0) - 3600)
+            c.execute("DELETE FROM load_samples WHERE ts < ?", (edge,))
+            c.execute("DELETE FROM heat_samples WHERE ts < ?", (edge,))
         c.commit()
 
     def setup_changed(self) -> dict[str, float]:

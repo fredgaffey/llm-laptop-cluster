@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Measurements</title>
+<style>
+  :root { --bg:#f6f4ef; --card:#fff; --text:#1c1c1c; --muted:#6b6b6b; --line:#ddd9d0; --accent:#2a5bd7; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#16181b; --card:#1f2226; --text:#e8e8e8; --muted:#9a9a9a; --line:#33373d; --accent:#7ea2ff; } }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, sans-serif; }
+  header, main { padding:14px 24px; max-width:1200px; margin:0 auto; } h1 { font-size:20px; margin:0; } h2 { font-size:16px; margin:0 0 2px; }
+  a { color:var(--accent); } .muted { color:var(--muted); font-size:13px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:0 0 14px; }
+  .t { overflow-x:auto; } table { border-collapse:collapse; font-size:13.5px; } th, td { padding:4px 12px 4px 0; text-align:left; border-bottom:1px solid var(--line); white-space:nowrap; }
+  td.n { text-align:right; font-variant-numeric:tabular-nums; } select, button, textarea { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:4px 8px; }
+  textarea { width:100%; box-sizing:border-box; font-family:ui-monospace, monospace; font-size:13px; } svg { width:100%; height:240px; } svg text { fill:var(--muted); font-size:11px; }
+  .legend span { margin-right:14px; font-size:13px; } .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; }
+</style></head><body>
+<header><h1>Measurements</h1><div class="muted"><a href="#" onclick="location.href=`http://${location.hostname}:7490/dash`;return false">Laptops</a> · <a href="/docs">tables and examples</a> ·
+  period <select id="days"><option value="1">1 day<option value="7">7 days<option value="30" selected>30 days<option value="365">1 year<option value="36500">all</select></div></header>
+<main>
+<section><h2>Chart</h2><div class="muted"><select id="field"></select> average per laptop</div><svg id="chart" viewBox="0 0 1100 240" preserveAspectRatio="none"></svg><div class="legend" id="legend"></div></section>
+<div id="reports"></div>
+<section><h2>Ask in SQL</h2><textarea id="sql" rows="4">SELECT node, round(avg(temp_c), 1) AS avg_c FROM readings GROUP BY node ORDER BY avg_c DESC</textarea>
+  <p><button id="run">Run</button> <a id="csv" href="#">as CSV</a></p><div id="answer"></div></section>
+</main>
+<script>
+const $ = id => document.getElementById(id), esc = s => String(s ?? "–").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const get = async (u, o) => { const r = await fetch(u, o), j = await r.json(); if (!r.ok) throw Error(j.error || r.status); return j; };
+const table = r => r.rows.length ? `<div class="t"><table><tr>${r.columns.map(c => `<th>${esc(c.replaceAll("_", " "))}</th>`).join("")}</tr>` +
+  r.rows.slice(0, 200).map(x => `<tr>${x.map(v => `<td class="${typeof v === "number" ? "n" : ""}">${esc(v)}</td>`).join("")}</tr>`).join("") + `</table></div>` : `<div class="muted">nothing yet</div>`;
+const COLORS = ["#2a5bd7", "#d9662b", "#2f9e62", "#b0419a", "#c9a227", "#3aa7b8", "#8a6d5a", "#7a7a7a"];
+const FIELDS = {temp_c: "CPU temperature (C)", "pkg_j / 15": "CPU power (W)", cpu_pct: "CPU busy (%)", mhz_busy: "clock (MHz)", bat_pct: "battery charge (%)", "disk_write_mb / 15": "disk writes (MB/s)",
+  "(net_rx_mb + net_tx_mb) / 15": "network (MB/s)", wifi_dbm: "Wi-Fi signal (dBm)", lat_hub_ms: "time to wombat (ms)", mem_used_mb: "memory used (MB)", self_cpu_ms: "collector CPU (ms)"};
+$("field").innerHTML = Object.entries(FIELDS).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}`).join("");
+async function chart() {
+  const days = Math.min(+$("days").value, 3650), step = Math.max(60, Math.round(days * 86400 / 300)), from = Math.floor(Date.now() / 1000 - days * 86400);
+  try {
+    const r = await get("/sql", {method: "POST", body: `SELECT node, floor(ts / ${step}) * ${step} AS t, avg(${$("field").value}) AS v FROM readings WHERE ts > ${from} GROUP BY 1, 2 ORDER BY 1, 2`});
+    const by = {}; r.rows.forEach(([n, t, v]) => { if (v != null) (by[n] ??= []).push([t, v]); });
+    const all = Object.values(by).flat(); if (!all.length) { $("chart").innerHTML = `<text x="20" y="30">nothing yet</text>`; $("legend").innerHTML = ""; return; }
+    const x0 = Math.min(...all.map(p => p[0])), x1 = Math.max(...all.map(p => p[0])) || 1, y0 = Math.min(0, ...all.map(p => p[1])), y1 = Math.max(...all.map(p => p[1])) || 1;
+    const X = t => 50 + 1040 * (t - x0) / (x1 - x0 || 1), Y = v => 220 - 205 * (v - y0) / (y1 - y0 || 1);
+    $("chart").innerHTML = [0, .5, 1].map(f => { const v = y0 + f * (y1 - y0); return `<line x1="50" x2="1090" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)"/><text x="4" y="${Y(v) + 4}">${v.toFixed(v < 10 ? 1 : 0)}</text>`; }).join("") +
+      Object.values(by).map((ps, i) => `<path fill="none" stroke="${COLORS[i % 8]}" stroke-width="1.5" vector-effect="non-scaling-stroke" d="${ps.map((p, k) => (k && p[0] - ps[k - 1][0] <= 3 * step ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1)).join("")}"/>`).join("") +
+      `<text x="50" y="236">${new Date(x0 * 1000).toLocaleString()}</text><text x="940" y="236">${new Date(x1 * 1000).toLocaleString()}</text>`;
+    $("legend").innerHTML = Object.keys(by).map((n, i) => `<span><i style="background:${COLORS[i % 8]}"></i>${esc(n)}</span>`).join("");
+  } catch (e) { $("chart").innerHTML = `<text x="20" y="30">${esc(e.message)}</text>`; }
+}
+async function reports() {
+  const list = await get("/q");
+  $("reports").innerHTML = Object.entries(list).map(([k, r]) => `<section><h2>${esc(r.title)}</h2><div class="muted">${esc(r.note || "")} <a href="/q/${k}?days=${$("days").value}&format=csv">CSV</a></div><div id="r-${k}" class="muted">loading…</div></section>`).join("");
+  for (const k of Object.keys(list)) {          // one after another: this is the slowest laptop
+    try { $("r-" + k).innerHTML = table(await get(`/q/${k}?days=${$("days").value}`)); } catch (e) { $("r-" + k).textContent = e.message; }
+  }
+}
+$("days").onchange = async () => { await chart(); reports(); }; $("field").onchange = chart;
+$("run").onclick = async () => { try { const r = await get("/sql", {method: "POST", body: $("sql").value}); $("answer").innerHTML = table(r) + `<div class="muted">${r.rows.length} rows${r.truncated ? " (more were cut off)" : ""}, ${r.seconds} s</div>`; } catch (e) { $("answer").textContent = e.message; } };
+$("csv").onclick = e => { e.preventDefault(); location.href = "/sql?format=csv&q=" + encodeURIComponent($("sql").value); };
+(async () => { await chart(); reports(); })();
+</script></body></html>

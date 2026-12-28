@@ -405,6 +405,41 @@ The laptops live on the charger and ran at 80-96 C under load, which ages batter
 - **Battery health** once a day per machine (`battery_health` table). CPU temperature is only
   a stand-in for battery temperature: none of the Linux laptops has a battery sensor.
 
+## Measurements (28 Dec 2026)
+
+Everything measured, kept for good, in one place that SQL can reach: `http://wombat:7493/`.
+- **Collector** (`lb/collect.py`, `lb-collect`, unprivileged): about 90 values every 15 s (the
+  slower ones each minute), sent in 5-minute zlib batches of 2-3 KB. With the hub away it
+  spools to disk and resends; numbered readings make a resend harmless. SSD wear comes from
+  stock `smartctl` run by a root timer. No command lines, process names or Wi-Fi names.
+- **Database** (`lb/metricsdb.py`, `lb-metrics`, on wombat, apart from `lb-sched`): SQLite
+  with a write-ahead log for the last days and for jobs, runs, leases, alerts and so on
+  (copied read-only from `sched.db` every 5 minutes); zstd Parquet files for the rest, joined
+  into one checksummed file per month. Moving a day = write the file, read it back, then list
+  it and drop the live rows in one transaction. No finished month is ever deleted here.
+  `lb-sched` drops its own old load history only once `status.json` says it was copied.
+- **Why not** VictoriaMetrics: as small, but no SQL and no joins with jobs. TimescaleDB: does
+  both, but is a Postgres server to run on a laptop with 8 GB. DuckDB runs per question and
+  then gives its memory back.
+- **One rule**: DuckDB opens `live.db` only in a process of its own. It carries its own copy
+  of SQLite, and two copies in one process undo each other's file locks; on Linux that
+  deleted the live write-ahead log in testing.
+- **Questions** (`lb/metricsapi.py`, `lb/metricsql.py`): ready-made reports, or one SELECT, run
+  in a child that can write no file, read only the database's folder, and has 20 s and
+  300 MB. Also as MCP tools `measurements_report` and `measurements_sql`.
+- **Time saved for the Mac** (`lb/macsave.py`, formula at `/docs`): the same jobs played out
+  first come, first served on 10 cores and 28 GB. Hours of waiting saved and Mac CPU hours
+  avoided are separate numbers.
+- **Energy per job** is an estimate: the job's share of CPU time x CPU-package energy.
+- **Disk per job** comes from `/proc/<guard>/io`; a job's network use can't be measured
+  without root. A job may print `lb: cache hit` or `lb: cache miss` to have it counted.
+- **Speed tests**: asked for by the hub, 4 MB, one per half hour at most, both ends idle, each
+  pair and disk weekly, internet about daily (200 MB a month at most), only behind the home router.
+- **Backup** (`lb/metricsbackup.py`): deb pulls a nightly snapshot, only changed blocks and new
+  files, resuming where it stopped, checks every checksum, keeps 14 days and 12 months.
+  After 3 days without one, `lb-sched` raises an alert. Restore: `metricsbackup restore`.
+- **NAS**: `Store.to_nas(put, get)` is ready for the file gateway (branch `files`), not wired yet.
+
 ## Next: self-hosting (Fred, 2026-12-21; after the cluster works)
 
 - Migrate off DigitalOcean onto the compute laptops, served via Cloudflare Tunnel on

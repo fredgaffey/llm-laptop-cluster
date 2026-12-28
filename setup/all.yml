@@ -22,6 +22,7 @@
 - import_playbook: criu.yml          # CRIU: freeze a job that outgrows --mem, resume with more
 - import_playbook: sched.yml         # lb-sched on the Nomad server (wombat)
 - import_playbook: heat.yml          # target CPU temperature, battery health (needs sched.yml first)
+- import_playbook: metrics.yml       # measurements: collectors, database (wombat), backup (deb)
 - import_playbook: ledger.yml        # usage ledger server + reporters
 - import_playbook: backup.yml        # nightly DB backups (wombat) and pull (deb)
 - import_playbook: earlyoom.yml

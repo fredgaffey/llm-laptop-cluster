@@ -39,7 +39,6 @@ SUSTAINED = {"possum": 1.0, "emu": 1.0}
 DEFAULT_SUSTAINED = 0.6
 MIN_SPEED = 0.4
 FRESH_S = 90
-KEEP_SAMPLES_S = 90 * 86400
 HOT_FOR_S, COOL_FOR_S = 180, 120        # hold back one more quarter / give one back after this long
 HOLD_S = 600                            # the planner assumes a held-back quarter is back in this long
 STUCK_S = 900                           # hot with nothing of ours on it: holding back isn't helping
@@ -149,8 +148,6 @@ def sample(sched, nodes: list[dict], now: float) -> None:
     rows = [(now, n["name"], sched.heat[n["name"]]["cap_pct"], speed_now(sched, n["name"], n.get("cores") or 0, now))
             for n in nodes if now - (sched.heat.get(n["name"]) or {}).get("at", 0) <= FRESH_S]
     sched.db().executemany("INSERT INTO heat_samples VALUES (?,?,?,?)", rows)
-    if int(now) % 3600 < 60:
-        sched.db().execute("DELETE FROM heat_samples WHERE ts < ?", (now - KEEP_SAMPLES_S,))
 
 
 def mean_speed(sched, node: str, start: float, end: float) -> float:

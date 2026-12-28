@@ -188,7 +188,40 @@ TOOLS = [
      "description": "Cluster load over time (one sample a minute, kept 90 days): per machine and in total, real "
                     "CPU/memory use next to what jobs booked.",
      "inputSchema": {"type": "object", "properties": {"hours": {"type": "number"}}}},
+    {"name": "measurements_report",
+     "description": "Ready-made answers from the measurement database (all detail kept for good): overview, efficiency, "
+                    "job_efficiency, clock_limits, links, hot_full, battery, ssd, ssd_jobs, throttling, restarts, wasted, "
+                    "time_saved, time_saved_days, speed_tests, size. Without a name: the list.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "days": {"type": "number"}}}},
+    {"name": "measurements_sql",
+     "description": "One read-only SELECT (DuckDB SQL) on the measurement database. Tables: readings (one row per laptop "
+                    "per 15 s), load, heat, jobs, runs, leases, alerts, battery, restarts, job_energy, mac_jobs, mac_days, "
+                    "speed_tests. Without sql: every table and column with its unit, and examples. 20 s, 10,000 rows at most.",
+     "inputSchema": {"type": "object", "properties": {"sql": {"type": "string"}}}},
 ]
+
+
+def metrics(sched, path: str, sql: str | None = None):
+    """Ask lb-metrics, the measurement database beside us on this laptop (its own process)."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    host = urllib.parse.urlparse(sched.nomad.addr).hostname
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"http://{host}:7493{path}", data=sql.encode() if sql else None), timeout=30) as r:
+            text = r.read(4 << 20).decode()
+    except urllib.error.HTTPError as e:
+        text = e.read(2000).decode(errors="replace")
+    except OSError as e:
+        return {"error": f"the measurement database isn't answering: {e}"}
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def _word(s) -> str:
+    return "".join(ch for ch in str(s) if ch.isalnum() or ch == "_")
 
 
 def call_tool(sched, name: str, a: dict):
@@ -205,6 +238,10 @@ def call_tool(sched, name: str, a: dict):
         return _short(sched.job_view(r, full=True), 2000) if r else {"error": f"no such job {a['id']}"}
     if name == "job_logs":
         return job_logs(sched, a["id"], a.get("stream") or "stdout", int(a.get("tail_lines") or 200))
+    if name == "measurements_report":
+        return metrics(sched, f"/q/{_word(a['name'])}?days={float(a.get('days') or 30)}" if a.get("name") else "/q")
+    if name == "measurements_sql":
+        return metrics(sched, "/sql", str(a["sql"])) if a.get("sql") else metrics(sched, "/docs")
     if name == "load_history":
         h = min(float(a.get("hours") or 24), 24 * 90)
         return sched.load_history(time.time() - h * 3600, max(60, int(h * 3600 / 200)))
