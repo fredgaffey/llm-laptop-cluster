@@ -269,6 +269,13 @@ isolates and enforces the battery rule. Classic HEFT-style list scheduling. Exam
   `--direct` = old raw Nomad submit). `python3 -m lb.sched status | wait ID | show ID |
   cancel ID`.
 
+- **Memory booked** (`mem_fit`): 9 in 10 of a kind's last 30 runs (or its name family's) stayed
+  under it, + 15 % + 128 MB, never over `--mem`; fewer than 3 runs: the full `--mem`. Only the
+  booking shrinks: a job may still use its whole `--mem`. Killed over `--mem`: run again once with
+  double, all of it booked. Killed because the laptop ran short: again with its full `--mem` booked.
+- **Cached files** (`--needs` labels): lb.janitor looks daily, by name, whether the files it has
+  seen are still there and tells the hub which are gone; a label unused for 14 days is forgotten.
+
 Not yet: learned bandwidth per src->dst pair (the `runs` table has what's needed),
 moving a queued job's data ahead of time, nightly backup of sched.db (it's small: copy it
 to the NAS with `sqlite3 .backup` once it matters).
@@ -354,24 +361,26 @@ States: ready -> draining -> leased -> dirty -> restoring -> ready (or needs-rei
   The client snapshots a **baseline** over SSH (installed packages, enabled/running
   units, `sysctl -a`, a hash list of /etc, users, crontabs, listening ports, apt sources,
   disk use) and stores it on the hub. START/STOP lines go to ~/usage-coord/log.md.
-- **Release or expiry -> dirty.** No shared jobs go there; the same owner can lease it
-  again with its setup intact. What happens next is decided, deterministic first, by
-  `python3 -m lb.sched reclaim` (lb/lease.py) on a master (needs SSH, Ansible, Claude):
-  1. The owner's word: clean -> KEEP, dirty -> RESTORE, wipe -> WIPE.
-  2. No word (expired, agent gone): a usage-coord line names the owner, then diff against
-     the baseline. Nothing -> KEEP. Only what Ansible undoes (added packages and their new
-     /etc files, the plays' own files, disk use) -> RESTORE. Kernel, sysctl, apt sources,
-     users, cron, new services or ports, removed packages, other /etc edits -> 3.
-  3. A small `claude -p --model haiku` call on deb (no Claude logins on compute laptops)
-     with the diff, the owner's log lines and the journal tail answers
-     `KEEP|RESTORE|WIPE: reason`. No Claude -> RESTORE. Every decision is logged on the
-     lease row and in usage-coord.
-- **Acting.** KEEP: health check -> ready (failing that, RESTORE now). WIPE:
-  needs-reinstall at once. RESTORE is **lazy**: only when the pool is full, i.e. a job has
-  been queued over 2 min and can't start now on any clean laptop (`GET /reclaim`
-  `pool_full`); a quiet pool leaves dirty laptops alone. Restore = purge packages added
-  during the lease, `setup/restore.sh` (site, ssh-mesh, nomad, wired plays), health check
-  -> ready, else needs-reinstall.
+- **Release or expiry -> back in the pool by itself** (`lb/returns.py`, on the hub). Until
+  28 Dec only a person or agent running `lb.sched reclaim` moved a laptop on, and nothing ran it
+  after an expiry or a "dirty" release: two laptops stood unused for 41 and 43 h. Now the hub
+  sends one check job there through Nomad (about 10 s; no SSH or passwords on the hub). It
+  marks what the owner changed in ~/work as held (`.lb-held`; lb.janitor never deletes those;
+  the owner removes the file when done), ends the lease's logins, checks health and compares
+  the system with the baseline. Then:
+  - Safe for jobs (extra packages, services, folders, disk use with 20 GB free, or the owner
+    said clean and it is healthy) -> ready, with everything still on it. The owner can lease it
+    again and carry on.
+  - Other kernel, sysctl, users, login keys, cron, apt sources, removed packages, services off,
+    edited /etc, no baseline, unhealthy -> stays out, one alert (pushed once, on the dashboard
+    until solved). Looked at again every 10 min, so a fix by hand is enough.
+  - Laptop gone, or the hub or a restore cut off halfway -> back to dirty and tried again.
+- **Reclaim, for what is left:** `python3 -m lb.sched reclaim` on a master (SSH, Ansible, Claude).
+  The owner's word, then the diff, then a small Claude call decide KEEP, RESTORE or WIPE, as in
+  lb/lease.py. RESTORE removes added packages (never their data), re-runs `setup/restore.sh`,
+  health check -> ready, else needs-reinstall. WIPE: needs-reinstall, with an alert.
+- **Unused leases.** A lease with no SSH login and almost no load for 3 h, and over 1 h left,
+  gets one warning. The laptop is never taken away early.
 - **SSH work too.** `lb.shard` asks lb-sched for leases and leaves leased/dirty laptops
   out of its default host list (it still uses one named with `-H`, with a warning).
 - **Health check.** Tailscale up, > 20 GB free on /, no `.service` process over 50% CPU (SSH; agents' SSH sessions and
@@ -380,9 +389,6 @@ States: ready -> draining -> leased -> dirty -> restoring -> ready (or needs-rei
 - **TODO(reinstall).** needs-reinstall laptops wait for a person. The plan: a one-time
   `efibootmgr --bootnext <USB stick>` + reboot, the stick reinstalls (see "Self-healing
   compute laptops"), then onboard again (ONBOARDING.md). Not built.
-- **TODO(runner).** `reclaim --loop 60` has to run somewhere with SSH + Ansible + Claude
-  (deb, as a user service) for expiry to be handled unattended; until then expired leases
-  stay dirty (safe: no shared jobs go there) until someone runs `reclaim`.
 
 ## Heat limits and battery health (28 Dec 2026)
 
