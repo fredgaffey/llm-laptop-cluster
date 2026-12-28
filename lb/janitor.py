@@ -8,6 +8,9 @@ Rules (Fred, Dec 2026):
   critical   free < CRITICAL_FREE_GB (20): items marked keep go too, oldest first
   keep       a `.lb-keep` file in a folder keeps it (and everything under it),
              except when critical or untouched for KEEP_MAX_AGE_DAYS (90)
+  held       a `.lb-held` file in a folder (or NAME.lb-held next to a file): someone's
+             leftovers from a lease (lb/returns.py). Never deleted, however full the disk
+Then it tells the scheduler which `--needs` files it remembers seeing are gone.
 
 What it looks at:
   ~/work          each entry is one item (a job's folder): age = newest use inside
@@ -24,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -37,6 +41,8 @@ LOW_FREE_GB = 50
 FREE_TARGET_GB = 80
 CRITICAL_FREE_GB = 20
 KEEP_MARK = ".lb-keep"
+HELD_MARK = ".lb-held"
+PLACES = os.path.join(HOME, ".cache", "lb", "labels.json")     # --needs label -> where its files were seen
 NEVER = ("ms-playwright", "lb", "pypoetry/virtualenvs")      # under ~/.cache
 STORES = ("uv/archive-v0", "uv/wheels-v5", "uv/sdists-v9", "huggingface/hub",
           "torch/hub", "pip/http-v2", "pip/wheels")          # their entries are the items
@@ -106,6 +112,79 @@ def kept(path: str, top: str) -> bool:
         d = os.path.dirname(d)
 
 
+def held(path: str) -> bool:
+    """Someone's: a held mark on it, above it or anywhere inside it. Can't tell = held."""
+    p = path
+    while len(p) > len(HOME):
+        if os.path.exists(p + HELD_MARK) or os.path.exists(os.path.join(p, HELD_MARK)):
+            return True
+        p = os.path.dirname(p)
+    if path.endswith(HELD_MARK):
+        return True
+    bad: list = []
+    if os.path.isdir(path) and not os.path.islink(path):
+        for _, _, files in os.walk(path, onerror=bad.append):
+            if any(f.endswith(HELD_MARK) for f in files):
+                return True
+    return bool(bad)
+
+
+def find_labels(labels: list[str], places: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """(where each label's files are, labels whose files were seen before and are gone).
+    A job names its labels freely, so a place is the shortest path under ~/work or ~/.cache
+    with every word of the label in it (speedasr-model-s4@1f2e -> speedasr-cache/model-s4.tar).
+    One never found is in neither: the scheduler forgets it after 14 unused days."""
+    paths = []
+    for top in ("work", ".cache"):
+        base = os.path.join(HOME, top)
+        for root, dirs, files in os.walk(base):
+            depth = root[len(base):].count(os.sep)
+            dirs[:] = [d for d in dirs if not d.startswith("push-")] if depth < 3 else []
+            paths += [os.path.join(root, x) for x in dirs + files]
+            if len(paths) > 50000:
+                break
+    words = [(p, set(re.split(r"[/.-]+", p[len(HOME):].lower()))) for p in sorted(paths, key=len)]
+    seen, gone = {}, []
+    for label in labels:
+        p = places.get(label)
+        if not (p and os.path.exists(p)):
+            want = set(re.split(r"[/.-]+", label.split("@")[0].lower())) - {"", "cache"}
+            p = next((q for q, w in words if want and want <= w), None)
+        if p:
+            seen[label] = p
+        elif label in places:
+            gone.append(label)
+    return seen, gone
+
+
+def check_labels(url: str | None) -> list[str]:
+    """Tell the scheduler which files it believes are here have been deleted."""
+    if not url:
+        return []
+
+    def ask(body: dict) -> list[str]:
+        req = urllib.request.Request(f"{url}/inspect/{os.uname().nodename.split('.')[0]}/labels",
+                                     data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        return json.loads(urllib.request.urlopen(req, timeout=10).read()).get("labels") or []
+    try:
+        labels = ask({})
+        try:
+            with open(PLACES) as f:
+                places = json.load(f)
+        except (OSError, ValueError):
+            places = {}
+        seen, gone = find_labels(labels, places)
+        if gone:
+            ask({"gone": gone})
+        os.makedirs(os.path.dirname(PLACES), exist_ok=True)
+        with open(PLACES + ".new", "w") as f:       # only after the scheduler heard: else asked again next time
+            json.dump(seen, f)
+        os.replace(PLACES + ".new", PLACES)
+        return gone
+    except Exception:
+        return []
+
+
 def candidates(now: float) -> list[dict]:
     items = []
     work = os.path.join(HOME, "work")
@@ -139,6 +218,8 @@ def candidates(now: float) -> list[dict]:
             t, size = last_use(p)
             items.append({"path": p, "unit": "cache", "age_d": (now - t) / DAY, "bytes": size,
                           "keep": kept(p, cache)})
+    for it in items:
+        it["held"] = held(it["path"])
     return items
 
 
@@ -153,6 +234,8 @@ def plan(items: list[dict], free: float, daily: bool) -> tuple[str, list[dict]]:
         return "skip", []
     out = []
     for it in sorted(items, key=lambda i: -i["age_d"]):          # oldest first
+        if it.get("held"):
+            continue
         if it["keep"]:
             ok = it["age_d"] >= KEEP_MAX_AGE_DAYS or (mode == "critical" and it["age_d"] >= LOW_AGE_DAYS)
         else:
@@ -233,12 +316,14 @@ def main(argv: list[str] | None = None) -> int:
     except OSError:
         daily = True
     free = free_gb()
-    mode, todo = plan(candidates(now), free, daily)
+    items = candidates(now)
+    mode, todo = plan(items, free, daily)
     used = in_use() if todo else set()
     todo = [it for it in todo if not busy(it["path"], used)]
     if not args.dry_run:
         for it in todo:
-            remove(it["path"])
+            if not held(it["path"]):               # marked since the list was made
+                remove(it["path"])
         if mode != "skip":
             prune_empty(os.path.join(HOME, ".cache"))
             os.makedirs(os.path.dirname(STAMP), exist_ok=True)
@@ -249,6 +334,8 @@ def main(argv: list[str] | None = None) -> int:
               "biggest": [{"path": i["path"], "mb": round(i["bytes"] / 2**20), "age_d": round(i["age_d"], 1)}
                           for i in sorted(todo, key=lambda i: -i["bytes"])[:15]]}
     url = os.environ.get("LB_SCHED_URL")
+    report["held"] = [{"path": i["path"], "mb": round(i["bytes"] / 2**20)} for i in items if i["held"]][:50]
+    report["labels_gone"] = check_labels(url) if mode != "skip" and not args.dry_run else []
     report["snapshots_removed"] = orphan_snapshots(url, args.dry_run)
     print(json.dumps(report, indent=1))
     if url and mode != "skip" and not args.dry_run:

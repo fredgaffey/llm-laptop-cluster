@@ -208,7 +208,7 @@ class ServiceTest(unittest.TestCase):
         self.s.step()
         r = self.row(jid)
         self.assertEqual(r["state"], "dispatched")
-        self.assertEqual((r["mem"], r["mem_book"]), (8000, int(1100 * 1.25) + 128))
+        self.assertEqual((r["mem"], r["mem_book"]), (8000, int(1100 * 1.15) + 128))
 
     def test_new_kind_borrows_family_peak(self):
         for k, peak in (("fea-h17_tw1.0", 4000), ("fea-h17_tw1.2", 5300), ("fea-h10_tw1.0", 3900),

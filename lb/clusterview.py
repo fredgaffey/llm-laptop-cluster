@@ -17,7 +17,7 @@ import json
 import os
 import time
 
-KINDS = ("procs", "disk", "janitor", "boot", "health", "snapshots", "snapdirs")
+KINDS = ("procs", "disk", "janitor", "boot", "health", "snapshots", "snapdirs", "labels")
 MAX_REPORT = 256 * 1024
 SCHEMA = """CREATE TABLE IF NOT EXISTS inspect(
   node TEXT, kind TEXT, ts REAL, data TEXT, PRIMARY KEY(node, kind));"""
@@ -40,6 +40,9 @@ def put(sched, node: str, kind: str, body: bytes) -> dict:
     c.commit()
     if kind == "snapdirs":                       # the janitor: which of my snapshots can go
         return {"ok": True, **sched.snapshots_unwanted(node, [str(j) for j in data.get("jobs") or []])}
+    if kind == "labels":                         # the janitor: which cached files are still there
+        from lb import returns
+        return {"ok": True, "labels": returns.labels(sched, node, data)}
     if kind == "snapshots":                      # lb-netwatch, back online after a reboot
         return {"ok": True, **sched.snapshots_back(node, [str(j) for j in data.get("jobs") or []])}
     return {"ok": True}
